@@ -8,6 +8,7 @@ import platform
 import subprocess
 import sys
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from ._version import __version__
@@ -20,14 +21,6 @@ DISABLE_ENVS = (
     "DO_NOT_TRACK",
 )
 COMMANDS = {"python", "doctor", "apps", "repl", "skill", "see", "state"}
-
-#: In-process test seam for `_endpoint()`. Never read from the
-#: environment: production code never assigns this, and no environment
-#: variable -- in this process or any other -- can change it. A test sets
-#: it directly with `monkeypatch.setattr(telemetry, "_endpoint_override",
-#: "http://127.0.0.1:PORT")` to point `_send()` at a local mock server.
-_endpoint_override: str | None = None
-
 
 def _config_dir() -> Path:
     override = os.environ.get("MACOS_HARNESS_HOME")
@@ -97,17 +90,12 @@ def is_enabled() -> bool:
 
 
 def _endpoint() -> str:
-    """Resolve the ingestion host. `_endpoint_override` is an in-process
-    test seam only -- never read from the environment -- so no environment
-    variable, in this process or any other, can redirect telemetry
-    anywhere; a test sets it directly (`monkeypatch.setattr(telemetry,
-    "_endpoint_override", ...)`) to point at a loopback mock server. The
-    production override `MACOS_HARNESS_POSTHOG_HOST` is honored only when
-    it is an HTTPS URL; any other value is ignored in favor of the built-in
-    default, so no environment variable can silently redirect real
-    telemetry to an unencrypted or unintended endpoint."""
-    if _endpoint_override is not None:
-        return _endpoint_override.rstrip("/")
+    """Resolve the HTTPS ingestion host.
+
+    ``MACOS_HARNESS_POSTHOG_HOST`` is honored only for HTTPS URLs. Any
+    other value is ignored, so environment state cannot redirect telemetry
+    to an unencrypted endpoint.
+    """
     host = os.environ.get("MACOS_HARNESS_POSTHOG_HOST", POSTHOG_HOST).rstrip("/")
     return host if host.startswith("https://") else POSTHOG_HOST
 
@@ -179,7 +167,13 @@ def _send(payload: dict) -> None:
         process.stdin.close()
 
 
-def capture_cli(command: str | None, success: bool, duration_seconds: float) -> None:
+def capture_cli(
+    command: str | None,
+    success: bool,
+    duration_seconds: float,
+    *,
+    sender: Callable[[dict], None] = _send,
+) -> None:
     """Capture only a known command and coarse runtime metadata—never user data."""
     if not is_enabled():
         return
@@ -201,7 +195,7 @@ def capture_cli(command: str | None, success: bool, duration_seconds: float) -> 
                 "agent": _agent(),
             },
         }
-        _send(payload)
+        sender(payload)
     except (OSError, TypeError, ValueError, subprocess.SubprocessError):
         return
 

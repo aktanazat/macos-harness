@@ -1,6 +1,6 @@
 ---
 name: macos-harness
-description: Control a whole Mac from one persistent Python session with screenshots, PID-targeted input, an animated virtual pointer, targeted Apple Accessibility, Apple Events, Browser Harness CDP, and filesystem access. Use for native, Electron, browser, dialog, file, or cross-app tasks without moving the physical cursor or forcing apps into the foreground.
+description: Control native and Electron macOS apps from one persistent Python session with screenshots, PID-targeted input, an animated virtual pointer, Apple Accessibility, Apple Events, and filesystem access. Use for native windows, dialogs, files, and cross-app tasks without moving the physical cursor or forcing apps into the foreground. Use Aside for web pages.
 ---
 
 # macOS Harness
@@ -17,8 +17,8 @@ print(mac.see(app))
 PY
 ```
 
-The CLI preloads `mac`, `browser`, `Path`, and `subprocess`. Prefer bounded stdin
-programs; reserve `macos-harness repl` for manual exploration and always exit it.
+The CLI preloads `mac`, `Path`, and `subprocess`. Prefer bounded stdin
+programs. Reserve `macos-harness repl` for manual exploration and always exit it.
 
 ## Minimize round trips
 
@@ -219,91 +219,37 @@ the human succeeded, and carries no once-token, receipt, or resume method
 to skip that rediscovery. After `cancelled`, stop; do not rediscover or
 retry.
 
-## Fill provisioned credentials automatically
+## Credentials and browser boundaries
 
-`macos-harness credential` fills a browser login field from a configured
-ref. Provisioning a ref -- including copying the value out of an
-already-unlocked Apple Passwords entry -- is something you do
-autonomously in one bounded burst; do not wait on a human by default.
+Browser login flows belong to `aside-browser`. Do not drive a web page with
+macOS Accessibility, and do not use the macOS Harness credential broker as a
+second browser credential path.
 
-```bash
-macos-harness credential check                               # which refs exist
-macos-harness credential fill-browser <ref> --space <space>  # --space is required
-macos-harness credential enroll <ref> --clipboard            # password/TOTP: from the clipboard
-macos-harness credential enroll <gmail-ref>                  # gmail_otp: authorize, no secret read
-```
+For a browser login:
 
-Order for every login step:
+1. Reuse an already-authenticated Aside session.
+2. Read `skill://aside-browser` and use Aside Apple Passwords for matching
+   login fields.
+3. Tell the user before a call that can show Touch ID or another system prompt.
+4. Treat `listLogins` as metadata only. Never print or store secrets, one-time
+   codes, session cookies, or autofill results.
+5. Verify the URL and visible account state after each submit. An autofill or
+   click return value does not prove that the page advanced.
 
-1. Reuse an already-authenticated session.
-2. If the ref exists, run `fill-browser` against the ego-browser taskspace
-   already showing the page. That space must exist, be unique, be yours,
-   and be active -- the broker never creates one or hands one off.
-3. If it does not exist, provision it in the same burst: verify the live
-   origin and field, add the nonsecret manifest entry, reveal and copy the
-   value from an already-unlocked Passwords entry through ordinary UI
-   automation, then run `enroll --clipboard`. (`enroll <ref>` without
-   `--clipboard` reads a hidden TTY prompt, or stdin when piped.) For an
-   emailed one-time or recovery code use `kind = "gmail_otp"` and run
-   plain `enroll <ref>` once: that code is read live and never stored, so
-   the command stores no secret -- it authorizes this exact policy, and
-   `--clipboard` on a Gmail ref fails with
-   `credential.enroll_not_authored`.
-4. Call `mac.handoff(...)` only at a gate macOS or the provider owns:
-   Touch ID, a passkey, the Mac login password, a CAPTCHA, a
-   sign-in approval. Never unlock Passwords, bypass Touch ID, or act while
-   a physical-presence prompt is on screen. Missing provisioning is never
-   by itself a handoff.
+A native app login field belongs to system AutoFill or a physical handoff.
+Typing a secret into whichever native control has focus can send it to the
+wrong process, so macOS Harness does not fill native credential fields.
 
-The only sink is a web field in that taskspace. A native app's login field
-belongs to macOS AutoFill or to a handoff: `field` is a CSS selector, and
-typing a secret into whatever currently holds first responder can land it
-in the wrong control, so the harness will not do it.
-
-Entries live in `~/.config/macos-harness/credentials.toml` -- the one
-policy any command reads, resolved from your account's home in the passwd
-record, not from `$HOME`. It is refused unless it is private to you
-(`chmod 700 ~/.config/macos-harness`, `chmod 600` the file; a symlink or a
-group-writable parent also fails). Write the entry during provisioning
-only, then enroll:
-
-```toml
-version = 1
-
-[credentials.example-login]
-kind = "password"            # password | totp | gmail_otp
-origins = ["https://example.com"]
-field = "#password"
-```
-
-One SHA-256 digest over the entry's whole policy -- ref, `kind`, sorted
-`origins`, `field`, and every Gmail source key -- owns the authorization.
-So editing any of those after enrolling means enrolling again; only
-reordering `origins` is free. A Gmail fill additionally checks its
-authorization against that digest before it reads mail, so editing the
-manifest alone cannot repoint a live code at another mailbox or field.
-
-Every command prints exactly one compact JSON line: a receipt on success,
-a fixed `{"error":"<code>"}` on failure. No secret, secret length, OTP,
-email body, provider output, or clipboard value ever reaches an argument,
-receipt, error, log, or return value -- and never ask a human to reveal
-one. A fill is bounded and self-cleaning: 45s for a password or TOTP, 120s
-for a Gmail code, after which the whole worker tree is killed and you get
-`credential.timeout`. Retry once, then read the code and stop. See
-[README](../../README.md#credential-broker-for-provisioned-logins) for the
-`gmail_otp` mailbox/pattern keys.
-
-## Browser and permissions
-
-Use `browser` for DOM, tabs, network, downloads, and uploads. Do not substitute AX
-for CDP inside a web page. While Browser Harness connects, macOS Harness accepts
-Chrome's exact `Allow remote debugging?` sheet through system-wide AX. It never
-activates Chrome or emits a mouse event.
+Call `mac.handoff(...)` only at a gate owned by macOS or the provider: Touch
+ID, a passkey, the Mac login password, a CAPTCHA, or a sign-in approval. Never
+unlock Passwords, bypass Touch ID, or act while a physical-presence prompt is
+on screen. After `done`, rediscover state from the surface that owns it. After
+`cancelled`, stop.
 
 Run `macos-harness doctor` to inspect permissions without prompting. Run
-`macos-harness doctor --request` only with user approval. Accessibility, screen
-recording, and event posting are global; Apple Events Automation is per target.
-
+`macos-harness doctor --request` only with user approval. Accessibility,
+screen recording, and event posting are global. Apple Events Automation is per
+target.
 ## Native backend (optional)
 
 `mac.*` stays fully local unless you opt in. `MACOS_HARNESS_BACKEND` (`python`

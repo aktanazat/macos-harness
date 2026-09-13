@@ -66,3 +66,17 @@ def test_version_flag_prints_version_and_exits_zero(
         cli.main(["--version"])
     assert excinfo.value.code == 0
     assert capsys.readouterr().out.strip() == f"macos-harness {cli.__version__}"
+
+
+def test_repl_banner_names_exact_namespace_bindings() -> None:
+    namespace: dict[str, object] = {
+        "__name__": "__macos_harness__",
+        "mac": object(),
+        "Path": object(),
+        "subprocess": object(),
+    }
+
+    assert cli._repl_banner(namespace) == (
+        "macos-harness: mac, Path, subprocess are ready"
+    )
+    assert "browser" not in namespace

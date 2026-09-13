@@ -50,30 +50,35 @@ import argparse
 import math
 import statistics
 import time
-from typing import Any
+from types import ModuleType
+from typing import TypeAlias
 
 from macos_harness import AccessibilityPermissionError, MacOS
+from macos_harness._types import AXNode
 
+native_agent: ModuleType | None
 try:
-    from macos_harness import agent as native_agent
+    from macos_harness import agent as _loaded_native_agent
 except ImportError:  # native lifecycle module not present in this checkout yet
     native_agent = None
+else:
+    native_agent = _loaded_native_agent
 
-QueryRun = tuple[list[float], list[dict[str, Any]]]
+QueryRun: TypeAlias = tuple[list[float], list[AXNode]]
 
 
 def _frontmost_pid() -> int | None:
     """Best-effort frontmost PID, tolerant of the private helper moving."""
-    frontmost = getattr(MacOS, "_frontmost_app", None)
-    if frontmost is None:
+    try:
+        info = MacOS(backend="python")._frontmost_app()
+    except AttributeError:
         return None
-    info = frontmost()
     return None if info is None else int(info["pid"])
 
 
 def _time_queries(mac: MacOS, app: str, iterations: int) -> QueryRun:
     durations: list[float] = []
-    matches: list[dict[str, Any]] = []
+    matches: list[AXNode] = []
     for _ in range(iterations):
         started = time.perf_counter()
         matches = mac.ax.query(app=app, role="any", limit=10)
@@ -81,7 +86,7 @@ def _time_queries(mac: MacOS, app: str, iterations: int) -> QueryRun:
     return durations, matches
 
 
-def _role_multiset(matches: list[dict[str, Any]]) -> list[str]:
+def _role_multiset(matches: list[AXNode]) -> list[str]:
     return sorted(str(match.get("role")) for match in matches)
 
 

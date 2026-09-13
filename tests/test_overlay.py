@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 
-import macos_harness.overlay as overlay_module
 from macos_harness.overlay import LivePointerOverlay
 from macos_harness.pointer import POINTER_HOTSPOT, POINTER_PRESS_SCALE, pointer_points
 
@@ -31,7 +30,7 @@ class _FakeProcess:
         return None
 
 
-def test_overlay_uses_tiny_json_protocol_and_closes_with_parent(monkeypatch) -> None:
+def test_overlay_uses_tiny_json_protocol_and_closes_with_parent() -> None:
     process = _FakeProcess()
     launches = []
 
@@ -39,8 +38,7 @@ def test_overlay_uses_tiny_json_protocol_and_closes_with_parent(monkeypatch) -> 
         launches.append((argv, kwargs))
         return process
 
-    monkeypatch.setattr(overlay_module.subprocess, "Popen", fake_popen)
-    overlay = LivePointerOverlay()
+    overlay = LivePointerOverlay(spawn=fake_popen)
 
     overlay.move(100, 200, duration=0.25)
     overlay.click()

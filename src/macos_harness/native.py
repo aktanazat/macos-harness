@@ -33,8 +33,18 @@ import socket
 import threading
 import weakref
 from collections.abc import Callable, Iterable
-from typing import Any, Self
+from typing import Self
 
+from ._types import (
+    AppInfo,
+    AXQueryParams,
+    JSONObject,
+    JSONValue,
+    NativeAXMatch,
+    NativePing,
+    WireJSONObject,
+    WireJSONValue,
+)
 from .errors import (
     AccessibilityPermissionError,
     ApplicationNotFoundError,
@@ -128,7 +138,7 @@ _ERROR_CLASSES: dict[str, type[MacOSError]] = {
 }
 
 
-def _error_from_payload(response: dict[str, Any]) -> MacOSError:
+def _error_from_payload(response: JSONObject) -> MacOSError:
     error = response.get("error")
     if not isinstance(error, dict):
         return NativeProtocolError(
@@ -177,7 +187,7 @@ class _NativeHandle:
         return f"_NativeHandle(handle={self.handle!r}, generation={self.generation!r})"
 
 
-def _exact_pid(value: Any) -> int | None:
+def _exact_pid(value: JSONValue) -> int | None:
     """Return ``value`` as a real OS process id, or ``None`` if it isn't one.
 
     JSON's ``number`` type carries no distinction between ``int``, ``float``,
@@ -277,13 +287,17 @@ class NativeClient:
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
         expected_pid: int,
+        max_line_bytes: int = MAX_LINE_BYTES,
+        process_id: Callable[[], int] = os.getpid,
     ) -> None:
         self._preconnected: socket.socket | None = sock
         self._label = f"<agent socket, expected pid {expected_pid}>"
         self._connect_timeout = connect_timeout
         self._request_timeout = request_timeout
         self._expected_pid = expected_pid
-        self._creator_pid = os.getpid()
+        self._max_line_bytes = max_line_bytes
+        self._process_id = process_id
+        self._creator_pid = process_id()
         self._sock: socket.socket | None = None
         self._recv_buffer = bytearray()
         self._ids = itertools.count(1)
@@ -335,7 +349,7 @@ class NativeClient:
         everything after it, rather than ever reaching this fail-closed
         raise.
         """
-        pid = os.getpid()
+        pid = self._process_id()
         if pid != self._creator_pid:
             raise NativeProtocolError(
                 f"This NativeClient was created in pid {self._creator_pid} "
@@ -429,7 +443,7 @@ class NativeClient:
                 raise
 
     def close(self) -> None:
-        if os.getpid() != self._creator_pid:
+        if self._process_id() != self._creator_pid:
             # Mirrors `_check_owner()`'s reasoning, but never raises: unlike
             # `connect()`/`_request()` (an attempted *use* of a foreign
             # client, always a bug worth failing loudly), `close()` is
@@ -457,13 +471,15 @@ class NativeClient:
 
     # --- wire transport ---------------------------------------------------
 
-    def _request(self, op: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _request(
+        self, op: str, params: WireJSONObject | AXQueryParams | None = None
+    ) -> JSONObject:
         self._check_owner()
         with self._lock:
             self.connect()
             return self._dispatch(op, params or {})
 
-    def _dispatch(self, op: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch(self, op: str, params: WireJSONObject | AXQueryParams) -> JSONObject:
         """Send exactly one request and read exactly one response.
 
         Never retried internally: once ``sendall`` returns, the request is
@@ -481,12 +497,12 @@ class NativeClient:
             ).encode("utf-8")
             + b"\n"
         )
-        if len(frame) > MAX_LINE_BYTES:
+        if len(frame) > self._max_line_bytes:
             raise NativeProtocolError(
                 f"Request for {op!r} is {len(frame)} bytes including its "
-                f"newline, over the {MAX_LINE_BYTES} cap",
+                f"newline, over the {self._max_line_bytes} cap",
                 code=ErrorCode.BAD_REQUEST,
-                details={"op": op, "size": len(frame), "limit": MAX_LINE_BYTES},
+                details={"op": op, "size": len(frame), "limit": self._max_line_bytes},
             )
         try:
             self._sock.sendall(frame)
@@ -524,7 +540,7 @@ class NativeClient:
                 details={"op": op, "phase": "recv"},
             ) from exc
         try:
-            response = json.loads(raw)
+            response: JSONValue = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise NativeProtocolError(
                 f"Malformed JSON response to {op!r}: {exc}",
@@ -580,14 +596,14 @@ class NativeClient:
                 line = bytes(self._recv_buffer[: newline + 1])
                 del self._recv_buffer[: newline + 1]
                 return line
-            if len(self._recv_buffer) >= MAX_LINE_BYTES:
+            if len(self._recv_buffer) >= self._max_line_bytes:
                 raise NativeConnectionError(
-                    f"Native agent response exceeded the {MAX_LINE_BYTES}-byte "
+                    f"Native agent response exceeded the {self._max_line_bytes}-byte "
                     "cap (including its newline) without ever sending one",
                     code=ErrorCode.AX_ERROR,
-                    details={"limit": MAX_LINE_BYTES},
+                    details={"limit": self._max_line_bytes},
                 )
-            room = MAX_LINE_BYTES - len(self._recv_buffer)
+            room = self._max_line_bytes - len(self._recv_buffer)
             chunk = self._sock.recv(min(_RECV_CHUNK, room))
             if not chunk:
                 raise NativeConnectionError(
@@ -633,13 +649,13 @@ class NativeClient:
 
     # --- operations ---------------------------------------------------------
 
-    def ping(self) -> dict[str, Any]:
+    def ping(self) -> NativePing:
         """Return ``{protocol, agent_version, pid, trusted, uptime_s}``."""
-        return self._request("ping")
+        return self._request("ping")  # type: ignore[return-value]
 
-    def list_apps(self) -> list[dict[str, Any]]:
+    def list_apps(self) -> list[AppInfo]:
         result = self._request("list_apps")
-        apps = result.get("apps")
+        apps: list[AppInfo] = result.get("apps")  # type: ignore[assignment]
         if not isinstance(apps, list):
             raise NativeProtocolError(
                 f"Malformed list_apps result: {result!r}",
@@ -654,7 +670,7 @@ class NativeClient:
             key=lambda item: (str(item.get("name", "")).casefold(), item.get("pid", 0)),
         )
 
-    def query(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def query(self, params: AXQueryParams) -> list[NativeAXMatch]:
         """Run ``ax_query`` and return its match descriptors, ``handle`` intact."""
         resets = bool(params.get("reset_elements", True))
         result = self._request("ax_query", params)
@@ -667,9 +683,9 @@ class NativeClient:
             )
         if resets:
             self._generation += 1
-        return matches
+        return matches  # type: ignore[return-value]
 
-    def press(self, params: dict[str, Any]) -> dict[str, Any]:
+    def press(self, params: AXQueryParams) -> NativeAXMatch:
         """Run ``ax_press`` and return the single match it acted on."""
         result = self._request("ax_press", params)
         match = result.get("match")
@@ -680,14 +696,14 @@ class NativeClient:
                 details={"op": "ax_press"},
             )
         self._generation += 1
-        return match
+        return match  # type: ignore[return-value]
 
-    def get(self, handle: _NativeHandle, attribute: str) -> Any:
+    def get(self, handle: _NativeHandle, attribute: str) -> JSONValue:
         return self.get_attributes(handle, (attribute,))[attribute]
 
     def get_attributes(
         self, handle: _NativeHandle, attributes: Iterable[str]
-    ) -> dict[str, Any]:
+    ) -> dict[str, JSONValue]:
         """Read multiple raw AX attributes with the agent's batch op."""
         wire_handle = self._resolve_handle(handle)
         names = list(dict.fromkeys(str(name) for name in attributes))
@@ -701,9 +717,11 @@ class NativeClient:
                 code=ErrorCode.AX_ERROR,
                 details={"op": "ax_element_get"},
             )
-        return values
+        return values  # type: ignore[return-value]
 
-    def set(self, handle: _NativeHandle, attribute: str, value: Any) -> None:
+    def set(
+        self, handle: _NativeHandle, attribute: str, value: WireJSONValue
+    ) -> None:
         wire_handle = self._resolve_handle(handle)
         self._request(
             "ax_element_set",

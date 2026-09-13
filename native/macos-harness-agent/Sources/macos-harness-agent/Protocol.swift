@@ -4,6 +4,23 @@ import Foundation
 /// the `protocol` key; the Python client's `PROTOCOL_VERSION` constant must match it.
 let protocolVersion = 1
 
+/// Version embedded by scripts/build-universal-agent.sh in both Mach-O slices' Info.plist
+/// sections. A normal `swift build` has no release bundle metadata and reports an explicit
+/// development sentinel instead; release packaging rejects that sentinel because the native
+/// executable's `--version` must exactly match the Python package version.
+let agentVersion: String = {
+  guard
+    let shortVersion = Bundle.main.object(
+      forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+    let bundleVersion = Bundle.main.object(
+      forInfoDictionaryKey: "CFBundleVersion") as? String,
+    shortVersion == bundleVersion
+  else {
+    return "0.0.0-dev"
+  }
+  return shortVersion
+}()
+
 /// Wire-level request envelope: `{"v":1,"id":<int>,"op":<str>,"params":{...}}`.
 struct WireRequest: Codable {
   let v: Int

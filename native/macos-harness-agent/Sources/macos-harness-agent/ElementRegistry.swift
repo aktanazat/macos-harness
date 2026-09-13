@@ -1,7 +1,6 @@
-import Foundation
+import ApplicationServices
 
-/// Per-connection registry mapping opaque integer handles to retained AX element references
-/// (or, in tests, plain `AnyObject` stand-ins).
+/// Per-connection registry mapping opaque integer handles to retained AX element references.
 ///
 /// Handles are minted from a monotonically increasing counter that is never rewound, so a
 /// handle issued before `reset()` can never alias a handle issued afterward even though
@@ -22,7 +21,7 @@ final class ElementRegistry {
   private(set) var generation: Int = 0
 
   private var nextHandle: Int = 1
-  private var elements: [Int: AnyObject] = [:]
+  private var elements: [Int: AXUIElement] = [:]
 
   /// FIFO order of live handles, oldest first. `orderHead` marks the first entry that has not
   /// yet been evicted; entries before it are stale and are periodically compacted away so this
@@ -34,7 +33,7 @@ final class ElementRegistry {
 
   /// Registers `element`, returning a fresh handle strictly greater than every handle issued
   /// so far (within this registry's lifetime, across resets).
-  func register(_ element: AnyObject) -> Int {
+  func register(_ element: AXUIElement) -> Int {
     evictOldestIfAtCapacity()
 
     let handle = nextHandle
@@ -49,7 +48,7 @@ final class ElementRegistry {
 
   /// Resolves `handle` to the element it was registered with, or `nil` if the handle is
   /// unknown, was evicted, or predates the most recent `reset()`.
-  func resolve(_ handle: Int) -> AnyObject? {
+  func resolve(_ handle: Int) -> AXUIElement? {
     elements[handle]
   }
 

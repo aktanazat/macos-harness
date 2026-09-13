@@ -393,15 +393,12 @@ def test_operations_weak_host_matches_other_child_surfaces() -> None:
     assert caught.value.code == ErrorCode.UNSUPPORTED_OP
 
 
-def test_operations_used_from_a_different_pid_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Simulates the one thing a real ``fork()`` would do: hand this
-    object to a "process" whose pid no longer matches the one that
-    constructed it. Mirrors
-    `test_client_used_from_a_different_pid_fails_closed` in
-    `test_native_protocol.py` -- the creator pid is monkeypatched
-    directly instead of really forking the test runner."""
-    host, operations = _ops()
-    monkeypatch.setattr(operations, "_creator_pid", operations._creator_pid + 1)
+def test_operations_used_from_a_different_pid_fails_closed() -> None:
+    """A process identity change fails before any operation dispatch."""
+    process_id = [os.getpid()]
+    host = FakeHost()
+    operations = Operations(host, _process_id=lambda: process_id[0])
+    process_id[0] += 1
 
     calls: list[Callable[[], object]] = [
         lambda: operations.press(app="Demo", text="Save"),

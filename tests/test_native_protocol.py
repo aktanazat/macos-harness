@@ -12,14 +12,16 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import socket
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from enum import Enum, auto
 
 import pytest
 
-import macos_harness.native as native_module
+from macos_harness._types import JSONObject
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import (
     AccessibilityPermissionError,
@@ -36,9 +38,14 @@ from macos_harness.native import (
     _NativeHandle,
 )
 
-#: Sentinel script entries.
-CLOSE = object()  # drop the connection without responding
-HANG = object()  # accept the line but never respond and never close
+
+class _AgentAction(Enum):
+    CLOSE = auto()
+    HANG = auto()
+
+
+CLOSE = _AgentAction.CLOSE
+HANG = _AgentAction.HANG
 
 
 class _FakeAgent:
@@ -57,7 +64,7 @@ class _FakeAgent:
     ``received`` before its outcome runs.
     """
 
-    def __init__(self, script: list[Any]) -> None:
+    def __init__(self, script: list[bytes | _AgentAction]) -> None:
         self._script = list(script)
         self.received: list[bytes] = []
         self.server_sock, self.client_sock = socket.socketpair(
@@ -109,7 +116,14 @@ class _FakeAgent:
             self._thread.join(timeout=2.0)
 
 
-def _client(agent: _FakeAgent, *, timeout: float = 2.0, expected_pid: int = 4242) -> NativeClient:
+def _client(
+    agent: _FakeAgent,
+    *,
+    timeout: float = 2.0,
+    expected_pid: int = 4242,
+    max_line_bytes: int = MAX_LINE_BYTES,
+    process_id: Callable[[], int] = os.getpid,
+) -> NativeClient:
     """A ``NativeClient`` adopting ``agent``'s socketpair end, with both
     the connect and request timeouts set to the same value by default --
     matching the old single-``timeout=`` call sites this replaces."""
@@ -118,10 +132,12 @@ def _client(agent: _FakeAgent, *, timeout: float = 2.0, expected_pid: int = 4242
         connect_timeout=timeout,
         request_timeout=timeout,
         expected_pid=expected_pid,
+        max_line_bytes=max_line_bytes,
+        process_id=process_id,
     )
 
 
-def _ok(request_id: int, result: dict[str, Any]) -> bytes:
+def _ok(request_id: int, result: JSONObject) -> bytes:
     payload = {"id": request_id, "ok": True, "result": result}
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode()
 
@@ -129,23 +145,28 @@ def _ok(request_id: int, result: dict[str, Any]) -> bytes:
 def _err(
     request_id: int, code: str, message: str, ax_error: int | None = None
 ) -> bytes:
-    error: dict[str, Any] = {"code": code, "message": message}
+    error: JSONObject = {"code": code, "message": message}
     if ax_error is not None:
         error["ax_error"] = ax_error
     payload = {"id": request_id, "ok": False, "error": error}
     return (json.dumps(payload, separators=(",", ":")) + "\n").encode()
 
 
-def _ping_result(**overrides: Any) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "protocol": PROTOCOL_VERSION,
-        "agent_version": "0.1.0",
-        "pid": 4242,
-        "trusted": True,
-        "uptime_s": 12.5,
+def _ping_result(
+    *,
+    protocol: int = PROTOCOL_VERSION,
+    agent_version: str = "0.1.0",
+    pid: int = 4242,
+    trusted: bool = True,
+    uptime_s: float = 12.5,
+) -> JSONObject:
+    return {
+        "protocol": protocol,
+        "agent_version": agent_version,
+        "pid": pid,
+        "trusted": trusted,
+        "uptime_s": uptime_s,
     }
-    result.update(overrides)
-    return result
 
 
 def test_handshake_rejects_protocol_major_mismatch() -> None:
@@ -233,9 +254,7 @@ def test_oversized_line_rejected_without_oom() -> None:
         agent.close()
 
 
-def test_response_line_at_exactly_the_cap_including_newline_is_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_response_line_at_exactly_the_cap_including_newline_is_accepted() -> None:
     """The read-side cap counts the response's trailing newline: a line
     of exactly ``MAX_LINE_BYTES`` bytes *including* that newline must be
     accepted as a line -- rejected only for not being valid JSON, never
@@ -246,11 +265,10 @@ def test_response_line_at_exactly_the_cap_including_newline_is_accepted(
     each) so the handshake itself still succeeds normally; only the
     scripted ``list_apps`` response after it is sized to the boundary.
     """
-    monkeypatch.setattr(native_module, "MAX_LINE_BYTES", 4096)
     exact = b"x" * 4095 + b"\n"  # 4096 bytes total, including the newline
     agent = _FakeAgent([_ok(1, _ping_result()), exact])
     try:
-        client = _client(agent)
+        client = _client(agent, max_line_bytes=4096)
         with pytest.raises(NativeProtocolError, match="Malformed JSON"):
             client.list_apps()
         assert client.connected is True
@@ -258,14 +276,11 @@ def test_response_line_at_exactly_the_cap_including_newline_is_accepted(
         agent.close()
 
 
-def test_response_line_one_byte_over_the_cap_including_newline_is_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(native_module, "MAX_LINE_BYTES", 4096)
+def test_response_line_one_byte_over_the_cap_including_newline_is_rejected() -> None:
     over = b"x" * 4096 + b"\n"  # 4097 bytes total, including the newline: one over
     agent = _FakeAgent([_ok(1, _ping_result()), over])
     try:
-        client = _client(agent)
+        client = _client(agent, max_line_bytes=4096)
         with pytest.raises(NativeConnectionError, match="exceeded"):
             client.list_apps()
         assert client.connected is False
@@ -287,9 +302,7 @@ def test_oversized_request_is_rejected_before_sending() -> None:
         agent.close()
 
 
-def test_write_side_cap_counts_the_trailing_newline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_write_side_cap_counts_the_trailing_newline() -> None:
     """The write-side cap counts the request's trailing newline: a
     request whose encoded frame is exactly ``MAX_LINE_BYTES`` bytes
     *including* that newline must be sent, not rejected -- one byte more
@@ -298,10 +311,9 @@ def test_write_side_cap_counts_the_trailing_newline(
     The patched cap (4096) stays well above the handshake ping's own
     ~110-byte response so ``connect()`` still succeeds normally.
     """
-    monkeypatch.setattr(native_module, "MAX_LINE_BYTES", 4096)
     agent = _FakeAgent([_ok(1, _ping_result()), _ok(2, {"matches": []})])
     try:
-        client = _client(agent)
+        client = _client(agent, max_line_bytes=4096)
         client.connect()
 
         def _frame_len(text: str) -> int:
@@ -680,18 +692,13 @@ def test_expected_pid_mismatch_is_not_the_connection_error_subclass() -> None:
 # --- fork / process-identity safety --------------------------------------
 
 
-def test_client_used_from_a_different_pid_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Simulates the one thing a real ``fork()`` would do: hand this
-    object to a "process" whose pid no longer matches the one that
-    constructed it. No real ``os.fork()`` is used -- the creator pid is
-    monkeypatched directly, which exercises exactly the same check
-    without forking the test runner itself."""
+def test_client_used_from_a_different_pid_fails_closed() -> None:
+    """A process identity change closes the inherited client before use."""
+    process_id = [os.getpid()]
     agent = _FakeAgent([_ok(1, _ping_result())])
     try:
-        client = _client(agent)
-        monkeypatch.setattr(client, "_creator_pid", client._creator_pid + 1)
+        client = _client(agent, process_id=lambda: process_id[0])
+        process_id[0] += 1
         with pytest.raises(NativeProtocolError, match="fork boundary"):
             client.ping()
         assert client.connected is False

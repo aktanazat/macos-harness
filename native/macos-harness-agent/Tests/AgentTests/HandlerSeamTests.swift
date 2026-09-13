@@ -98,6 +98,20 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertEqual(protocolVersion, 1)
   }
 
+  func testPingReportsTheBuildProvidedAgentVersion() throws {
+    let handlers = AgentHandlers()
+    let response = handlers.handle(WireRequest(v: 1, id: 24, op: "ping", params: .object([:])))
+    XCTAssertTrue(response.ok)
+    guard case .object(let result)? = response.result else {
+      return XCTFail("expected ping's result to decode as a JSON object")
+    }
+    guard case .string(let reportedVersion)? = result["agent_version"] else {
+      return XCTFail("expected ping result to carry a string agent_version field")
+    }
+    XCTAssertEqual(reportedVersion, agentVersion)
+    XCTAssertFalse(reportedVersion.isEmpty)
+  }
+
   func testPingReportsThisProcessOwnProcessIdentifier() throws {
     let handlers = AgentHandlers()
     let response = handlers.handle(WireRequest(v: 1, id: 23, op: "ping", params: .object([:])))
@@ -173,7 +187,7 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
-  func testQueryRejectsOversizedAttributesArray() {
+  func testQueryRejectsTooManyAttributes() {
     let tooMany = (0..<65).map { JSONValue.string("AXAttr\($0)") }
     let response = axQueryResponse(["attributes": .array(tooMany)])
     XCTAssertEqual(response.error?.code, "bad_request")
@@ -235,7 +249,7 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
-  func testElementGetRejectsOversizedAttributesArray() {
+  func testElementGetRejectsTooManyAttributes() {
     let handlers = AgentHandlers(trustCheck: { true })
     let tooMany = (0..<65).map { JSONValue.string("AXAttr\($0)") }
     let response = handlers.handle(

@@ -5,10 +5,18 @@ from __future__ import annotations
 import re
 import weakref
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Unpack
 
 import ApplicationServices as AS
 
+from ._types import (
+    AppState,
+    AppStateOptions,
+    AXNode,
+    AXUIElement,
+    AXValueInput,
+    JSONValue,
+)
 from .errors import ErrorCode, MacOSError
 from .macos import _AX_SAFE_ATTRIBUTES
 
@@ -61,7 +69,7 @@ class Accessibility:
         coordinate_space: str = "screenshot",
         attributes: Iterable[str] = _COMPACT_ATTRIBUTES,
         include_actions: bool = True,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         self._host._ensure_accessibility()
         point = self._host._screen_point(x, y, coordinate_space)
         pid = self._host._pid(app)
@@ -142,7 +150,7 @@ class Accessibility:
         attributes: Iterable[str] = _COMPACT_ATTRIBUTES,
         include_actions: bool = False,
         max_nodes: int = 500,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         return self._host.ax_search(
             element_index=element_index,
             app=app,
@@ -171,7 +179,7 @@ class Accessibility:
         attributes: Iterable[str] = _SAFE_ATTRIBUTES,
         include_actions: bool = False,
         max_nodes: int = 500,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         return self._host.ax_search_all(
             apps=apps,
             search_key=self._search_key(search_key, role),
@@ -202,7 +210,7 @@ class Accessibility:
         max_nodes: int = 500,
         timeout: float = 5.0,
         interval: float = 0.1,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         return self._host.ax_wait(
             app=app,
             all_apps=all_apps,
@@ -267,7 +275,7 @@ class Accessibility:
         max_nodes: int = 500,
         timeout: float = 5.0,
         interval: float = 0.1,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         return self._host.ax_press(
             app=app,
             all_apps=all_apps,
@@ -285,12 +293,12 @@ class Accessibility:
 
     def get(
         self, element_index: int, attributes: str | Iterable[str] = "AXValue"
-    ) -> Any:
+    ) -> JSONValue | dict[str, JSONValue]:
         if isinstance(attributes, str):
             return self._host.get(element_index, attributes)
         return self._host.get_attributes(element_index, attributes)
 
-    def set(self, element_index: int, attribute: str, value: Any) -> None:
+    def set(self, element_index: int, attribute: str, value: AXValueInput) -> None:
         self._host.set(element_index, value, attribute)
 
     def actions(self, element_index: int) -> list[str]:
@@ -300,7 +308,9 @@ class Accessibility:
     def perform(self, element_index: int, action: str = "AXPress") -> None:
         self._host.perform_action(element_index, action)
 
-    def parameterized(self, element_index: int, attribute: str, parameter: Any) -> Any:
+    def parameterized(
+        self, element_index: int, attribute: str, parameter: AXValueInput
+    ) -> JSONValue:
         error, value = AS.AXUIElementCopyParameterizedAttributeValue(
             self._host._local_element(element_index), attribute, parameter, None
         )
@@ -316,9 +326,9 @@ class Accessibility:
             )
         return self._host._jsonable(value)
 
-    def raw(self, element_index: int) -> Any:
+    def raw(self, element_index: int) -> AXUIElement:
         return self._host._local_element(element_index)
 
-    def dump(self, app: str, **kwargs: Any) -> dict[str, Any]:
+    def dump(self, app: str, **kwargs: Unpack[AppStateOptions]) -> AppState:
         kwargs.setdefault("screenshot", False)
         return self._host.get_app_state(app, **kwargs)

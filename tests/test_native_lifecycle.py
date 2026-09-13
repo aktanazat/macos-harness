@@ -20,7 +20,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -111,18 +110,20 @@ main()
 def isolated_native_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> Path:
-    """Isolate executable-resolution tests from this checkout's own real
-    bundled binary, real ``native/`` source tree, and any override left in
-    the ambient environment -- returns the fake package directory the
-    "local SwiftPM release" tier resolves against.
-    """
     monkeypatch.delenv(agent_module._AGENT_BIN_ENV, raising=False)
-    monkeypatch.setattr(
-        agent_module, "_bundled_executable_path", lambda: tmp_path / "bin" / "unbundled"
+    return tmp_path / "native-src"
+
+
+def _resolve_isolated(
+    package_dir: Path,
+    *,
+    build=agent_module._build_executable,
+) -> Path:
+    return agent_module._resolve_executable(
+        bundled_path=package_dir.parent / "bin" / "unbundled",
+        package_dir=package_dir,
+        build=build,
     )
-    package_dir = tmp_path / "native-src"
-    monkeypatch.setattr(agent_module, "_repo_native_package_dir", lambda: package_dir)
-    return package_dir
 
 
 @pytest.fixture
@@ -140,10 +141,16 @@ def launch_with(monkeypatch: pytest.MonkeyPatch, fake_agent_script: Path):
     given ``FAKE_AGENT_MODE``.
     """
 
-    def _launch(mode: str, *, timeout: float = 5.0) -> agent_module.AgentSession:
+    def _launch(
+        mode: str,
+        *,
+        timeout: float = 5.0,
+        spawn=agent_module._spawn,
+        connect=native_module.NativeClient.connect,
+    ) -> agent_module.AgentSession:
         monkeypatch.setenv(agent_module._AGENT_BIN_ENV, str(fake_agent_script))
         monkeypatch.setenv("FAKE_AGENT_MODE", mode)
-        return agent_module.launch(timeout=timeout)
+        return agent_module.launch(timeout=timeout, spawn=spawn, connect=connect)
 
     return _launch
 
@@ -168,7 +175,7 @@ def test_is_local_release_fresh_when_binary_newer_than_manifest_and_sources(
     _touch(package_dir / "Sources" / "Main.swift", age_s=20)
     _touch(binary, age_s=5)
 
-    assert agent_module._is_local_release_fresh(binary) is True
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is True
 
 
 def test_is_local_release_stale_when_a_source_file_is_newer_than_binary(
@@ -180,7 +187,7 @@ def test_is_local_release_stale_when_a_source_file_is_newer_than_binary(
     _touch(package_dir / "Package.swift", age_s=15)
     _touch(package_dir / "Sources" / "Main.swift", age_s=1)  # newer than binary
 
-    assert agent_module._is_local_release_fresh(binary) is False
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is False
 
 
 def test_is_local_release_stale_when_manifest_is_newer_than_binary(
@@ -192,14 +199,16 @@ def test_is_local_release_stale_when_manifest_is_newer_than_binary(
     _touch(package_dir / "Package.swift", age_s=1)  # newer than binary
     _touch(package_dir / "Sources" / "Main.swift", age_s=15)
 
-    assert agent_module._is_local_release_fresh(binary) is False
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is False
 
 
 def test_is_local_release_stale_when_binary_is_missing(
     isolated_native_paths: Path,
 ) -> None:
     binary = isolated_native_paths / ".build" / "release" / agent_module._EXECUTABLE_NAME
-    assert agent_module._is_local_release_fresh(binary) is False
+    assert agent_module._is_local_release_fresh(
+        binary, package_dir=isolated_native_paths
+    ) is False
 
 
 def test_is_local_release_fresh_ignores_test_sources(
@@ -214,7 +223,7 @@ def test_is_local_release_fresh_ignores_test_sources(
     _touch(binary, age_s=5)
     _touch(package_dir / "Tests" / "AgentTests" / "MainTests.swift", age_s=0)
 
-    assert agent_module._is_local_release_fresh(binary) is True
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is True
 
 
 def test_is_local_release_stale_when_manifest_missing_even_if_binary_and_sources_exist(
@@ -228,7 +237,7 @@ def test_is_local_release_stale_when_manifest_missing_even_if_binary_and_sources
     _touch(package_dir / "Sources" / "Main.swift", age_s=20)
     _touch(binary, age_s=5)
 
-    assert agent_module._is_local_release_fresh(binary) is False
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is False
 
 
 def test_is_local_release_stale_when_sources_dir_missing_or_empty(
@@ -242,17 +251,17 @@ def test_is_local_release_stale_when_sources_dir_missing_or_empty(
     _touch(package_dir / "Package.swift", age_s=20)
     _touch(binary, age_s=5)
 
-    assert agent_module._is_local_release_fresh(binary) is False
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is False
 
     (package_dir / "Sources").mkdir(parents=True, exist_ok=True)
-    assert agent_module._is_local_release_fresh(binary) is False
+    assert agent_module._is_local_release_fresh(binary, package_dir=package_dir) is False
 
 
 # --- _ensure_local_release ---------------------------------------------------
 
 
 def test_ensure_local_release_reuses_a_fresh_binary_without_building(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path,
 ) -> None:
     package_dir = isolated_native_paths
     binary = package_dir / ".build" / "release" / agent_module._EXECUTABLE_NAME
@@ -263,13 +272,13 @@ def test_ensure_local_release_reuses_a_fresh_binary_without_building(
     def _boom(**kwargs: object) -> Path:
         raise AssertionError("must not build a binary already known fresh")
 
-    monkeypatch.setattr(agent_module, "_build_executable", _boom)
-
-    assert agent_module._ensure_local_release() == binary
+    assert agent_module._ensure_local_release(
+        package_dir=package_dir, build=_boom
+    ) == binary
 
 
 def test_ensure_local_release_builds_when_stale(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path
 ) -> None:
     package_dir = isolated_native_paths
     binary = package_dir / ".build" / "release" / agent_module._EXECUTABLE_NAME
@@ -277,30 +286,34 @@ def test_ensure_local_release_builds_when_stale(
     _touch(package_dir / "Sources" / "Main.swift", age_s=1)  # newer -> stale
     rebuilt = package_dir / ".build" / "release" / "rebuilt-marker"
     calls: list[str] = []
-    monkeypatch.setattr(
-        agent_module, "_build_executable", lambda **kw: calls.append("build") or rebuilt
-    )
+    def _build(**_kwargs: object) -> Path:
+        calls.append("build")
+        return rebuilt
 
-    assert agent_module._ensure_local_release() == rebuilt
+    assert agent_module._ensure_local_release(
+        package_dir=package_dir, build=_build
+    ) == rebuilt
     assert calls == ["build"]
 
 
 def test_ensure_local_release_builds_when_binary_missing(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path
 ) -> None:
     package_dir = isolated_native_paths
     rebuilt = package_dir / ".build" / "release" / "built-marker"
     calls: list[str] = []
-    monkeypatch.setattr(
-        agent_module, "_build_executable", lambda **kw: calls.append("build") or rebuilt
-    )
+    def _build(**_kwargs: object) -> Path:
+        calls.append("build")
+        return rebuilt
 
-    assert agent_module._ensure_local_release() == rebuilt
+    assert agent_module._ensure_local_release(
+        package_dir=package_dir, build=_build
+    ) == rebuilt
     assert calls == ["build"]
 
 
 def test_ensure_local_release_force_rebuilds_even_when_fresh(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path
 ) -> None:
     package_dir = isolated_native_paths
     binary = package_dir / ".build" / "release" / agent_module._EXECUTABLE_NAME
@@ -308,11 +321,13 @@ def test_ensure_local_release_force_rebuilds_even_when_fresh(
     _touch(package_dir / "Sources" / "Main.swift", age_s=20)
     _touch(binary, age_s=5)  # objectively fresh
     calls: list[str] = []
-    monkeypatch.setattr(
-        agent_module, "_build_executable", lambda **kw: calls.append("build") or binary
-    )
+    def _build(**_kwargs: object) -> Path:
+        calls.append("build")
+        return binary
 
-    agent_module._ensure_local_release(force=True)
+    agent_module._ensure_local_release(
+        force=True, package_dir=package_dir, build=_build
+    )
 
     assert calls == ["build"]
 
@@ -321,14 +336,12 @@ def test_ensure_local_release_force_rebuilds_even_when_fresh(
 
 
 def test_build_executable_returns_local_release_path_directly_without_show_bin_path(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path,
 ) -> None:
     package_dir = isolated_native_paths
     manifest = package_dir / "Package.swift"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text("// swift-tools-version:5.9\n")
-    monkeypatch.setattr(agent_module.shutil, "which", lambda name: "/usr/bin/swift")
-
     calls: list[list[str]] = []
 
     def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -338,28 +351,28 @@ def test_build_executable_returns_local_release_path_directly_without_show_bin_p
                 "must not invoke --show-bin-path when the conventional "
                 "release path already exists after a successful build"
             )
-        binary = agent_module._local_release_path()
+        binary = agent_module._local_release_path(package_dir=package_dir)
         binary.parent.mkdir(parents=True, exist_ok=True)
         binary.write_bytes(b"fake-binary")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(agent_module.subprocess, "run", _fake_run)
+    result = agent_module._build_executable(
+        package_dir=package_dir,
+        which=lambda _name: "/usr/bin/swift",
+        run=_fake_run,
+    )
 
-    result = agent_module._build_executable()
-
-    assert result == agent_module._local_release_path()
+    assert result == agent_module._local_release_path(package_dir=package_dir)
     assert len(calls) == 1
 
 
 def test_build_executable_falls_back_to_show_bin_path_when_conventional_path_missing(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_native_paths: Path, tmp_path: Path
 ) -> None:
     package_dir = isolated_native_paths
     manifest = package_dir / "Package.swift"
     manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text("// swift-tools-version:5.9\n")
-    monkeypatch.setattr(agent_module.shutil, "which", lambda name: "/usr/bin/swift")
-
     alt_bin_dir = tmp_path / "alt-bin"
     alt_binary = alt_bin_dir / agent_module._EXECUTABLE_NAME
     alt_bin_dir.mkdir(parents=True, exist_ok=True)
@@ -372,9 +385,11 @@ def test_build_executable_falls_back_to_show_bin_path_when_conventional_path_mis
         # never created here, forcing the fallback.
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(agent_module.subprocess, "run", _fake_run)
-
-    result = agent_module._build_executable()
+    result = agent_module._build_executable(
+        package_dir=package_dir,
+        which=lambda _name: "/usr/bin/swift",
+        run=_fake_run,
+    )
 
     assert result == alt_binary
 
@@ -389,18 +404,12 @@ def test_resolve_executable_prefers_explicit_override_over_everything(
     override.write_bytes(b"binary")
     override.chmod(0o700)
     monkeypatch.setenv(agent_module._AGENT_BIN_ENV, str(override))
-    monkeypatch.setattr(
-        agent_module,
-        "_bundled_executable_path",
-        lambda: (_ for _ in ()).throw(AssertionError("bundled tier must not run")),
-    )
-    monkeypatch.setattr(
-        agent_module,
-        "_ensure_local_release",
-        lambda **kw: (_ for _ in ()).throw(AssertionError("local-release tier must not run")),
-    )
+    def _fail_build(**_kwargs: object) -> Path:
+        raise AssertionError("local-release tier must not run")
 
-    assert agent_module._resolve_executable() == override.resolve()
+    assert _resolve_isolated(
+        isolated_native_paths, build=_fail_build
+    ) == override.resolve()
 
 
 def test_resolve_executable_raises_when_override_path_does_not_exist(
@@ -459,37 +468,33 @@ def test_resolve_executable_prefers_bundled_over_local_release(
     bundled = tmp_path / "bundled-agent"
     bundled.write_bytes(b"binary")
     bundled.chmod(0o700)
-    monkeypatch.setattr(agent_module, "_bundled_executable_path", lambda: bundled)
-    monkeypatch.setattr(
-        agent_module,
-        "_ensure_local_release",
-        lambda **kw: (_ for _ in ()).throw(AssertionError("local-release tier must not run")),
-    )
+    def _fail_build(**_kwargs: object) -> Path:
+        raise AssertionError("local-release tier must not run")
 
-    assert agent_module._resolve_executable() == bundled.resolve()
+    assert agent_module._resolve_executable(
+        bundled_path=bundled, build=_fail_build
+    ) == bundled.resolve()
 
 
 def test_resolve_executable_falls_through_to_local_release(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    isolated_native_paths: Path, tmp_path: Path
 ) -> None:
     real_binary = tmp_path / "local-release-agent"
     real_binary.write_bytes(b"binary")
     real_binary.chmod(0o700)
-    monkeypatch.setattr(agent_module, "_ensure_local_release", lambda **kw: real_binary)
-
-    assert agent_module._resolve_executable() == real_binary.resolve()
+    assert _resolve_isolated(
+        isolated_native_paths, build=lambda **_kwargs: real_binary
+    ) == real_binary.resolve()
 
 
 def test_resolve_executable_raises_when_nothing_resolves(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path,
 ) -> None:
     def _boom(**kwargs: object) -> Path:
         raise agent_module.AgentUnavailableError("no toolchain")
 
-    monkeypatch.setattr(agent_module, "_build_executable", _boom)
-
     with pytest.raises(agent_module.AgentUnavailableError, match="no toolchain"):
-        agent_module._resolve_executable()
+        _resolve_isolated(isolated_native_paths, build=_boom)
 
 
 # --- _normalize_child_fd: local child-endpoint fd hygiene -------------------
@@ -539,15 +544,16 @@ def test_launch_succeeds_verifies_popen_pid_and_closes_cleanly(launch_with) -> N
 
 
 def test_launch_raises_agent_unavailable_when_no_executable_resolves(
-    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+    isolated_native_paths: Path,
 ) -> None:
-    def _boom(**kwargs: Any) -> Path:
+    def _boom(**_kwargs: object) -> Path:
         raise agent_module.AgentUnavailableError("no toolchain")
 
-    monkeypatch.setattr(agent_module, "_build_executable", _boom)
+    def _resolve() -> Path:
+        return _resolve_isolated(isolated_native_paths, build=_boom)
 
     with pytest.raises(agent_module.AgentUnavailableError, match="no toolchain"):
-        agent_module.launch()
+        agent_module.launch(resolve_executable=_resolve)
 
 
 def test_launch_raises_agent_unavailable_when_the_binary_cannot_be_spawned(
@@ -580,7 +586,7 @@ def test_launch_falls_back_eligible_on_timeout_before_a_valid_ping(launch_with) 
 
 
 def test_launch_hard_fails_on_pid_mismatch_and_still_reaps_the_child(
-    launch_with, monkeypatch: pytest.MonkeyPatch
+    launch_with
 ) -> None:
     """A complete, well-formed response *did* come back -- just reporting
     the wrong pid. That is never fallback-eligible, unlike EOF/timeout."""
@@ -592,10 +598,8 @@ def test_launch_hard_fails_on_pid_mismatch_and_still_reaps_the_child(
         captured.append(process)
         return process
 
-    monkeypatch.setattr(agent_module, "_spawn", _spy_spawn)
-
     with pytest.raises(native_module.NativeProtocolError) as excinfo:
-        launch_with("wrong_pid")
+        launch_with("wrong_pid", spawn=_spy_spawn)
 
     assert not isinstance(excinfo.value, native_module.NativeConnectionError)
     assert not isinstance(excinfo.value, agent_module.AgentUnavailableError)
@@ -606,7 +610,7 @@ def test_launch_hard_fails_on_pid_mismatch_and_still_reaps_the_child(
 
 
 def test_launch_hard_fails_on_malformed_ping_and_still_reaps_the_child(
-    launch_with, monkeypatch: pytest.MonkeyPatch
+    launch_with
 ) -> None:
     captured: list[subprocess.Popen] = []
     real_spawn = agent_module._spawn
@@ -616,10 +620,8 @@ def test_launch_hard_fails_on_malformed_ping_and_still_reaps_the_child(
         captured.append(process)
         return process
 
-    monkeypatch.setattr(agent_module, "_spawn", _spy_spawn)
-
     with pytest.raises(native_module.NativeProtocolError) as excinfo:
-        launch_with("malformed")
+        launch_with("malformed", spawn=_spy_spawn)
 
     assert not isinstance(excinfo.value, native_module.NativeConnectionError)
     assert not isinstance(excinfo.value, agent_module.AgentUnavailableError)
@@ -657,27 +659,30 @@ def test_launch_reraises_a_non_oserror_baseexception_from_spawn_after_cleanup(
     created: list[socket.socket] = []
     real_socketpair = socket.socketpair
 
-    def _spy_socketpair(*args: object, **kwargs: object) -> tuple[socket.socket, socket.socket]:
-        pair = real_socketpair(*args, **kwargs)
+    def _spy_socketpair(
+        family: int, socket_type: int
+    ) -> tuple[socket.socket, socket.socket]:
+        pair = real_socketpair(family, socket_type)
         created.append(pair[0])
         return pair
 
-    monkeypatch.setattr(agent_module.socket, "socketpair", _spy_socketpair)
-    monkeypatch.setattr(
-        agent_module,
-        "_spawn",
-        lambda binary, child_sock: (_ for _ in ()).throw(KeyboardInterrupt()),
-    )
+    def _interrupt_spawn(binary: Path, child_sock: socket.socket) -> subprocess.Popen[bytes]:
+        del binary, child_sock
+        raise KeyboardInterrupt()
 
     with pytest.raises(KeyboardInterrupt):
-        agent_module.launch(timeout=2.0)
+        agent_module.launch(
+            timeout=2.0,
+            socket_pair=_spy_socketpair,
+            spawn=_interrupt_spawn,
+        )
 
     assert len(created) == 1
     assert created[0].fileno() == -1  # the parent-side endpoint was closed
 
 
 def test_launch_reraises_a_non_connection_baseexception_from_handshake_and_reaps_child(
-    launch_with, monkeypatch: pytest.MonkeyPatch
+    launch_with
 ) -> None:
     """A ``BaseException`` from the handshake that is not
     ``NativeConnectionError`` must propagate unchanged -- never reframed
@@ -692,18 +697,16 @@ def test_launch_reraises_a_non_connection_baseexception_from_handshake_and_reaps
         captured.append(process)
         return process
 
-    monkeypatch.setattr(agent_module, "_spawn", _spy_spawn)
-
     class _SimulatedBug(RuntimeError):
         pass
 
     def _boom_connect(self) -> None:
         raise _SimulatedBug("simulated bug during connect")
 
-    monkeypatch.setattr(native_module.NativeClient, "connect", _boom_connect)
-
     with pytest.raises(_SimulatedBug):
-        launch_with("ok", timeout=2.0)
+        launch_with(
+            "ok", timeout=2.0, spawn=_spy_spawn, connect=_boom_connect
+        )
 
     assert len(captured) == 1
     captured[0].wait(timeout=2.0)
@@ -812,14 +815,37 @@ class _FakeClient:
             self._on_close()
 
 
-def test_close_session_skips_signaling_a_child_that_exits_on_eof_alone(
-    monkeypatch: pytest.MonkeyPatch,
+def _close_fake_session(
+    process: _FakeProcess,
+    client: _FakeClient,
+    *,
+    timeout: float = agent_module._DEFAULT_CLOSE_TIMEOUT,
 ) -> None:
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
+    agent_module._close_session(
+        process,
+        client,
+        timeout=timeout,
+        eof_grace_period=0.05,
+        kill_grace_period=0.2,
+    )
+
+
+def _fake_session(
+    process: _FakeProcess, client: _FakeClient
+) -> agent_module.AgentSession:
+    return agent_module.AgentSession(
+        process=process,
+        client=client,
+        _eof_grace_period=0.05,
+        _kill_grace_period=0.2,
+    )
+
+
+def test_close_session_skips_signaling_a_child_that_exits_on_eof_alone() -> None:
     process = _FakeProcess(pid=11111)
     client = _FakeClient(on_close=process.mark_exited)
 
-    agent_module._close_session(process, client)
+    _close_fake_session(process, client)
 
     assert client.close_calls == 1
     assert process.terminate_calls == 0
@@ -827,65 +853,54 @@ def test_close_session_skips_signaling_a_child_that_exits_on_eof_alone(
     assert process.returncode is not None
 
 
-def test_close_session_terminates_a_child_still_alive_after_eof_grace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
+def test_close_session_terminates_a_child_still_alive_after_eof_grace() -> None:
     process = _FakeProcess(pid=22222)
     process.exit_on_terminate()
     client = _FakeClient()
 
-    agent_module._close_session(process, client, timeout=2.0)
+    _close_fake_session(process, client, timeout=2.0)
 
     assert process.terminate_calls == 1
     assert process.kill_calls == 0
     assert process.returncode is not None
 
 
-def test_close_session_escalates_to_kill_when_terminate_is_ignored(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
-    monkeypatch.setattr(agent_module, "_KILL_GRACE_PERIOD", 0.2)
+def test_close_session_escalates_to_kill_when_terminate_is_ignored() -> None:
     process = _FakeProcess(pid=33333)
     process.exit_on_kill()
     client = _FakeClient()
 
-    agent_module._close_session(process, client, timeout=0.05)
+    _close_fake_session(process, client, timeout=0.05)
 
     assert process.terminate_calls == 1
     assert process.kill_calls == 1
     assert process.returncode is not None
 
 
-def test_close_session_is_fully_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
+def test_close_session_is_fully_idempotent() -> None:
     process = _FakeProcess(pid=44444)
     process.exit_on_terminate()
     client = _FakeClient()
 
-    agent_module._close_session(process, client, timeout=2.0)
-    agent_module._close_session(process, client, timeout=2.0)
+    _close_fake_session(process, client, timeout=2.0)
+    _close_fake_session(process, client, timeout=2.0)
 
     assert client.close_calls == 2  # NativeClient.close() is itself a no-op the 2nd time
     assert process.terminate_calls == 1  # never re-signaled once reaped
     assert process.kill_calls == 0
 
 
-def test_close_session_never_signals_a_different_process(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_close_session_never_signals_a_different_process() -> None:
     """Cleanup is always scoped to the exact ``Popen`` object it is given
     -- never a bare pid that could, by construction or coincidence,
     collide with some other process this call has no business touching.
     """
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
     target = _FakeProcess(pid=55555)
     target.exit_on_terminate()
     unrelated = _FakeProcess(pid=55555)  # same pid value, a distinct object
     client = _FakeClient()
 
-    agent_module._close_session(target, client, timeout=2.0)
+    _close_fake_session(target, client, timeout=2.0)
 
     assert target.terminate_calls == 1
     assert unrelated.terminate_calls == 0
@@ -893,44 +908,35 @@ def test_close_session_never_signals_a_different_process(
     assert unrelated.returncode is None
 
 
-def test_close_session_tolerates_terminate_racing_process_exit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_close_session_tolerates_terminate_racing_process_exit() -> None:
     """The child can legitimately exit in the narrow window between our
     own ``poll()`` check and the ``terminate()`` call itself;
     ``ProcessLookupError`` from that race must never propagate."""
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
     process = _FakeProcess(pid=66601)
     process.raise_on_terminate(ProcessLookupError())
     client = _FakeClient()
 
-    agent_module._close_session(process, client, timeout=0.2)  # must not raise
+    _close_fake_session(process, client, timeout=0.2)  # must not raise
 
     assert process.terminate_calls == 1
 
 
-def test_close_session_tolerates_kill_racing_process_exit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
+def test_close_session_tolerates_kill_racing_process_exit() -> None:
     process = _FakeProcess(pid=66602)
     process.raise_on_kill(ProcessLookupError())
     client = _FakeClient()
 
-    agent_module._close_session(process, client, timeout=0.05)  # must not raise
+    _close_fake_session(process, client, timeout=0.05)  # must not raise
 
     assert process.terminate_calls == 1
     assert process.kill_calls == 1
 
 
-def test_agent_session_close_delegates_to_close_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
+def test_agent_session_close_delegates_to_close_session() -> None:
     process = _FakeProcess(pid=66666)
     process.exit_on_terminate()
     client = _FakeClient()
-    session = agent_module.AgentSession(process=process, client=client)
+    session = _fake_session(process, client)
 
     assert session.pid == 66666
     session.close(timeout=2.0)
@@ -939,17 +945,14 @@ def test_agent_session_close_delegates_to_close_session(
     assert process.terminate_calls == 1
 
 
-def test_agent_session_close_serializes_concurrent_callers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_agent_session_close_serializes_concurrent_callers() -> None:
     """Two threads racing to close the *same* session must never both
     observe the child as "still running" and both escalate a signal to
     it independently."""
-    monkeypatch.setattr(agent_module, "_EOF_GRACE_PERIOD", 0.05)
     process = _FakeProcess(pid=77777)
     process.exit_on_terminate()
     client = _FakeClient()
-    session = agent_module.AgentSession(process=process, client=client)
+    session = _fake_session(process, client)
 
     barrier = threading.Barrier(2)
 

@@ -25,7 +25,10 @@ jobs:
       - run: uv run pytest -m "not native"
       - run: swift test
         working-directory: native/macos-harness-agent
-      - run: scripts/build-universal-agent.sh
+      - name: Build the ad-hoc-signed universal2 agent
+        run: scripts/build-universal-agent.sh
+      - name: Verify the installed-wheel native handshake
+        run: uv run pytest -m native tests/test_packaging.py -k installed_wheel_handshake
       - run: uv build --sdist --wheel
       - name: Verify exactly one universal2 wheel was built from source
         shell: bash

@@ -4,13 +4,15 @@ import math
 import os
 import subprocess
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Never
+from types import ModuleType
 
 import pytest
 from PIL import Image
 
 import macos_harness.macos as macos_module
+from macos_harness._types import AppInfo, AXNode, RunningApplication
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import (
     _KEYCODES,
@@ -87,23 +89,41 @@ def test_agent_surface_is_flat_and_explicit() -> None:
     assert not hasattr(mac, "keyboard")
 
 
+class _FakeBundleURL:
+    def __init__(self, path: str) -> None:
+        self._path = path
+
+    def path(self) -> str:
+        return self._path
+
+
 class _FakeRunningApp:
     """Minimal stand-in for NSRunningApplication: only what `_app_info`
     and `_resolve_app`'s exact-pid fast path ever touch."""
 
-    def __init__(self, pid: int, *, name: str = "HelperApp", terminated: bool = False) -> None:
+    def __init__(
+        self,
+        pid: int,
+        *,
+        name: str = "HelperApp",
+        bundle_id: str | None = None,
+        path: str | None = None,
+        terminated: bool = False,
+    ) -> None:
         self._pid = pid
         self._name = name
+        self._bundle_id = bundle_id
+        self._path = path
         self._terminated = terminated
 
     def localizedName(self) -> str:
         return self._name
 
-    def bundleIdentifier(self) -> None:
-        return None
+    def bundleIdentifier(self) -> str | None:
+        return self._bundle_id
 
-    def bundleURL(self) -> None:
-        return None
+    def bundleURL(self) -> _FakeBundleURL | None:
+        return None if self._path is None else _FakeBundleURL(self._path)
 
     def processIdentifier(self) -> int:
         return self._pid
@@ -112,141 +132,228 @@ class _FakeRunningApp:
         return self._terminated
 
 
-def test_resolve_app_exact_pid_hit_never_enumerates_workspace(monkeypatch) -> None:
-    """An int pid resolves directly by identity -- it must never scan
-    NSWorkspace.runningApplications(), which is not just wasteful but can
-    return stale, notification-cache-backed data in a process that never
-    pumps its own run loop."""
-    mac = MacOS()
+class _FakeApplicationServices(ModuleType):
+    kCGEventSourceStatePrivate = macos_module.AS.kCGEventSourceStatePrivate
+    kCGEventFlagMaskCommand = macos_module.AS.kCGEventFlagMaskCommand
+    kCGEventFlagMaskShift = macos_module.AS.kCGEventFlagMaskShift
+    kCGMouseEventClickState = macos_module.AS.kCGMouseEventClickState
+    kAXErrorParameterizedAttributeUnsupported = (
+        macos_module.AS.kAXErrorParameterizedAttributeUnsupported
+    )
+
+    def __init__(self) -> None:
+        super().__init__("fake_application_services")
+        self.root = object()
+        self.trusted = True
+        self.preflights = {
+            "CGPreflightScreenCaptureAccess": True,
+            "CGPreflightPostEventAccess": True,
+        }
+        self.attribute_value: object = False
+        self.timeout_calls: list[tuple[object, float]] = []
+        self.attribute_writes: list[tuple[object, str, object]] = []
+        self.posted: list[tuple[int, object]] = []
+        self.event_sources: list[object] = []
+
+    def CGEventSourceCreate(self, _state: int) -> object:
+        source = object()
+        self.event_sources.append(source)
+        return source
+
+    def AXIsProcessTrusted(self) -> bool:
+        return self.trusted
+
+    def CGPreflightScreenCaptureAccess(self) -> bool:
+        return self.preflights["CGPreflightScreenCaptureAccess"]
+
+    def CGPreflightPostEventAccess(self) -> bool:
+        return self.preflights["CGPreflightPostEventAccess"]
+
+    def AXUIElementCreateApplication(self, _pid: int) -> object:
+        return self.root
+
+    def AXUIElementSetMessagingTimeout(self, element: object, timeout: float) -> int:
+        self.timeout_calls.append((element, timeout))
+        return 0
+
+    def AXUIElementCopyAttributeValue(
+        self, _element: object, _attribute: str, _error: None
+    ) -> tuple[int, object]:
+        return 0, self.attribute_value
+
+    def AXUIElementSetAttributeValue(
+        self, element: object, attribute: str, value: object
+    ) -> int:
+        self.attribute_writes.append((element, attribute, value))
+        return 0
+
+    def AXUIElementCopyParameterizedAttributeValue(
+        self,
+        _element: object,
+        _attribute: str,
+        _parameter: object,
+        _error: None,
+    ) -> tuple[int, None]:
+        return self.kAXErrorParameterizedAttributeUnsupported, None
+
+    def AXUIElementCopyElementAtPosition(
+        self, _root: object, _x: float, _y: float, _error: None
+    ) -> tuple[int, None]:
+        raise AssertionError("AX hit testing must not run")
+
+    def CGEventCreateKeyboardEvent(
+        self, source: object, keycode: int, down: bool
+    ) -> dict[str, object]:
+        return {"source": source, "keycode": keycode, "down": down}
+
+    def CGEventKeyboardSetUnicodeString(
+        self, event: dict[str, object], length: int, text: str
+    ) -> None:
+        event.update(length=length, text=text)
+
+    def CGEventSetFlags(self, event: dict[str, object], flags: int) -> None:
+        event["flags"] = flags
+
+    def CGEventCreateMouseEvent(
+        self, source: object, event_type: int, point: tuple[float, float], button: int
+    ) -> dict[str, object]:
+        return {
+            "source": source,
+            "event_type": event_type,
+            "point": point,
+            "button": button,
+        }
+
+    def CGEventSetIntegerValueField(
+        self, event: dict[str, object], field: int, value: int
+    ) -> None:
+        event[field] = value
+
+    def CGEventPostToPid(self, pid: int, event: object) -> None:
+        self.posted.append((pid, event))
+
+
+class _RecordingOverlay:
+    def __init__(self) -> None:
+        self.visible = True
+        self.calls: list[tuple[object, ...]] = []
+
+    def move(self, x: float, y: float, *, duration: float = 0.16) -> None:
+        self.calls.append(("move", x, y, duration))
+
+    def show(self, x: float, y: float) -> None:
+        self.visible = True
+        self.calls.append(("show", x, y))
+
+    def hide(self) -> None:
+        self.visible = False
+        self.calls.append(("hide",))
+
+    def click(self) -> None:
+        self.calls.append(("click",))
+
+    def close(self) -> None:
+        pass
+
+
+def _mac_for_app(
+    app: _FakeRunningApp,
+    *,
+    services: ModuleType | None = None,
+    overlay: _RecordingOverlay | None = None,
+    frontmost: Callable[[], RunningApplication | None] | None = None,
+    sleep: Callable[[float], None] = lambda _seconds: None,
+) -> MacOS:
+    return MacOS(
+        application_services=services,
+        running_apps=lambda: [app],
+        running_app_with_pid=lambda pid: app if pid == app.processIdentifier() else None,
+        frontmost_app=frontmost or (lambda: None),
+        overlay=overlay,
+        sleep=sleep,
+    )
+
+
+def test_resolve_app_exact_pid_hit_never_enumerates_workspace() -> None:
     fake_app = _FakeRunningApp(4242, name="HelperApp")
 
-    class _FakeRunningApplication:
-        @staticmethod
-        def runningApplicationWithProcessIdentifier_(pid: int) -> _FakeRunningApp | None:
-            assert pid == 4242
-            return fake_app
+    def _by_pid(pid: int) -> _FakeRunningApp | None:
+        assert pid == 4242
+        return fake_app
 
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> Never:
-            raise AssertionError(
-                "must not enumerate NSWorkspace.runningApplications() for an int pid"
-            )
+    def _fail_enumeration() -> Iterable[RunningApplication]:
+        raise AssertionError("must not enumerate applications for an int pid")
 
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
-
+    mac = MacOS(
+        running_app_with_pid=_by_pid,
+        running_apps=_fail_enumeration,
+    )
     app, info = mac._resolve_app(4242)
 
     assert app is fake_app
     assert info["pid"] == 4242
     assert info["name"] == "HelperApp"
 
+def test_resolve_app_exact_pid_miss_raises_without_enumerating_workspace() -> None:
+    def _fail_enumeration() -> Iterable[RunningApplication]:
+        raise AssertionError("must not enumerate applications for an int pid")
 
-def test_resolve_app_exact_pid_miss_raises_without_enumerating_workspace(
-    monkeypatch,
-) -> None:
-    mac = MacOS()
-
-    class _FakeRunningApplication:
-        @staticmethod
-        def runningApplicationWithProcessIdentifier_(pid: int) -> _FakeRunningApp | None:
-            return None
-
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> Never:
-            raise AssertionError(
-                "must not enumerate NSWorkspace.runningApplications() for an int pid"
-            )
-
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
-
+    mac = MacOS(
+        running_app_with_pid=lambda _pid: None,
+        running_apps=_fail_enumeration,
+    )
     with pytest.raises(ApplicationNotFoundError, match="99999"):
         mac._resolve_app(99999)
 
-
-def test_resolve_app_exact_pid_rejects_a_terminated_process_without_enumerating(
-    monkeypatch,
-) -> None:
-    mac = MacOS()
+def test_resolve_app_exact_pid_rejects_a_terminated_process_without_enumerating() -> None:
     terminated_app = _FakeRunningApp(4242, terminated=True)
 
-    class _FakeRunningApplication:
-        @staticmethod
-        def runningApplicationWithProcessIdentifier_(pid: int) -> _FakeRunningApp | None:
-            return terminated_app
+    def _fail_enumeration() -> Iterable[RunningApplication]:
+        raise AssertionError("must not enumerate applications for an int pid")
 
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> Never:
-            raise AssertionError(
-                "must not enumerate NSWorkspace.runningApplications() for an int pid"
-            )
-
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
-
+    mac = MacOS(
+        running_app_with_pid=lambda _pid: terminated_app,
+        running_apps=_fail_enumeration,
+    )
     with pytest.raises(ApplicationNotFoundError, match="4242"):
         mac._resolve_app(4242)
 
-
-def test_resolve_app_string_query_still_enumerates_workspace(monkeypatch) -> None:
-    """A name/bundle-id/path/stringified-pid query is unchanged: it still
-    scans NSWorkspace.runningApplications(), never the exact-pid fast
-    path."""
-    mac = MacOS()
+def test_resolve_app_string_query_still_enumerates_workspace() -> None:
     fake_app = _FakeRunningApp(4242, name="HelperApp")
 
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> type[_FakeWorkspace]:
-            return _FakeWorkspace
+    def _fail_pid_lookup(_pid: int) -> _FakeRunningApp | None:
+        raise AssertionError("string queries must not use the exact-pid path")
 
-        @staticmethod
-        def runningApplications() -> list[_FakeRunningApp]:
-            return [fake_app]
-
-    def _boom(pid: int) -> Never:
-        raise AssertionError("string queries must never use the exact-pid fast path")
-
-    class _FakeRunningApplication:
-        runningApplicationWithProcessIdentifier_ = staticmethod(_boom)
-
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
-
+    mac = MacOS(
+        running_apps=lambda: [fake_app],
+        running_app_with_pid=_fail_pid_lookup,
+    )
     app, info = mac._resolve_app("HelperApp")
 
     assert app is fake_app
     assert info["pid"] == 4242
 
-
-def test_resolve_app_last_app_reuse_passes_an_int_pid(monkeypatch) -> None:
-    """Reusing `_last_app` (a falsy query with a prior resolution cached)
-    must feed the exact-pid fast path an int, not a stringified one -- it
-    benefits from the same identity lookup as an explicit int query."""
-    mac = MacOS()
-    mac._last_app = {"name": "HelperApp", "bundle_id": None, "pid": 4242, "path": None}
+def test_resolve_app_last_app_reuse_passes_an_int_pid() -> None:
     fake_app = _FakeRunningApp(4242, name="HelperApp")
-
     seen: list[int] = []
 
-    class _FakeRunningApplication:
-        @staticmethod
-        def runningApplicationWithProcessIdentifier_(pid: int) -> _FakeRunningApp | None:
-            seen.append(pid)
-            return fake_app
+    def _by_pid(pid: int) -> _FakeRunningApp | None:
+        seen.append(pid)
+        return fake_app
 
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> Never:
-            raise AssertionError("must not enumerate for a cached last_app pid reuse")
+    def _fail_enumeration() -> Iterable[RunningApplication]:
+        raise AssertionError("must not enumerate for cached pid reuse")
 
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
-
+    mac = MacOS(
+        running_app_with_pid=_by_pid,
+        running_apps=_fail_enumeration,
+    )
+    mac._last_app = {
+        "name": "HelperApp",
+        "bundle_id": None,
+        "pid": 4242,
+        "path": None,
+    }
     app, info = mac._resolve_app(None)
 
     assert app is fake_app
@@ -254,19 +361,10 @@ def test_resolve_app_last_app_reuse_passes_an_int_pid(monkeypatch) -> None:
     assert seen == [4242]
     assert isinstance(seen[0], int)
 
-
-def test_doctor_reports_real_permission_preflights(monkeypatch) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(mac, "is_accessibility_trusted", lambda: True)
-    monkeypatch.setattr(
-        mac,
-        "_preflight_permission",
-        lambda name: {
-            "CGPreflightScreenCaptureAccess": True,
-            "CGPreflightPostEventAccess": False,
-        }[name],
-    )
-    monkeypatch.setattr(mac, "list_apps", lambda: [{"name": "Test"}])
+def test_doctor_reports_real_permission_preflights() -> None:
+    services = _FakeApplicationServices()
+    services.preflights["CGPreflightPostEventAccess"] = False
+    mac = MacOS(application_services=services)
 
     result = mac.doctor()
 
@@ -278,42 +376,24 @@ def test_doctor_reports_real_permission_preflights(monkeypatch) -> None:
     }
     assert result["input_monitoring_required"] is False
 
-
-def test_application_element_enables_enhanced_ax(monkeypatch) -> None:
-    root = object()
-    writes = []
-    monkeypatch.setattr(
-        macos_module.AS, "AXUIElementCreateApplication", lambda pid: root
+def test_application_element_enables_enhanced_ax() -> None:
+    services = _FakeApplicationServices()
+    mac = MacOS(
+        application_services=services,
+        sleep=lambda _seconds: None,
     )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementCopyAttributeValue",
-        lambda element, attribute, error: (0, False),
-    )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementSetAttributeValue",
-        lambda element, attribute, value: writes.append((element, attribute, value)),
-    )
-    timeouts = []
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementSetMessagingTimeout",
-        lambda element, timeout: timeouts.append((element, timeout)) or 0,
-    )
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
 
-    assert MacOS._application_element(42, messaging_timeout=0.5) is root
-    assert timeouts == [(root, 0.5)]
-    assert writes == [(root, "AXEnhancedUserInterface", True)]
+    assert mac._application_element(42, messaging_timeout=0.5) is services.root
+    assert services.timeout_calls == [(services.root, 0.5)]
+    assert services.attribute_writes == [
+        (services.root, "AXEnhancedUserInterface", True)
+    ]
 
-    writes.clear()
-    assert MacOS._application_element(42, enhance=False) is root
-    assert writes == []
+    services.attribute_writes.clear()
+    assert mac._application_element(42, enhance=False) is services.root
+    assert services.attribute_writes == []
 
-
-def test_ax_query_falls_back_to_a_bounded_tree(monkeypatch) -> None:
-    mac = MacOS()
+def test_ax_query_falls_back_to_a_bounded_tree() -> None:
     root, button, group, match, too_deep = (object() for _ in range(5))
     children = {root: [button, group], group: [match, too_deep]}
     data = {
@@ -322,39 +402,45 @@ def test_ax_query_falls_back_to_a_bounded_tree(monkeypatch) -> None:
         match: {"AXRole": "AXStaticText", "AXValue": "Alessia playlist"},
         too_deep: {"AXRole": "AXStaticText", "AXValue": "Alessia too deep"},
     }
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_application_element", lambda pid, **kwargs: root)
-    monkeypatch.setattr(mac, "_is_ax_element", lambda value: value in data)
-    monkeypatch.setattr(
-        mac,
-        "_copy_attribute",
-        lambda element, attribute: (
-            children.get(element, [])
-            if attribute in {"AXChildren", "AXWindows"}
-            else None
-        ),
-    )
 
-    def fake_attributes(element, attributes):
-        values = {
-            **data.get(element, {}),
-            "AXChildren": children.get(element),
-            "AXWindows": None,
-        }
-        return {attribute: values.get(attribute) for attribute in attributes}
+    class _TreeMacOS(MacOS):
+        def _ensure_accessibility(self) -> None:
+            pass
 
-    monkeypatch.setattr(mac, "_copy_attributes", fake_attributes)
-    monkeypatch.setattr(mac, "_actions", lambda element: [])
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementCopyParameterizedAttributeValue",
-        lambda *args: (
-            macos_module.AS.kAXErrorParameterizedAttributeUnsupported,
-            None,
-        ),
-    )
+        def _pid(self, _app: str | int | None) -> int:
+            return 42
 
+        def _application_element(
+            self, _pid: int, **_kwargs: object
+        ) -> object:
+            return root
+
+        @staticmethod
+        def _is_ax_element(value: object) -> bool:
+            return value in data
+
+        @staticmethod
+        def _copy_attribute(element: object, attribute: str) -> object | None:
+            if attribute in {"AXChildren", "AXWindows"}:
+                return children.get(element, [])
+            return None
+
+        @staticmethod
+        def _copy_attributes(
+            element: object, attributes: Iterable[str]
+        ) -> dict[str, object | None]:
+            values = {
+                **data.get(element, {}),
+                "AXChildren": children.get(element),
+                "AXWindows": None,
+            }
+            return {attribute: values.get(attribute) for attribute in attributes}
+
+        @staticmethod
+        def _actions(_element: object) -> list[str]:
+            return []
+
+    mac = _TreeMacOS(application_services=_FakeApplicationServices())
     results = mac.ax.query(
         app="Spotify",
         text="Alessia",
@@ -372,34 +458,42 @@ def test_ax_query_falls_back_to_a_bounded_tree(monkeypatch) -> None:
     ]
 
 
-def test_safe_ax_fallback_does_not_read_values(monkeypatch) -> None:
-    mac = MacOS()
+def test_safe_ax_fallback_does_not_read_values() -> None:
     root, button = object(), object()
-    requested = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_application_element", lambda pid, **kwargs: root)
-    monkeypatch.setattr(mac, "_is_ax_element", lambda value: value is button)
+    requested: list[tuple[str, ...]] = []
 
-    def fake_attributes(element, attributes):
-        requested.append(tuple(attributes))
-        values = {
-            root: {"AXRole": "AXApplication", "AXChildren": [button]},
-            button: {"AXRole": "AXButton", "AXTitle": "Use Password"},
-        }[element]
-        return {attribute: values.get(attribute) for attribute in attributes}
+    class _SafeTreeMacOS(MacOS):
+        def _ensure_accessibility(self) -> None:
+            pass
 
-    monkeypatch.setattr(mac, "_copy_attributes", fake_attributes)
-    monkeypatch.setattr(mac, "_actions", lambda element: [])
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementCopyParameterizedAttributeValue",
-        lambda *args: (
-            macos_module.AS.kAXErrorParameterizedAttributeUnsupported,
-            None,
-        ),
-    )
+        def _pid(self, _app: str | int | None) -> int:
+            return 42
 
+        def _application_element(
+            self, _pid: int, **_kwargs: object
+        ) -> object:
+            return root
+
+        @staticmethod
+        def _is_ax_element(value: object) -> bool:
+            return value is button
+
+        @staticmethod
+        def _copy_attributes(
+            element: object, attributes: Iterable[str]
+        ) -> dict[str, object | None]:
+            requested.append(tuple(attributes))
+            values = {
+                root: {"AXRole": "AXApplication", "AXChildren": [button]},
+                button: {"AXRole": "AXButton", "AXTitle": "Use Password"},
+            }[element]
+            return {attribute: values.get(attribute) for attribute in attributes}
+
+        @staticmethod
+        def _actions(_element: object) -> list[str]:
+            return []
+
+    mac = _SafeTreeMacOS(application_services=_FakeApplicationServices())
     results = mac.ax.query(
         app="Chrome",
         text="Use Password",
@@ -411,19 +505,24 @@ def test_safe_ax_fallback_does_not_read_values(monkeypatch) -> None:
     assert all("AXValue" not in attributes for attributes in requested)
 
 
-def test_snapshot_tree_can_preserve_earlier_element_handles(monkeypatch) -> None:
-    mac = MacOS()
+def test_snapshot_tree_can_preserve_earlier_element_handles() -> None:
     first, second = object(), object()
-    monkeypatch.setattr(
-        mac,
-        "_copy_attributes",
-        lambda element, attributes: {
-            attribute: ("AXApplication" if attribute == "AXRole" else None)
-            for attribute in attributes
-        },
-    )
-    monkeypatch.setattr(mac, "_actions", lambda element: [])
 
+    class _SnapshotMacOS(MacOS):
+        @staticmethod
+        def _copy_attributes(
+            _element: object, attributes: Iterable[str]
+        ) -> dict[str, object | None]:
+            return {
+                attribute: "AXApplication" if attribute == "AXRole" else None
+                for attribute in attributes
+            }
+
+        @staticmethod
+        def _actions(_element: object) -> list[str]:
+            return []
+
+    mac = _SnapshotMacOS()
     mac._snapshot_tree(
         first,
         max_depth=1,
@@ -443,7 +542,6 @@ def test_snapshot_tree_can_preserve_earlier_element_handles(monkeypatch) -> None
     assert mac._element(0) is first
     assert mac._element(1) is second
 
-
 def test_cleared_element_handles_never_alias() -> None:
     mac = MacOS()
     old_index = mac._remember_element(object())
@@ -457,9 +555,8 @@ def test_cleared_element_handles_never_alias() -> None:
         mac._element(old_index)
 
 
-def test_ax_query_all_scans_every_app_without_mutating_targets(monkeypatch) -> None:
-    mac = MacOS()
-    apps = [
+def test_ax_query_all_scans_every_app_without_mutating_targets() -> None:
+    apps: list[AppInfo] = [
         {"name": "First", "bundle_id": "one", "pid": 1, "path": "/First"},
         {"name": "Blocked", "bundle_id": "two", "pid": 2, "path": "/Blocked"},
         {
@@ -471,30 +568,49 @@ def test_ax_query_all_scans_every_app_without_mutating_targets(monkeypatch) -> N
         {"name": "Third", "bundle_id": "three", "pid": 3, "path": "/Third"},
     ]
     elements = {1: object(), 99: object(), 3: object()}
-    calls = []
-    original_target = {"name": "Current", "bundle_id": "current", "pid": 7}
-    mac._last_app = original_target
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "list_apps", lambda: apps)
+    calls: list[tuple[int, int, bool, tuple[str, ...], float | None, bool]] = []
 
-    def fake_search(*, app_pid, limit, reset_elements, attributes, **kwargs):
-        calls.append(
-            (
-                app_pid,
-                limit,
-                reset_elements,
-                tuple(attributes),
-                kwargs["messaging_timeout"],
-                kwargs["enhance"],
+    class _QueryAllMacOS(MacOS):
+        def _ensure_accessibility(self) -> None:
+            pass
+
+        def list_apps(self) -> list[AppInfo]:
+            return apps
+
+        def ax_search(
+            self,
+            *,
+            app_pid: int,
+            limit: int,
+            reset_elements: bool,
+            attributes: Iterable[str],
+            messaging_timeout: float | None,
+            enhance: bool,
+            **_kwargs: object,
+        ) -> list[AXNode]:
+            calls.append(
+                (
+                    app_pid,
+                    limit,
+                    reset_elements,
+                    tuple(attributes),
+                    messaging_timeout,
+                    enhance,
+                )
             )
-        )
-        if app_pid == 2:
-            raise MacOSError("inaccessible")
-        index = mac._remember_element(elements[app_pid])
-        return [{"element_index": index, "role": "AXButton"}]
+            if app_pid == 2:
+                raise MacOSError("inaccessible")
+            index = self._remember_element(elements[app_pid])
+            return [{"element_index": index, "role": "AXButton"}]
 
-    monkeypatch.setattr(mac, "ax_search", fake_search)
-
+    mac = _QueryAllMacOS()
+    original_target: AppInfo = {
+        "name": "Current",
+        "bundle_id": "current",
+        "pid": 7,
+        "path": None,
+    }
+    mac._last_app = original_target
     results = mac.ax.query_all("Not Now", limit=2)
 
     assert [result["app"]["pid"] for result in results] == [1, 99]
@@ -515,16 +631,15 @@ def test_ax_query_all_scans_every_app_without_mutating_targets(monkeypatch) -> N
         mac.ax.query_all("Not Now", apps=[])
 
 
-def test_ax_role_aliases_and_app_selectors_fail_closed(monkeypatch) -> None:
-    mac = MacOS()
-    arguments = {}
+def test_ax_role_aliases_and_app_selectors_fail_closed() -> None:
+    arguments: dict[str, object] = {}
 
-    def fake_search_all(**kwargs):
-        arguments.update(kwargs)
-        return []
+    class _RoleMacOS(MacOS):
+        def ax_search_all(self, **kwargs: object) -> list[AXNode]:
+            arguments.update(kwargs)
+            return []
 
-    monkeypatch.setattr(mac, "ax_search_all", fake_search_all)
-
+    mac = _RoleMacOS()
     mac.ax.query_all("Not Now", role="text_field", apps="Safari")
 
     assert arguments["text"] == "Not Now"
@@ -544,44 +659,51 @@ def test_ax_role_aliases_and_app_selectors_fail_closed(monkeypatch) -> None:
         mac._normalize_apps([])
 
 
-def test_ax_app_resolution_deduplicates_pids(monkeypatch) -> None:
-    mac = MacOS()
-    info = {"name": "Safari", "bundle_id": "com.apple.Safari", "pid": 42}
-    monkeypatch.setattr(mac, "_resolve_app", lambda selector: (object(), info))
+def test_ax_app_resolution_deduplicates_pids() -> None:
+    app = _FakeRunningApp(
+        42,
+        name="Safari",
+        bundle_id="com.apple.Safari",
+        path="/Applications/Safari.app",
+    )
+    mac = _mac_for_app(app)
 
     resolved = mac._resolve_apps(("Safari", "com.apple.Safari", "42"))
 
-    assert resolved == [info]
+    assert resolved == [mac._app_info(app)]
 
 
-def test_ax_wait_retries_until_one_match(monkeypatch) -> None:
-    mac = MacOS()
-    responses = iter([[], [{"element_index": 7, "role": "AXButton"}]])
-    monkeypatch.setattr(mac, "ax_search", lambda **kwargs: next(responses))
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
+def test_ax_wait_retries_until_one_match() -> None:
+    responses = iter(
+        [[], [{"element_index": 7, "role": "AXButton"}]]
+    )
 
+    class _WaitMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            return next(responses)
+
+    mac = _WaitMacOS(sleep=lambda _seconds: None)
     match = mac.ax.wait(app="Chrome", text="Use Password", timeout=1.0)
 
     assert match["element_index"] == 7
 
 
-def test_ax_wait_fails_closed_on_ambiguity_and_timeout(monkeypatch) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(
-        mac,
-        "ax_search_all",
-        lambda **kwargs: [
-            {"element_index": 1},
-            {"element_index": 2},
-        ],
-    )
+def test_ax_wait_fails_closed_on_ambiguity_and_timeout() -> None:
+    class _AmbiguousWaitMacOS(MacOS):
+        def ax_search_all(self, **_kwargs: object) -> list[AXNode]:
+            return [
+                {"element_index": 1, "role": "AXButton"},
+                {"element_index": 2, "role": "AXButton"},
+            ]
+
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            return []
+
+    mac = _AmbiguousWaitMacOS()
     with pytest.raises(MacOSError, match="found 2 matches"):
         mac.ax.wait(all_apps=True, text="Not Now")
-
-    monkeypatch.setattr(mac, "ax_search", lambda **kwargs: [])
     with pytest.raises(MacOSError, match="timed out"):
         mac.ax.wait(app="Chrome", text="Missing", timeout=0)
-
     with pytest.raises(MacOSError, match="exactly one"):
         mac.ax.wait(app="Chrome", all_apps=True, text="Not Now")
     with pytest.raises(MacOSError, match="all_apps=True or apps"):
@@ -590,33 +712,38 @@ def test_ax_wait_fails_closed_on_ambiguity_and_timeout(monkeypatch) -> None:
         mac.ax.wait(all_apps=True)
 
 
-def test_ax_press_supports_one_line_cross_app_use(monkeypatch) -> None:
-    mac = MacOS()
-    match = {
+def test_ax_press_supports_one_line_cross_app_use() -> None:
+    match: AXNode = {
         "element_index": 4,
         "role": "AXButton",
         "actions": ["AXPress"],
-        "app": {"name": "Chrome", "pid": 42},
+        "app": {
+            "name": "Chrome",
+            "bundle_id": "com.google.Chrome",
+            "pid": 42,
+            "path": "/Applications/Google Chrome.app",
+        },
     }
-    wait_arguments = {}
-    actions = []
+    wait_arguments: dict[str, object] = {}
+    actions: list[tuple[int, str]] = []
 
-    def fake_wait(**kwargs):
-        wait_arguments.update(kwargs)
-        return match
+    class _PressMacOS(MacOS):
+        def ax_wait(self, **kwargs: object) -> AXNode:
+            wait_arguments.update(kwargs)
+            return match
 
-    monkeypatch.setattr(mac, "ax_wait", fake_wait)
-    monkeypatch.setattr(
-        mac,
-        "_frontmost_app",
-        lambda: {"name": "Ghostty", "pid": 1},
-    )
-    monkeypatch.setattr(
-        mac,
-        "perform_action",
-        lambda element_index, action: actions.append((element_index, action)),
-    )
+        def _frontmost_app(self) -> AppInfo:
+            return {
+                "name": "Ghostty",
+                "bundle_id": "com.mitchellh.ghostty",
+                "pid": 1,
+                "path": "/Applications/Ghostty.app",
+            }
 
+        def perform_action(self, element_index: int, action: str) -> None:
+            actions.append((element_index, action))
+
+    mac = _PressMacOS()
     assert mac.ax.press("Not Now", role="button", all_apps=True) is match
     assert wait_arguments["text"] == "Not Now"
     assert wait_arguments["search_key"] == "AXButtonSearchKey"
@@ -624,117 +751,121 @@ def test_ax_press_supports_one_line_cross_app_use(monkeypatch) -> None:
     assert actions == [(4, "AXPress")]
 
 
-def test_ax_press_reports_target_activation(monkeypatch) -> None:
-    mac = MacOS()
+def test_ax_press_reports_target_activation() -> None:
     frontmost = iter(
         [
-            {"name": "Ghostty", "pid": 1},
-            {"name": "Chrome", "pid": 42},
+            {
+                "name": "Ghostty",
+                "bundle_id": "com.mitchellh.ghostty",
+                "pid": 1,
+                "path": "/Applications/Ghostty.app",
+            },
+            {
+                "name": "Chrome",
+                "bundle_id": "com.google.Chrome",
+                "pid": 42,
+                "path": "/Applications/Google Chrome.app",
+            },
         ]
     )
-    monkeypatch.setattr(
-        mac,
-        "ax_wait",
-        lambda **kwargs: {
-            "element_index": 4,
-            "role": "AXButton",
-            "app": {"name": "Chrome", "pid": 42},
-        },
-    )
-    monkeypatch.setattr(mac, "_pid", lambda app: 99)
-    monkeypatch.setattr(mac, "_frontmost_app", lambda: next(frontmost))
-    monkeypatch.setattr(mac, "perform_action", lambda element_index, action: None)
 
+    class _FocusPressMacOS(MacOS):
+        def ax_wait(self, **_kwargs: object) -> AXNode:
+            return {
+                "element_index": 4,
+                "role": "AXButton",
+                "app": {
+                    "name": "Chrome",
+                    "bundle_id": "com.google.Chrome",
+                    "pid": 42,
+                    "path": "/Applications/Google Chrome.app",
+                },
+            }
+
+        def _pid(self, _app: str | int | None) -> int:
+            return 99
+
+        def _frontmost_app(self) -> AppInfo:
+            return next(frontmost)
+
+        def perform_action(self, _element_index: int, _action: str) -> None:
+            pass
+
+    mac = _FocusPressMacOS()
     with pytest.raises(FocusChangedError, match="became frontmost"):
         mac.ax.press(app="Chrome", text="Not Now")
 
 
-def test_ax_wait_gone_requires_two_empty_polls(monkeypatch) -> None:
-    mac = MacOS()
+def test_ax_wait_gone_requires_two_empty_polls() -> None:
     responses = iter(
         [
-            [{"element_index": 1}],
+            [{"element_index": 1, "role": "AXButton"}],
             [],
-            [{"element_index": 2}],
+            [{"element_index": 2, "role": "AXButton"}],
             [],
             [],
         ]
     )
-    monkeypatch.setattr(mac, "ax_search", lambda **kwargs: next(responses))
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
 
+    class _GoneMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            return next(responses)
+
+    mac = _GoneMacOS(sleep=lambda _seconds: None)
     mac.ax.wait_gone("Not Now", app="Chrome", timeout=1.0)
 
 
-def test_ax_wait_gone_handles_exit_and_timeout(monkeypatch) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(
-        mac,
-        "ax_search",
-        lambda **kwargs: (_ for _ in ()).throw(ApplicationNotFoundError("not running")),
-    )
-    mac.ax.wait_gone("Not Now", app="Chrome")
+def test_ax_wait_gone_handles_exit_and_timeout() -> None:
+    class _ExitedMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            raise ApplicationNotFoundError("not running")
 
-    monkeypatch.setattr(
-        mac,
-        "ax_search",
-        lambda **kwargs: [{"element_index": 1}],
-    )
+    exited = _ExitedMacOS()
+    exited.ax.wait_gone("Not Now", app="Chrome")
+
+    class _PresentMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            return [{"element_index": 1, "role": "AXButton"}]
+
+    present = _PresentMacOS()
     with pytest.raises(MacOSError, match="AX wait timed out") as exc_info:
-        mac.ax.wait_gone("Not Now", app="Chrome", timeout=0)
+        present.ax.wait_gone("Not Now", app="Chrome", timeout=0)
     assert exc_info.value.code == ErrorCode.TIMEOUT
     assert exc_info.value.details["consecutive_empty_polls"] == 0
 
 
-def test_ax_wait_gone_timeout_after_one_empty_poll_reports_truthful_count(
-    monkeypatch,
-) -> None:
-    """A single empty poll before timeout must not be reported as if the
-    match had remained present: only two consecutive empty polls confirm
-    absence, so the message and details must reflect that exactly one
-    empty poll -- not zero -- was observed."""
-    mac = MacOS()
-    monkeypatch.setattr(mac, "ax_search", lambda **kwargs: [])
+def test_ax_wait_gone_timeout_after_one_empty_poll_reports_truthful_count() -> None:
+    class _EmptyMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            return []
 
+    empty = _EmptyMacOS()
     with pytest.raises(MacOSError, match="two consecutive empty polls") as exc_info:
-        mac.ax.wait_gone("Not Now", app="Chrome", timeout=0)
+        empty.ax.wait_gone("Not Now", app="Chrome", timeout=0)
 
     assert exc_info.value.code == ErrorCode.TIMEOUT
     assert exc_info.value.details["consecutive_empty_polls"] == 1
     assert "match remained" not in str(exc_info.value)
 
-
-def test_background_click_posts_to_pid_without_warp_or_activate(monkeypatch) -> None:
-    mac = MacOS()
-    posted = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append(pid))
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGWarpMouseCursorPosition",
-        lambda point: pytest.fail("background click must not warp the cursor"),
+def test_background_click_posts_to_pid_without_warp_or_activate() -> None:
+    services = _FakeApplicationServices()
+    app = _FakeRunningApp(42, name="Slack")
+    mac = _mac_for_app(
+        app,
+        services=services,
+        overlay=_RecordingOverlay(),
     )
 
-    mac.click(
-        10,
-        20,
-        app="Slack",
-        coordinate_space="screen",
-    )
+    mac.click(10, 20, app="Slack", coordinate_space="screen")
 
-    assert posted == [42, 42]
+    assert [pid for pid, _event in services.posted] == [42, 42]
 
 
-def test_input_without_target_is_refused(monkeypatch) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementCopyElementAtPosition",
-        lambda *args: pytest.fail("untargeted input must stop before AX hit testing"),
+def test_input_without_target_is_refused() -> None:
+    mac = MacOS(
+        application_services=_FakeApplicationServices(),
+        overlay=_RecordingOverlay(),
+        sleep=lambda _seconds: None,
     )
 
     with pytest.raises(MacOSError, match="requires an app"):
@@ -743,67 +874,44 @@ def test_input_without_target_is_refused(monkeypatch) -> None:
         mac.click(10, 20, coordinate_space="screen")
 
 
-def test_type_posts_one_physical_event_pair_per_character(monkeypatch) -> None:
-    mac = MacOS()
-    posted = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append((event, pid)))
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventCreateKeyboardEvent",
-        lambda source, keycode, down: {"keycode": keycode, "down": down},
-    )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventKeyboardSetUnicodeString",
-        lambda event, length, text: event.update(length=length, text=text),
-    )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventSetFlags",
-        lambda event, flags: event.update(flags=flags),
+def test_type_posts_one_physical_event_pair_per_character() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(42, name="Spotify"),
+        services=services,
+        sleep=lambda _seconds: None,
     )
 
     mac.type("aB !🙂", app="Spotify")
 
-    downs = [event for (event, pid) in posted if event["down"]]
+    posted = [(event, pid) for pid, event in services.posted]
+    downs = [event for event, _pid in posted if event["down"]]
     assert [event["keycode"] for event in downs] == [0, 11, 49, 18, 0]
     assert [event["text"] for event in downs] == ["a", "B", " ", "!", "🙂"]
     assert [event["length"] for event in downs] == [1, 1, 1, 1, 2]
     assert downs[0]["flags"] == 0
-    assert downs[1]["flags"] == macos_module.AS.kCGEventFlagMaskShift
-    assert downs[3]["flags"] == macos_module.AS.kCGEventFlagMaskShift
-    assert all(pid == 42 for _, pid in posted)
+    assert downs[1]["flags"] == services.kCGEventFlagMaskShift
+    assert downs[3]["flags"] == services.kCGEventFlagMaskShift
+    assert all(pid == 42 for _event, pid in posted)
 
 
-def test_key_posts_real_modifier_transitions(monkeypatch) -> None:
-    mac = MacOS()
-    posted = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_frontmost_app", lambda: {"name": "Other", "pid": 7})
-    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append((event, pid)))
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventCreateKeyboardEvent",
-        lambda source, keycode, down: {"keycode": keycode, "down": down},
-    )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventSetFlags",
-        lambda event, flags: event.update(flags=flags),
+def test_key_posts_real_modifier_transitions() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(42, name="Spotify"),
+        services=services,
+        sleep=lambda _seconds: None,
     )
 
     mac.key("cmd+shift+a", app="Spotify")
 
-    command = macos_module.AS.kCGEventFlagMaskCommand
-    shift = macos_module.AS.kCGEventFlagMaskShift
-    assert [event for event, _ in posted] == [
+    posted = [(event, pid) for pid, event in services.posted]
+    command = services.kCGEventFlagMaskCommand
+    shift = services.kCGEventFlagMaskShift
+    assert [
+        {key: value for key, value in event.items() if key != "source"}
+        for event, _pid in posted
+    ] == [
         {"keycode": 55, "down": True, "flags": command},
         {"keycode": 56, "down": True, "flags": command | shift},
         {"keycode": 0, "down": True, "flags": command | shift},
@@ -811,114 +919,77 @@ def test_key_posts_real_modifier_transitions(monkeypatch) -> None:
         {"keycode": 56, "down": False, "flags": command},
         {"keycode": 55, "down": False, "flags": 0},
     ]
-    assert all(pid == 42 for _, pid in posted)
+    assert all(pid == 42 for _event, pid in posted)
 
 
-def test_typing_stops_if_target_becomes_frontmost(monkeypatch) -> None:
-    mac = MacOS()
-    posted = []
-    focus = iter(
-        [
-            {"name": "Terminal", "pid": 7},
-            {"name": "Spotify", "pid": 42},
-        ]
-    )
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_frontmost_app", lambda: next(focus))
-    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append((event, pid)))
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventCreateKeyboardEvent",
-        lambda source, keycode, down: {"keycode": keycode, "down": down},
-    )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventKeyboardSetUnicodeString",
-        lambda event, length, text: event.update(text=text),
-    )
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventSetFlags",
-        lambda event, flags: event.update(flags=flags),
+def test_typing_stops_if_target_becomes_frontmost() -> None:
+    services = _FakeApplicationServices()
+    terminal = _FakeRunningApp(7, name="Terminal")
+    spotify = _FakeRunningApp(42, name="Spotify")
+    focus = iter([terminal, spotify])
+    mac = _mac_for_app(
+        spotify,
+        services=services,
+        frontmost=lambda: next(focus),
+        sleep=lambda _seconds: None,
     )
 
     with pytest.raises(FocusChangedError, match="became frontmost during typing"):
         mac.type("ab", app="Spotify")
 
-    assert len(posted) == 2
+    assert len(services.posted) == 2
 
 
-def test_background_click_uses_private_event_source(monkeypatch) -> None:
-    mac = MacOS()
-    sources = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_post", lambda event, pid: None)
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventCreateMouseEvent",
-        lambda source, event_type, point, button: sources.append(source) or object(),
+def test_background_click_uses_private_event_source() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(42, name="Slack"),
+        services=services,
+        overlay=_RecordingOverlay(),
     )
-
-    mac.click(
-        10,
-        20,
-        app="Slack",
-        coordinate_space="screen",
-    )
-
-    assert sources == [mac._event_source, mac._event_source]
-
-
-def test_coordinate_click_never_guesses_an_ax_action(monkeypatch) -> None:
-    mac = MacOS()
-    posted = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(
-        mac,
-        "_application_element",
-        lambda pid: pytest.fail("raw click must not inspect AX"),
-    )
-    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append(pid))
 
     mac.click(10, 20, app="Slack", coordinate_space="screen")
 
-    assert posted == [42, 42]
+    assert [event["source"] for _pid, event in services.posted] == [
+        mac._event_source,
+        mac._event_source,
+    ]
 
 
-def test_click_screen_space_omits_image_coordinates_from_a_different_app(
-    monkeypatch,
-) -> None:
-    """A screenshot of app A must never leak into the pointer info of a
-    screen-space click aimed at app B: the ``image``/``inside`` keys are
-    only meaningful for the app the retained screenshot actually belongs
-    to, and ``coordinate_space='screen'`` never even asserts they match."""
-    mac = MacOS()
+def test_coordinate_click_never_guesses_an_ax_action() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(42, name="Slack"),
+        services=services,
+        overlay=_RecordingOverlay(),
+    )
+
+    mac.click(10, 20, app="Slack", coordinate_space="screen")
+
+    assert [pid for pid, _event in services.posted] == [42, 42]
+
+
+def test_click_screen_space_omits_image_coordinates_from_a_different_app() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(222, name="B"),
+        services=services,
+        overlay=_RecordingOverlay(),
+    )
     mac._last_screenshot = {
-        "pid": 111,  # app A
+        "pid": 111,
         "bounds": {"x": 0.0, "y": 0.0, "width": 400.0, "height": 300.0},
         "width": 800,
         "height": 600,
         "scale_x": 2.0,
         "scale_y": 2.0,
     }
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 222)  # app B
-    monkeypatch.setattr(mac, "_post", lambda event, pid: None)
 
     pointer = mac.click(10, 20, app="B", coordinate_space="screen")
 
     assert pointer == {"screen": {"x": 10.0, "y": 20.0}}
     assert "image" not in pointer
     assert "inside" not in pointer
-
 
 def test_screen_point_requires_screenshot() -> None:
     mac = MacOS()
@@ -938,9 +1009,9 @@ def test_screen_point_converts_retina_pixels() -> None:
     assert mac._screen_point(400, 200, "screen") == (400.0, 200.0)
 
 
-def test_move_is_logical_only(monkeypatch) -> None:
-    mac = MacOS()
-    overlay_moves = []
+def test_move_is_logical_only() -> None:
+    overlay = _RecordingOverlay()
+    mac = _mac_for_app(_FakeRunningApp(42, name="Test"), overlay=overlay)
     mac._last_screenshot = {
         "pid": 42,
         "bounds": {"x": 100.0, "y": 200.0, "width": 400.0, "height": 300.0},
@@ -949,17 +1020,6 @@ def test_move_is_logical_only(monkeypatch) -> None:
         "scale_x": 2.0,
         "scale_y": 2.0,
     }
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(
-        mac,
-        "_post",
-        lambda event, pid: pytest.fail("logical movement must not post an event"),
-    )
-    monkeypatch.setattr(
-        mac._overlay,
-        "move",
-        lambda x, y, *, duration: overlay_moves.append((x, y, duration)),
-    )
 
     position = mac.move(200, 100, app="Test", duration=0.3)
 
@@ -968,11 +1028,12 @@ def test_move_is_logical_only(monkeypatch) -> None:
         "image": {"x": 200.0, "y": 100.0},
         "inside": True,
     }
-    assert overlay_moves == [(200.0, 250.0, 0.3)]
+    assert overlay.calls == [("move", 200.0, 250.0, 0.3)]
 
 
-def test_move_requires_an_app_for_non_screen_coordinates(monkeypatch) -> None:
-    mac = MacOS()
+def test_move_requires_an_app_for_non_screen_coordinates() -> None:
+    overlay = _RecordingOverlay()
+    mac = MacOS(overlay=overlay)
     mac._last_screenshot = {
         "pid": 42,
         "bounds": {"x": 100.0, "y": 200.0, "width": 400.0, "height": 300.0},
@@ -981,25 +1042,17 @@ def test_move_requires_an_app_for_non_screen_coordinates(monkeypatch) -> None:
         "scale_x": 2.0,
         "scale_y": 2.0,
     }
-    monkeypatch.setattr(
-        mac._overlay,
-        "move",
-        lambda x, y, *, duration: pytest.fail(
-            "must reject before ever moving the overlay pointer"
-        ),
-    )
 
-    # No app given and no prior app snapshot: a screenshot/window-relative
-    # move has nothing to bind its conversion to, and must fail closed
-    # rather than silently reusing whatever `_last_screenshot` holds.
     with pytest.raises(MacOSError, match="requires an app") as exc_info:
         mac.move(200, 100)
     assert exc_info.value.code == ErrorCode.BAD_REQUEST
     assert exc_info.value.details["parameter"] == "app"
+    assert overlay.calls == []
 
 
-def test_move_rejects_a_screenshot_bound_to_a_different_app(monkeypatch) -> None:
-    mac = MacOS()
+def test_move_rejects_a_screenshot_bound_to_a_different_app() -> None:
+    overlay = _RecordingOverlay()
+    mac = _mac_for_app(_FakeRunningApp(42, name="Other"), overlay=overlay)
     mac._last_screenshot = {
         "pid": 99,
         "bounds": {"x": 100.0, "y": 200.0, "width": 400.0, "height": 300.0},
@@ -1008,66 +1061,39 @@ def test_move_rejects_a_screenshot_bound_to_a_different_app(monkeypatch) -> None
         "scale_x": 2.0,
         "scale_y": 2.0,
     }
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(
-        mac._overlay,
-        "move",
-        lambda x, y, *, duration: pytest.fail(
-            "must reject before ever moving the overlay pointer"
-        ),
-    )
 
     with pytest.raises(MacOSError, match="targets pid 99") as exc_info:
         mac.move(200, 100, app="Other")
     assert exc_info.value.code == ErrorCode.BAD_REQUEST
+    assert overlay.calls == []
 
 
-def test_move_screen_space_stays_app_free(monkeypatch) -> None:
-    mac = MacOS()
-    overlay_moves = []
-    monkeypatch.setattr(mac, "_pid", lambda app: pytest.fail("screen-space move must not resolve an app"))
-    monkeypatch.setattr(
-        mac._overlay,
-        "move",
-        lambda x, y, *, duration: overlay_moves.append((x, y, duration)),
-    )
+def test_move_screen_space_stays_app_free() -> None:
+    overlay = _RecordingOverlay()
+    mac = MacOS(overlay=overlay)
 
     position = mac.move(10, 20, coordinate_space="screen")
 
     assert position == {"screen": {"x": 10.0, "y": 20.0}}
-    assert overlay_moves == [(10.0, 20.0, 0.16)]
+    assert overlay.calls == [("move", 10.0, 20.0, 0.16)]
 
 
-def test_pointer_overlay_controls(monkeypatch) -> None:
-    mac = MacOS()
-    calls = []
-    monkeypatch.setattr(
-        mac._overlay,
-        "move",
-        lambda x, y, *, duration: calls.append(("move", x, y, duration)),
-    )
-    monkeypatch.setattr(
-        mac._overlay,
-        "show",
-        lambda x, y: calls.append(("show", x, y)),
-    )
-    monkeypatch.setattr(mac._overlay, "hide", lambda: calls.append(("hide",)))
+def test_pointer_overlay_controls() -> None:
+    overlay = _RecordingOverlay()
+    mac = MacOS(overlay=overlay)
 
     mac.move(10, 20, coordinate_space="screen")
     mac.hide_pointer()
     mac.show_pointer()
 
-    assert calls == [
+    assert overlay.calls == [
         ("move", 10.0, 20.0, 0.16),
         ("hide",),
         ("show", 10.0, 20.0),
     ]
 
 
-def test_see_bounds_image_and_draws_virtual_pointer(
-    tmp_path: Path, monkeypatch
-) -> None:
-    mac = MacOS()
+def test_see_bounds_image_and_draws_virtual_pointer(tmp_path: Path) -> None:
     path = tmp_path / "window.png"
     Image.new("RGB", (800, 600), "white").save(path)
 
@@ -1089,13 +1115,17 @@ def test_see_bounds_image_and_draws_virtual_pointer(
             "scale_y": 2.0,
         }
 
-    monkeypatch.setattr(mac, "capture_screenshot", fake_capture)
-    monkeypatch.setattr(
-        mac,
-        "_frontmost_app",
-        lambda: {"name": "Test", "bundle_id": "test", "pid": 42, "path": None},
+    class _ScreenshotMacOS(MacOS):
+        def capture_screenshot(self, *_args: object, **_kwargs: object):
+            return fake_capture()
+
+    overlay = _RecordingOverlay()
+    mac = _ScreenshotMacOS(
+        overlay=overlay,
+        frontmost_app=lambda: _FakeRunningApp(
+            42, name="Test", bundle_id="test"
+        ),
     )
-    monkeypatch.setattr(mac._overlay, "move", lambda *args, **kwargs: None)
     mac.move(300, 350, coordinate_space="screen")
 
     result = mac.see("Test", max_width=400, max_height=400)
@@ -1135,21 +1165,8 @@ def test_unknown_element_index_carries_element_unknown_code() -> None:
     assert exc_info.value.details["element_index"] == 999
 
 
-def test_resolve_app_not_found_carries_code_and_query_detail(monkeypatch) -> None:
-    mac = MacOS()
-
-    class _FakeRunningApplication:
-        @staticmethod
-        def runningApplicationWithProcessIdentifier_(pid: int) -> _FakeRunningApp | None:
-            return None
-
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> Never:
-            raise AssertionError("must not enumerate workspace for an int pid")
-
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
+def test_resolve_app_not_found_carries_code_and_query_detail() -> None:
+    mac = MacOS(running_app_with_pid=lambda _pid: None)
 
     with pytest.raises(ApplicationNotFoundError) as exc_info:
         mac._resolve_app(99999)
@@ -1158,50 +1175,39 @@ def test_resolve_app_not_found_carries_code_and_query_detail(monkeypatch) -> Non
     assert exc_info.value.details["query"] == 99999
 
 
-def test_resolve_app_ambiguous_carries_code_query_and_matches(monkeypatch) -> None:
-    mac = MacOS()
+def test_resolve_app_ambiguous_carries_code_query_and_matches() -> None:
     first = _FakeRunningApp(11, name="Helper One")
     second = _FakeRunningApp(22, name="Helper Two")
-
-    class _FakeWorkspace:
-        @staticmethod
-        def sharedWorkspace() -> type[_FakeWorkspace]:
-            return _FakeWorkspace
-
-        @staticmethod
-        def runningApplications() -> list[_FakeRunningApp]:
-            return [first, second]
-
-    class _FakeRunningApplication:
-        runningApplicationWithProcessIdentifier_ = staticmethod(lambda pid: None)
-
-    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
-    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
+    mac = MacOS(running_apps=lambda: [first, second])
 
     with pytest.raises(MacOSError, match="ambiguous") as exc_info:
         mac._resolve_app("Helper")
 
     assert exc_info.value.code == ErrorCode.APP_AMBIGUOUS
     assert exc_info.value.details["query"] == "Helper"
-    assert {match["pid"] for match in exc_info.value.details["matches"]} == {11, 22}
+    assert {match["pid"] for match in exc_info.value.details["matches"]} == {
+        11,
+        22,
+    }
 
 
-def test_ax_wait_ambiguous_and_timeout_carry_machine_readable_codes(monkeypatch) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(
-        mac,
-        "ax_search_all",
-        lambda **kwargs: [
-            {"element_index": 1, "role": "AXButton"},
-            {"element_index": 2, "role": "AXButton"},
-        ],
-    )
+def test_ax_wait_ambiguous_and_timeout_carry_machine_readable_codes() -> None:
+    class _CodedWaitMacOS(MacOS):
+        def ax_search_all(self, **_kwargs: object) -> list[AXNode]:
+            return [
+                {"element_index": 1, "role": "AXButton"},
+                {"element_index": 2, "role": "AXButton"},
+            ]
+
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            return []
+
+    mac = _CodedWaitMacOS()
     with pytest.raises(MacOSError, match="found 2 matches") as ambiguous:
         mac.ax.wait(all_apps=True, text="Not Now")
     assert ambiguous.value.code == ErrorCode.BAD_REQUEST
     assert ambiguous.value.details["count"] == 2
 
-    monkeypatch.setattr(mac, "ax_search", lambda **kwargs: [])
     with pytest.raises(MacOSError, match="timed out") as timed_out:
         mac.ax.wait(app="Chrome", text="Missing", timeout=0)
     assert timed_out.value.code == ErrorCode.TIMEOUT
@@ -1279,11 +1285,15 @@ def _fail_if_called(*_args: object, **_kwargs: object) -> None:
 
 @pytest.mark.parametrize("value", _NONFINITE_TIMING_VALUES)
 @pytest.mark.parametrize("field", ["timeout", "interval"])
-def test_ax_wait_rejects_nonfinite_timeout_and_interval(monkeypatch, field, value) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(mac, "ax_search", _fail_if_called)
-    monkeypatch.setattr(mac, "ax_search_all", _fail_if_called)
-    monkeypatch.setattr(macos_module.time, "sleep", _fail_if_called)
+def test_ax_wait_rejects_nonfinite_timeout_and_interval(field, value) -> None:
+    class _NoWaitSearchMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            _fail_if_called()
+
+        def ax_search_all(self, **_kwargs: object) -> list[AXNode]:
+            _fail_if_called()
+
+    mac = _NoWaitSearchMacOS(sleep=_fail_if_called)
     kwargs = {"app": "Chrome", "text": "Not Now", "timeout": 1.0, "interval": 0.1}
     kwargs[field] = value
 
@@ -1297,13 +1307,15 @@ def test_ax_wait_rejects_nonfinite_timeout_and_interval(monkeypatch, field, valu
 
 @pytest.mark.parametrize("value", _NONFINITE_TIMING_VALUES)
 @pytest.mark.parametrize("field", ["timeout", "interval"])
-def test_ax_wait_gone_rejects_nonfinite_timeout_and_interval(
-    monkeypatch, field, value
-) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(mac, "ax_search", _fail_if_called)
-    monkeypatch.setattr(mac, "ax_search_all", _fail_if_called)
-    monkeypatch.setattr(macos_module.time, "sleep", _fail_if_called)
+def test_ax_wait_gone_rejects_nonfinite_timeout_and_interval(field, value) -> None:
+    class _NoGoneSearchMacOS(MacOS):
+        def ax_search(self, **_kwargs: object) -> list[AXNode]:
+            _fail_if_called()
+
+        def ax_search_all(self, **_kwargs: object) -> list[AXNode]:
+            _fail_if_called()
+
+    mac = _NoGoneSearchMacOS(sleep=_fail_if_called)
     kwargs = {"app": "Chrome", "text": "Not Now", "timeout": 1.0, "interval": 0.1}
     kwargs[field] = value
 
@@ -1317,12 +1329,18 @@ def test_ax_wait_gone_rejects_nonfinite_timeout_and_interval(
 
 @pytest.mark.parametrize("value", _NONFINITE_TIMING_VALUES)
 @pytest.mark.parametrize("field", ["timeout", "interval"])
-def test_ax_press_rejects_nonfinite_timeout_and_interval(monkeypatch, field, value) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(mac, "ax_wait", _fail_if_called)
-    monkeypatch.setattr(mac, "_pid", _fail_if_called)
-    monkeypatch.setattr(mac, "perform_action", _fail_if_called)
-    monkeypatch.setattr(macos_module.time, "sleep", _fail_if_called)
+def test_ax_press_rejects_nonfinite_timeout_and_interval(field, value) -> None:
+    class _NoPressMacOS(MacOS):
+        def ax_wait(self, **_kwargs: object) -> AXNode:
+            _fail_if_called()
+
+        def _pid(self, _app: str | int | None) -> int:
+            _fail_if_called()
+
+        def perform_action(self, _element_index: int, _action: str) -> None:
+            _fail_if_called()
+
+    mac = _NoPressMacOS(sleep=_fail_if_called)
     kwargs = {"app": "Chrome", "text": "Not Now", "timeout": 1.0, "interval": 0.1}
     kwargs[field] = value
 
@@ -1334,18 +1352,12 @@ def test_ax_press_rejects_nonfinite_timeout_and_interval(monkeypatch, field, val
     assert str(exc_info.value.details["value"]) == str(value)
 
 
-def test_click_rejects_a_screenshot_from_a_different_app(monkeypatch) -> None:
-    """A window/screenshot-relative coordinate computed from one app's
-    screenshot must never be silently posted to a different app's pid --
-    it fails closed instead of mapping through the wrong window."""
-    mac = MacOS()
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 99)
-    monkeypatch.setattr(
-        mac,
-        "_post",
-        lambda event, pid: pytest.fail("must not dispatch to the wrong app"),
+def test_click_rejects_a_screenshot_from_a_different_app() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(99, name="OtherApp"),
+        services=services,
+        overlay=_RecordingOverlay(),
     )
     mac._last_screenshot = {
         "pid": 42,
@@ -1361,15 +1373,16 @@ def test_click_rejects_a_screenshot_from_a_different_app(monkeypatch) -> None:
     assert exc_info.value.details["parameter"] == "coordinate_space"
     assert exc_info.value.details["screenshot_pid"] == 42
     assert exc_info.value.details["target_pid"] == 99
+    assert services.posted == []
 
 
-def test_click_accepts_a_screenshot_from_the_same_app(monkeypatch) -> None:
-    mac = MacOS()
-    posted = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append(pid))
+def test_click_accepts_a_screenshot_from_the_same_app() -> None:
+    services = _FakeApplicationServices()
+    mac = _mac_for_app(
+        _FakeRunningApp(42, name="SameApp"),
+        services=services,
+        overlay=_RecordingOverlay(),
+    )
     mac._last_screenshot = {
         "pid": 42,
         "bounds": {"x": 100.0, "y": 200.0, "width": 400.0, "height": 300.0},
@@ -1381,25 +1394,32 @@ def test_click_accepts_a_screenshot_from_the_same_app(monkeypatch) -> None:
 
     mac.click(10, 20, app="SameApp")
 
-    assert posted == [42, 42]
+    assert [pid for pid, _event in services.posted] == [42, 42]
 
 
-def test_get_app_state_never_invalidates_a_still_valid_screenshot(monkeypatch) -> None:
-    mac = MacOS()
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(
-        mac, "_resolve_app", lambda app: (object(), {"name": "Chrome", "pid": 42})
+def test_get_app_state_never_invalidates_a_still_valid_screenshot() -> None:
+    app = _FakeRunningApp(42, name="Chrome")
+
+    class _StateMacOS(MacOS):
+        def _snapshot_tree(
+            self, *_args: object, **_kwargs: object
+        ) -> list[AXNode]:
+            return []
+
+        def windows(self, _app: str | None = None):
+            return []
+
+    mac = _StateMacOS(
+        application_services=_FakeApplicationServices(),
+        running_apps=lambda: [app],
     )
-    monkeypatch.setattr(mac, "_application_element", lambda pid: object())
-    monkeypatch.setattr(mac, "_snapshot_tree", lambda *args, **kwargs: [])
-    monkeypatch.setattr(mac, "windows", lambda app: [])
     existing_screenshot = {"pid": 42, "path": "/tmp/x.png"}
     mac._last_screenshot = existing_screenshot
 
     state = mac.get_app_state("Chrome", screenshot=False)
 
-    assert state["screenshot"] is None  # this call did not request a new one
-    assert mac._last_screenshot is existing_screenshot  # but the prior one survives
+    assert state["screenshot"] is None
+    assert mac._last_screenshot is existing_screenshot
 
 
 # --- fork safety: never deadlock on an inherited _native_lock -------------

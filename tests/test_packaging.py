@@ -14,15 +14,19 @@ this requires a committed binary.
 from __future__ import annotations
 
 import contextlib
+import json
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import zipfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 import pytest
+
+from macos_harness import __version__
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK_PATH = REPO_ROOT / "hatch_build.py"
@@ -104,7 +108,13 @@ except module.BundledAgentValidationError as exc:
 """
 
 
-def _build_fixture_binary(dest: Path, *, deployment_target: str, archs: Sequence[str]) -> None:
+def _build_fixture_binary(
+    dest: Path,
+    *,
+    deployment_target: str,
+    archs: Sequence[str],
+    agent_version: str = __version__,
+) -> None:
     """Builds a tiny real Mach-O executable for the given architectures and
     deployment target, then ad-hoc signs it -- enough for lipo/otool/codesign
     to treat it exactly like a real release build of the agent. clang's own
@@ -113,7 +123,14 @@ def _build_fixture_binary(dest: Path, *, deployment_target: str, archs: Sequence
     itself why the real build script re-signs after combining architectures.
     """
     source = dest.with_suffix(".c")
-    source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    source.write_text(
+        "#include <stdio.h>\n#include <string.h>\n"
+        "int main(int argc, char **argv) {\n"
+        f"  if (argc == 2 && strcmp(argv[1], \"--version\") == 0) "
+        f"{{ puts({json.dumps(agent_version)}); }}\n"
+        "  return 0;\n}\n",
+        encoding="utf-8",
+    )
     command = ["clang"]
     for arch in archs:
         command += ["-arch", arch]
@@ -124,8 +141,22 @@ def _build_fixture_binary(dest: Path, *, deployment_target: str, archs: Sequence
 
 
 def _codesign_verifies(path: Path) -> bool:
-    result = subprocess.run(["codesign", "--verify", "--strict", str(path)], check=False, capture_output=True)
+    result = subprocess.run(
+        ["codesign", "--verify", "--strict", "--all-architectures", str(path)],
+        check=False,
+        capture_output=True,
+    )
     return result.returncode == 0
+
+
+def _codesign_reports_ad_hoc(path: Path) -> bool:
+    result = subprocess.run(
+        ["codesign", "--display", "--verbose=4", str(path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.returncode == 0 and "Signature=adhoc" in result.stderr.splitlines()
 
 
 def _archs_of(path: Path) -> set[str]:
@@ -218,20 +249,24 @@ def _run_initialize_driver(*, version: str) -> tuple[str, str]:
 
 @contextlib.contextmanager
 def _bundled_agent_binary(source: Path) -> Iterator[Path]:
-    """Temporarily copies `source` to the real bundled agent path, where the
-    wheel's `artifacts` glob and hatch_build.py both look, then removes it --
-    and the bin/ directory, if this created it -- afterward."""
+    """Install a synthetic agent for one test, then restore any real build."""
     bin_dir = AGENT_PATH.parent
     bin_dir_existed = bin_dir.is_dir()
+    previous = AGENT_PATH.read_bytes() if AGENT_PATH.is_file() else None
+    previous_mode = stat.S_IMODE(AGENT_PATH.stat().st_mode) if previous is not None else None
     bin_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, AGENT_PATH)
     AGENT_PATH.chmod(0o755)
     try:
         yield AGENT_PATH
     finally:
-        AGENT_PATH.unlink(missing_ok=True)
-        if not bin_dir_existed:
-            shutil.rmtree(bin_dir, ignore_errors=True)
+        if previous is None:
+            AGENT_PATH.unlink(missing_ok=True)
+            if not bin_dir_existed:
+                shutil.rmtree(bin_dir, ignore_errors=True)
+        else:
+            AGENT_PATH.write_bytes(previous)
+            AGENT_PATH.chmod(previous_mode or 0o755)
 
 
 def _build_release_dists(out_dir: Path) -> tuple[Path, Path]:
@@ -367,6 +402,22 @@ def test_hook_still_fails_closed_for_the_standard_wheel_version(tmp_path: Path) 
     assert "arm64" in payload and "x86_64" in payload
 
 
+def test_hook_rejects_native_version_mismatch(tmp_path: Path) -> None:
+    fixture = tmp_path / "macos-harness-agent"
+    _build_fixture_binary(
+        fixture,
+        deployment_target="13.0",
+        archs=("arm64", "x86_64"),
+        agent_version="9.9.9",
+    )
+
+    with _bundled_agent_binary(fixture):
+        status, payload = _run_initialize_driver(version="standard")
+
+    assert status == "rejected"
+    assert "9.9.9" in payload and __version__ in payload
+
+
 def test_hook_rejects_broken_signature(tmp_path: Path) -> None:
     """A binary that is otherwise a structurally valid universal2 Mach-O but
     whose signature no longer verifies -- e.g. modified after signing --
@@ -443,6 +494,62 @@ def test_wheel_with_bundled_universal2_binary_gets_honest_tag(tmp_path: Path) ->
     assert "Tag: py3-none-macosx_13_0_universal2" in wheel_metadata
     assert _archs_of(extracted) == {"arm64", "x86_64"}
     assert _codesign_verifies(extracted)
+    assert _codesign_reports_ad_hoc(extracted)
+
+
+@pytest.mark.native
+def test_installed_wheel_handshake_aligns_package_native_and_bundle_version(
+    tmp_path: Path,
+) -> None:
+    """Install the real wheel and launch its bundled child through the normal resolver."""
+    assert AGENT_PATH.is_file(), "run scripts/build-universal-agent.sh before this native test"
+    _sdist_path, wheel_path = _build_release_dists(tmp_path / "dist")
+
+    venv = tmp_path / "installed"
+    subprocess.run(
+        ["uv", "venv", "--python", sys.executable, str(venv)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    python = venv / "bin" / "python"
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(python), str(wheel_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    probe = """
+import json
+from pathlib import Path
+
+import macos_harness
+from macos_harness import __version__, agent
+
+agent_path = Path(macos_harness.__file__).resolve().parent / "bin" / "macos-harness-agent"
+session = agent.launch()
+try:
+    ping = session.client.ping()
+finally:
+    session.close()
+print(json.dumps({"agent_path": str(agent_path), "package_version": __version__, "ping": ping}))
+"""
+    result = subprocess.run(
+        [str(python), "-c", probe],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(result.stdout)
+    installed_agent = Path(payload["agent_path"])
+
+    assert payload["package_version"] == __version__
+    assert payload["ping"]["agent_version"] == __version__
+    assert _archs_of(installed_agent) == {"arm64", "x86_64"}
+    assert _codesign_verifies(installed_agent)
+    assert _codesign_reports_ad_hoc(installed_agent)
 
 
 def test_wheel_build_fails_closed_on_invalid_bundled_binary(tmp_path: Path) -> None:

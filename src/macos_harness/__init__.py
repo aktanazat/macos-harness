@@ -38,7 +38,9 @@ if TYPE_CHECKING:
         CredentialEnrollment,
         CredentialError,
         CredentialManifest,
+        CredentialMigrationPlan,
         CredentialReceipt,
+        CredentialTarget,
     )
 
 # `credentials` is the only module here that parses TOML and shells out to
@@ -53,7 +55,9 @@ _CREDENTIAL_NAMES = frozenset(
         "CredentialEnrollment",
         "CredentialError",
         "CredentialManifest",
+        "CredentialMigrationPlan",
         "CredentialReceipt",
+        "CredentialTarget",
     }
 )
 
@@ -78,7 +82,9 @@ __all__ = [
     "CredentialEnrollment",
     "CredentialError",
     "CredentialManifest",
+    "CredentialMigrationPlan",
     "CredentialReceipt",
+    "CredentialTarget",
     "ErrorCode",
     "ErrorPayload",
     "Executor",

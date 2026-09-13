@@ -17,12 +17,30 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Self
+from types import ModuleType
+from typing import TYPE_CHECKING, Self, TypeGuard
 
 from PIL import Image, ImageDraw
 
+from ._types import (
+    AppInfo,
+    AppState,
+    AXNode,
+    AXQueryParams,
+    AXUIElement,
+    CGEvent,
+    DoctorInfo,
+    JSONObject,
+    JSONValue,
+    NativeAXMatch,
+    PermissionInfo,
+    PointerInfo,
+    RunningApplication,
+    ScreenshotInfo,
+    WindowInfo,
+)
 from .errors import (
     AccessibilityPermissionError,
     ApplicationNotFoundError,
@@ -35,12 +53,8 @@ from .overlay import LivePointerOverlay
 from .pointer import POINTER_HOTSPOT, pointer_points
 
 if TYPE_CHECKING:
-    # Only for annotations -- `native.py` imports from this module at
-    # runtime, so importing it back here for real would be circular.
-    # `from __future__ import annotations` (above) already makes every
-    # annotation in this file a deferred string, so this import never
-    # needs to run outside a type checker.
-    from .native import NativeClient
+    from .agent import AgentSession
+    from .native import NativeClient, _NativeHandle
 
 try:
     import ApplicationServices as AS
@@ -367,7 +381,7 @@ class _Unresolved:
 _UNRESOLVED = _Unresolved()
 
 
-def _finalize_native_session(session_box: list[Any | None]) -> None:
+def _finalize_native_session(session_box: list[AgentSession | None]) -> None:
     """Finalizer callback for one ``MacOS`` instance's native agent child.
 
     Deliberately a free function taking only a plain mutable box, never a
@@ -427,14 +441,35 @@ if hasattr(os, "register_at_fork"):  # pragma: no branch - always true on macOS
 class MacOS:
     """Low-level macOS observation and control for one persistent process."""
 
-    def __init__(self, *, backend: str | None = None) -> None:
+    _native_finalizer: weakref.finalize
+
+    def __init__(
+        self,
+        *,
+        backend: str | None = None,
+        application_services: ModuleType | None = None,
+        running_apps: Callable[[], Iterable[RunningApplication]] | None = None,
+        running_app_with_pid: Callable[[int], RunningApplication | None] | None = None,
+        frontmost_app: Callable[[], RunningApplication | None] | None = None,
+        overlay: LivePointerOverlay | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        agent_launcher: Callable[[], AgentSession] | None = None,
+    ) -> None:
         _require_macos()
-        self._elements: dict[int, Any] = {}
+        self._application_services = AS if application_services is None else application_services
+        self._running_apps = running_apps
+        self._running_app_with_pid = running_app_with_pid
+        self._frontmost_running_app = frontmost_app
+        self._sleep = sleep
+        self._agent_launcher = agent_launcher
+        self._elements: dict[int, AXUIElement | _NativeHandle] = {}
         self._element_seq = 0
-        self._last_app: dict[str, Any] | None = None
-        self._last_windows: list[dict[str, Any]] = []
-        self._last_screenshot: dict[str, Any] | None = None
-        self._event_source = AS.CGEventSourceCreate(AS.kCGEventSourceStatePrivate)
+        self._last_app: AppInfo | None = None
+        self._last_windows: list[WindowInfo] = []
+        self._last_screenshot: ScreenshotInfo | None = None
+        self._event_source = self._application_services.CGEventSourceCreate(
+            self._application_services.kCGEventSourceStatePrivate
+        )
         if self._event_source is None:
             raise MacOSError(
                 "Could not create a private Core Graphics event source",
@@ -445,9 +480,9 @@ class MacOS:
         from .ops import Operations
 
         self._pointer_position: tuple[float, float] | None = None
-        self._overlay = LivePointerOverlay()
+        self._overlay = LivePointerOverlay() if overlay is None else overlay
         self.ax = Accessibility(self)
-        self.do = Operations(self)
+        self.do = Operations(self)  # type: ignore[arg-type]
         self._backend = _resolve_backend(backend)
         self._native_client: NativeClient | None = None
         self._native_error: Exception | None = None
@@ -457,7 +492,7 @@ class MacOS:
         # finalizer below must never capture `self` (see
         # `_finalize_native_session`), so it is handed this box instead,
         # and `close()`/`_acquire_native()` mutate its one slot in place.
-        self._native_session_box: list[Any | None] = [None]
+        self._native_session_box: list[AgentSession | None] = [None]
         self._native_finalizer = weakref.finalize(
             self, _finalize_native_session, self._native_session_box
         )
@@ -528,19 +563,18 @@ class MacOS:
     # --- permissions and app discovery ---------------------------------
 
     def is_accessibility_trusted(self) -> bool:
-        return bool(AS.AXIsProcessTrusted())
+        return bool(self._application_services.AXIsProcessTrusted())
 
     def request_accessibility_permission(self) -> bool:
         """Show Apple's Accessibility permission prompt and return current trust."""
-        options = {AS.kAXTrustedCheckOptionPrompt: True}
-        return bool(AS.AXIsProcessTrustedWithOptions(options))
+        options = {self._application_services.kAXTrustedCheckOptionPrompt: True}
+        return bool(self._application_services.AXIsProcessTrustedWithOptions(options))
 
-    @staticmethod
-    def _preflight_permission(name: str) -> bool | None:
-        function = getattr(AS, name, None)
+    def _preflight_permission(self, name: str) -> bool | None:
+        function = getattr(self._application_services, name, None)
         return None if function is None else bool(function())
 
-    def permissions(self) -> dict[str, bool | str | None]:
+    def permissions(self) -> PermissionInfo:
         """Return non-prompting checks for the permissions this harness uses."""
         return {
             "accessibility": self.is_accessibility_trusted(),
@@ -551,16 +585,16 @@ class MacOS:
             "automation": "per-target; requested by macOS on first Apple Event",
         }
 
-    def request_permissions(self) -> dict[str, bool | str | None]:
+    def request_permissions(self) -> PermissionInfo:
         """Ask macOS for missing global permissions, then return current status."""
         self.request_accessibility_permission()
         for name in ("CGRequestScreenCaptureAccess", "CGRequestPostEventAccess"):
-            function = getattr(AS, name, None)
+            function = getattr(self._application_services, name, None)
             if function is not None:
                 function()
         return self.permissions()
 
-    def doctor(self) -> dict[str, Any]:
+    def doctor(self) -> DoctorInfo:
         return {
             "platform": "macOS",
             "permissions": self.permissions(),
@@ -628,13 +662,18 @@ class MacOS:
             ),
         )
 
-    def list_apps(self) -> list[dict[str, Any]]:
+    def list_apps(self) -> list[AppInfo]:
         if self._backend != "python":
             client = self._acquire_native()
             if client is not None:
                 return client.list_apps()
-        apps: list[dict[str, Any]] = []
-        for app in NSWorkspace.sharedWorkspace().runningApplications():
+        apps: list[AppInfo] = []
+        running_apps = (
+            self._running_apps()
+            if self._running_apps is not None
+            else NSWorkspace.sharedWorkspace().runningApplications()
+        )
+        for app in running_apps:
             info = self._app_info(app)
             if not info["name"]:
                 continue
@@ -642,10 +681,14 @@ class MacOS:
         return sorted(apps, key=lambda item: (item["name"].casefold(), item["pid"]))
 
     @staticmethod
-    def _app_info(app: Any) -> dict[str, Any]:
+    def _app_info(app: RunningApplication) -> AppInfo:
         name = app.localizedName()
         bundle_id = app.bundleIdentifier()
-        path = app.bundleURL().path() if app.bundleURL() is not None else None
+        path = (
+            app.bundleURL().path()  # type: ignore[union-attr]
+            if app.bundleURL() is not None
+            else None
+        )
         return {
             "name": str(name or bundle_id or path or ""),
             "bundle_id": str(bundle_id) if bundle_id else None,
@@ -653,14 +696,17 @@ class MacOS:
             "path": str(path) if path else None,
         }
 
-    @classmethod
-    def _frontmost_app(cls) -> dict[str, Any] | None:
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
-        return None if app is None else cls._app_info(app)
+    def _frontmost_app(self) -> AppInfo | None:
+        app = (
+            self._frontmost_running_app()
+            if self._frontmost_running_app is not None
+            else NSWorkspace.sharedWorkspace().frontmostApplication()
+        )
+        return None if app is None else self._app_info(app)
 
     def _guard_focus(
         self,
-        before: dict[str, Any] | None,
+        before: AppInfo | None,
         target_pid: int,
         operation: str,
     ) -> None:
@@ -680,7 +726,9 @@ class MacOS:
                 },
             )
 
-    def _resolve_app(self, query: str | int | None) -> tuple[Any, dict[str, Any]]:
+    def _resolve_app(
+        self, query: str | int | None
+    ) -> tuple[RunningApplication, AppInfo]:
         if not query and self._last_app:
             query = self._last_app["pid"]
         if not query:
@@ -698,7 +746,11 @@ class MacOS:
             # process that never pumps its own run loop (a freshly
             # launched app can otherwise appear to not exist yet, purely
             # as an artifact of when this process last observed a change).
-            app = NSRunningApplication.runningApplicationWithProcessIdentifier_(query)
+            app = (
+                self._running_app_with_pid(query)
+                if self._running_app_with_pid is not None
+                else NSRunningApplication.runningApplicationWithProcessIdentifier_(query)
+            )
             if app is None or app.isTerminated():
                 raise ApplicationNotFoundError(
                     f"No running application matches {query!r}",
@@ -707,9 +759,14 @@ class MacOS:
             return app, self._app_info(app)
 
         needle = str(query).casefold()
-        candidates: list[tuple[Any, dict[str, Any]]] = []
-        exact: list[tuple[Any, dict[str, Any]]] = []
-        for app in NSWorkspace.sharedWorkspace().runningApplications():
+        candidates: list[tuple[RunningApplication, AppInfo]] = []
+        exact: list[tuple[RunningApplication, AppInfo]] = []
+        running_apps = (
+            self._running_apps()
+            if self._running_apps is not None
+            else NSWorkspace.sharedWorkspace().runningApplications()
+        )
+        for app in running_apps:
             info = self._app_info(app)
             values = [str(info["pid"]), info["name"], info["bundle_id"], info["path"]]
             lowered = [str(value).casefold() for value in values if value]
@@ -766,37 +823,37 @@ class MacOS:
                 details={"permission": "post_events"},
             )
 
-    @staticmethod
     def _application_element(
+        self,
         pid: int,
         *,
         messaging_timeout: float | None = None,
         enhance: bool = True,
-    ) -> Any:
-        root = AS.AXUIElementCreateApplication(pid)
+    ) -> AXUIElement:
+        root = self._application_services.AXUIElementCreateApplication(pid)
         if messaging_timeout is not None:
-            error = AS.AXUIElementSetMessagingTimeout(root, messaging_timeout)
+            error = self._application_services.AXUIElementSetMessagingTimeout(root, messaging_timeout)
             if error != _AX_SUCCESS:
                 raise _ax_error("Set AX messaging timeout", error, pid=pid)
         if not enhance:
             return root
-        error, enhanced = AS.AXUIElementCopyAttributeValue(
+        error, enhanced = self._application_services.AXUIElementCopyAttributeValue(
             root, "AXEnhancedUserInterface", None
         )
         if error == _AX_SUCCESS and not enhanced:
-            AS.AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface", True)
-            time.sleep(0.05)
+            self._application_services.AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface", True)
+            self._sleep(0.05)
         return root
 
     @staticmethod
-    def _copy_attribute(element: Any, attribute: str) -> Any | None:
+    def _copy_attribute(element: AXUIElement, attribute: str) -> object | None:
         error, value = AS.AXUIElementCopyAttributeValue(element, attribute, None)
         return value if error == _AX_SUCCESS else None
 
     @staticmethod
     def _copy_attributes(
-        element: Any, attributes: Iterable[str]
-    ) -> dict[str, Any | None]:
+        element: AXUIElement, attributes: Iterable[str]
+    ) -> dict[str, object | None]:
         """Read AX attributes in one application round trip when supported."""
         names = tuple(dict.fromkeys(str(attribute) for attribute in attributes))
         if not names:
@@ -810,7 +867,7 @@ class MacOS:
         if error != _AX_SUCCESS or values is None or len(values) != len(names):
             return {name: MacOS._copy_attribute(element, name) for name in names}
 
-        result: dict[str, Any | None] = {}
+        result: dict[str, object | None] = {}
         for name, value in zip(names, values, strict=True):
             try:
                 value_type = AS.AXValueGetType(value)
@@ -823,17 +880,17 @@ class MacOS:
         return result
 
     @staticmethod
-    def _actions(element: Any) -> list[str]:
+    def _actions(element: AXUIElement) -> list[str]:
         error, value = AS.AXUIElementCopyActionNames(element, None)
         return [str(item) for item in value] if error == _AX_SUCCESS and value else []
 
     @staticmethod
-    def _settable(element: Any, attribute: str) -> bool:
+    def _settable(element: AXUIElement, attribute: str) -> bool:
         error, value = AS.AXUIElementIsAttributeSettable(element, attribute, None)
         return bool(value) if error == _AX_SUCCESS else False
 
     @staticmethod
-    def _is_ax_element(value: Any) -> bool:
+    def _is_ax_element(value: object) -> TypeGuard[AXUIElement]:
         try:
             return AS.CFGetTypeID(value) == AS.AXUIElementGetTypeID()
         except (TypeError, ValueError):
@@ -867,7 +924,7 @@ class MacOS:
         )
 
     @staticmethod
-    def _jsonable(value: Any) -> Any:
+    def _jsonable(value: object) -> JSONValue:
         if value is None or isinstance(value, (str, int, bool)):
             return value
         if isinstance(value, float):
@@ -922,7 +979,7 @@ class MacOS:
 
     def _snapshot_tree(
         self,
-        root: Any,
+        root: AXUIElement,
         *,
         max_depth: int,
         max_nodes: int,
@@ -932,10 +989,10 @@ class MacOS:
         include_actions: bool = True,
         include_settable: bool = True,
         reset_elements: bool = True,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         if reset_elements:
             self._elements = {}
-        nodes: list[dict[str, Any]] = []
+        nodes: list[AXNode] = []
         seen: set[int] = set()
         requested_attributes = tuple(
             dict.fromkeys(
@@ -955,7 +1012,7 @@ class MacOS:
             "AXWindows",
         }
 
-        def visit(element: Any, depth: int) -> None:
+        def visit(element: AXUIElement, depth: int) -> None:
             if depth > max_depth or len(nodes) >= max_nodes:
                 return
             try:
@@ -970,7 +1027,7 @@ class MacOS:
             if raw.get("AXRole") == "AXMenuBar" and not include_menu_bar:
                 return
             index = self._remember_element(element)
-            node: dict[str, Any] = {
+            node: AXNode = {
                 "element_index": index,
                 "depth": depth,
                 "role": self._jsonable(raw.get("AXRole")),
@@ -978,7 +1035,7 @@ class MacOS:
             for source, target in _AX_NODE_MAPPING.items():
                 value = self._jsonable(raw.get(source))
                 if value not in (None, "", [], {}):
-                    node[target] = value
+                    node[target] = value  # type: ignore[literal-required]
             extra = {
                 name: self._jsonable(raw[name])
                 for name in requested_attributes
@@ -1015,7 +1072,7 @@ class MacOS:
         return nodes
 
     @staticmethod
-    def _render_tree(nodes: list[dict[str, Any]], *, truncated: bool = False) -> str:
+    def _render_tree(nodes: list[AXNode], *, truncated: bool = False) -> str:
         lines: list[str] = []
         for node in nodes:
             parts = [str(node["element_index"]), str(node.get("role") or "AXUnknown")]
@@ -1053,7 +1110,7 @@ class MacOS:
         extra_attributes: Iterable[str] = (),
         include_actions: bool = True,
         include_settable: bool = True,
-    ) -> dict[str, Any]:
+    ) -> AppState:
         self._ensure_accessibility()
         _, info = self._resolve_app(app)
         root = self._application_element(info["pid"])
@@ -1068,7 +1125,7 @@ class MacOS:
         )
         self._last_app = info
         self._last_windows = self.windows(app)
-        state: dict[str, Any] = {
+        state: AppState = {  # type: ignore[typeddict-item]
             "app": info,
             "nodes": nodes,
             "text": self._render_tree(nodes, truncated=len(nodes) >= max_nodes),
@@ -1091,7 +1148,7 @@ class MacOS:
 
     # --- AX actions ------------------------------------------------------
 
-    def _element(self, element_index: int) -> Any:
+    def _element(self, element_index: int) -> AXUIElement | _NativeHandle:
         try:
             return self._elements[int(element_index)]
         except (KeyError, ValueError) as exc:
@@ -1101,13 +1158,13 @@ class MacOS:
                 details={"element_index": element_index},
             ) from exc
 
-    def _remember_element(self, element: Any) -> int:
+    def _remember_element(self, element: AXUIElement | _NativeHandle) -> int:
         index = self._element_seq
         self._element_seq += 1
         self._elements[index] = element
         return index
 
-    def _local_element(self, element_index: int) -> Any:
+    def _local_element(self, element_index: int) -> AXUIElement:
         """Resolve element_index to a local AXUIElement; never a native handle."""
         element = self._element(element_index)
         if not self._is_ax_element(element):
@@ -1203,15 +1260,19 @@ class MacOS:
         """
         resolved = self._resolved_native_client()
         if resolved is not _UNRESOLVED:
-            return resolved
+            return resolved  # type: ignore[return-value]
         from . import agent
 
         with self._native_lock:
             resolved = self._resolved_native_client()
             if resolved is not _UNRESOLVED:
-                return resolved
+                return resolved  # type: ignore[return-value]
             try:
-                session = agent.launch()
+                session = (
+                    agent.launch()
+                    if self._agent_launcher is None
+                    else self._agent_launcher()
+                )
             except Exception as exc:
                 self._native_error = exc
                 if self._backend == "auto" and isinstance(
@@ -1229,19 +1290,23 @@ class MacOS:
                 raise
             return self._native_client
 
-    def _intern_native_match(self, raw: dict[str, Any], client: Any) -> dict[str, Any]:
+    def _intern_native_match(
+        self, raw: NativeAXMatch, client: NativeClient
+    ) -> AXNode:
         """Turn one wire match descriptor into a client-side element_index."""
         from .native import _NativeHandle
 
         match = dict(raw)
         handle = match.pop("handle")
-        sentinel = _NativeHandle(client, handle, client.generation)
+        sentinel = _NativeHandle(  # type: ignore[arg-type]
+            client, handle, client.generation  # type: ignore[arg-type]
+        )
         match["element_index"] = self._remember_element(sentinel)
-        return match
+        return match  # type: ignore[return-value]
 
     def _native_query(
         self,
-        client: Any,
+        client: NativeClient,
         *,
         pid: int,
         search_key: str,
@@ -1256,10 +1321,10 @@ class MacOS:
         reset_elements: bool,
         messaging_timeout: float | None,
         enhance: bool,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         if reset_elements:
             self._elements = {}
-        params = {
+        params: AXQueryParams = {
             "app_pid": pid,
             "search_key": search_key,
             "text": text,
@@ -1278,7 +1343,7 @@ class MacOS:
 
     def _native_press(
         self,
-        client: Any,
+        client: NativeClient,
         *,
         pid: int,
         search_key: str,
@@ -1290,7 +1355,7 @@ class MacOS:
         max_nodes: int,
         timeout: float,
         interval: float,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         """Press via the agent, retrying only a not-yet-unique match.
 
         Mirrors ``ax_wait``'s own deadline/retry shape: ``element.unknown``
@@ -1303,7 +1368,7 @@ class MacOS:
         retrying those could fire ``AXPress`` a second time.
         """
         self._elements = {}
-        params = {
+        params: AXQueryParams = {
             "app_pid": pid,
             "search_key": search_key,
             "text": text,
@@ -1332,23 +1397,23 @@ class MacOS:
                         code=ErrorCode.TIMEOUT,
                         details={"timeout": timeout, "pid": pid},
                     ) from exc
-                time.sleep(min(interval, remaining))
+                self._sleep(min(interval, remaining))
                 continue
             return self._intern_native_match(match, client)
 
     def _describe_element(
         self,
-        element: Any,
+        element: AXUIElement,
         element_index: int,
         *,
         attributes: Iterable[str],
         include_actions: bool,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         requested = tuple(
             dict.fromkeys(("AXRole", *(str(item) for item in attributes)))
         )
         raw = self._copy_attributes(element, requested)
-        node: dict[str, Any] = {
+        node: AXNode = {
             "element_index": element_index,
             "role": self._jsonable(raw.get("AXRole")),
         }
@@ -1357,7 +1422,7 @@ class MacOS:
                 continue
             value = self._jsonable(raw[source])
             if value not in (None, "", [], {}):
-                node[target] = value
+                node[target] = value  # type: ignore[literal-required]
         extra = {
             name: self._jsonable(value)
             for name, value in raw.items()
@@ -1373,10 +1438,12 @@ class MacOS:
                 node["actions"] = actions
         return node
 
-    def get(self, element_index: int, attribute: str = "AXValue") -> Any:
+    def get(self, element_index: int, attribute: str = "AXValue") -> JSONValue:
         element = self._element(element_index)
         if not self._is_ax_element(element):
-            return element.client.get(element, attribute)
+            return element.client.get(  # type: ignore[attr-defined,arg-type]
+                element, attribute
+            )
         error, value = AS.AXUIElementCopyAttributeValue(element, attribute, None)
         if error != _AX_SUCCESS:
             raise _ax_error(
@@ -1389,11 +1456,13 @@ class MacOS:
 
     def get_attributes(
         self, element_index: int, attributes: Iterable[str]
-    ) -> dict[str, Any | None]:
+    ) -> dict[str, JSONValue]:
         """Read multiple raw AX attributes with Apple's batch API."""
         element = self._element(element_index)
         if not self._is_ax_element(element):
-            return element.client.get_attributes(element, tuple(attributes))
+            return element.client.get_attributes(  # type: ignore[attr-defined,arg-type]
+                element, tuple(attributes)
+            )
         return {
             name: self._jsonable(value)
             for name, value in self._copy_attributes(element, attributes).items()
@@ -1417,7 +1486,7 @@ class MacOS:
         reset_elements: bool = True,
         messaging_timeout: float | None = None,
         enhance: bool = True,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         """Search a Chromium/WebKit AX subtree, including virtualized nodes."""
         if element_index is not None and (app is not None or app_pid is not None):
             raise MacOSError(
@@ -1496,7 +1565,7 @@ class MacOS:
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "direction", "value": direction},
             ) from exc
-        predicate: dict[str, Any] = {
+        predicate: JSONObject = {
             "AXSearchKey": search_key,
             "AXVisibleOnly": bool(visible_only),
             "AXResultsLimit": int(limit),
@@ -1505,10 +1574,10 @@ class MacOS:
         }
         if text is not None:
             predicate["AXSearchText"] = str(text)
-        error, values = AS.AXUIElementCopyParameterizedAttributeValue(
+        error, values = self._application_services.AXUIElementCopyParameterizedAttributeValue(
             root, "AXUIElementsForSearchPredicate", predicate, None
         )
-        if error == AS.kAXErrorParameterizedAttributeUnsupported:
+        if error == self._application_services.kAXErrorParameterizedAttributeUnsupported:
             return self._bounded_ax_search(
                 root,
                 search_key=search_key,
@@ -1525,7 +1594,7 @@ class MacOS:
         if error != _AX_SUCCESS:
             raise _ax_error("AXUIElementsForSearchPredicate", error, element_index=element_index)
 
-        matches: list[dict[str, Any]] = []
+        matches: list[AXNode] = []
         for element in values or []:
             if not self._is_ax_element(element):
                 continue
@@ -1542,7 +1611,7 @@ class MacOS:
 
     def _bounded_ax_search(
         self,
-        root: Any,
+        root: AXUIElement,
         *,
         search_key: str,
         text: str | None,
@@ -1554,7 +1623,7 @@ class MacOS:
         include_actions: bool,
         max_nodes: int,
         reset_elements: bool,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         """Search a small ordinary AX tree when optimized search is unavailable."""
         if max_nodes <= 0:
             raise MacOSError(
@@ -1589,7 +1658,7 @@ class MacOS:
         if direction.casefold() == "previous":
             nodes.reverse()
 
-        matches: list[dict[str, Any]] = []
+        matches: list[AXNode] = []
         for node in nodes:
             values = (
                 node.get("title"),
@@ -1639,10 +1708,10 @@ class MacOS:
             )
         return normalized
 
-    def _resolve_apps(self, selectors: tuple[str, ...] | None) -> list[dict[str, Any]]:
+    def _resolve_apps(self, selectors: tuple[str, ...] | None) -> list[AppInfo]:
         if selectors is None:
             return self.list_apps()
-        resolved: list[dict[str, Any]] = []
+        resolved: list[AppInfo] = []
         seen: set[int] = set()
         for selector in selectors:
             _, info = self._resolve_app(selector)
@@ -1697,7 +1766,7 @@ class MacOS:
         attributes: Iterable[str] = _AX_SAFE_ATTRIBUTES,
         include_actions: bool = False,
         max_nodes: int = 500,
-    ) -> list[dict[str, Any]]:
+    ) -> list[AXNode]:
         """Search selected running AX trees without activation."""
         if self._backend == "python":
             self._ensure_accessibility()
@@ -1730,7 +1799,7 @@ class MacOS:
         infos = self._resolve_apps(selectors)
         strict = selectors is not None
         self._elements = {}
-        matches: list[dict[str, Any]] = []
+        matches: list[AXNode] = []
         first_error: MacOSError | None = None
         searched = False
         for info in infos:
@@ -1767,14 +1836,14 @@ class MacOS:
                 continue
             searched = True
             for match in app_matches:
-                match["app"] = dict(info)
+                match["app"] = dict(info)  # type: ignore[typeddict-item]
                 matches.append(match)
         if not searched and first_error is not None:
             raise first_error
         return matches
 
     @staticmethod
-    def _match_summary(match: dict[str, Any]) -> str:
+    def _match_summary(match: AXNode) -> str:
         owner = match.get("app")
         app_name = (
             owner.get("name", "current app")
@@ -1806,7 +1875,7 @@ class MacOS:
         max_nodes: int = 500,
         timeout: float = 5.0,
         interval: float = 0.1,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         """Wait for exactly one AX match and fail closed on ambiguity."""
         selectors, cross_process = self._ax_scope(
             app=app,
@@ -1887,7 +1956,7 @@ class MacOS:
                     code=ErrorCode.TIMEOUT,
                     details={"timeout": timeout},
                 )
-            time.sleep(min(interval, remaining))
+            self._sleep(min(interval, remaining))
 
     def ax_wait_gone(
         self,
@@ -1972,7 +2041,7 @@ class MacOS:
                         "consecutive_empty_polls": empty_polls,
                     },
                 )
-            time.sleep(min(interval, remaining))
+            self._sleep(min(interval, remaining))
 
     def ax_press(
         self,
@@ -1989,7 +2058,7 @@ class MacOS:
         max_nodes: int = 500,
         timeout: float = 5.0,
         interval: float = 0.1,
-    ) -> dict[str, Any]:
+    ) -> AXNode:
         """Press one unique AX target and detect foreground activation."""
         if not math.isfinite(timeout) or timeout < 0:
             raise MacOSError(
@@ -2069,10 +2138,14 @@ class MacOS:
             self._guard_focus(before, target_pid, "AX press")
         return match
 
-    def set(self, element_index: int, value: Any, attribute: str = "AXValue") -> None:
+    def set(
+        self, element_index: int, value: object, attribute: str = "AXValue"
+    ) -> None:
         element = self._element(element_index)
         if not self._is_ax_element(element):
-            element.client.set(element, attribute, value)
+            element.client.set(  # type: ignore[attr-defined,arg-type]
+                element, attribute, value
+            )
             return
         error = AS.AXUIElementSetAttributeValue(element, attribute, value)
         if error != _AX_SUCCESS:
@@ -2089,7 +2162,9 @@ class MacOS:
         element = self._element(element_index)
         normalized = _ACTION_ALIASES.get(action.casefold(), action)
         if not self._is_ax_element(element):
-            element.client.perform(element, normalized)
+            element.client.perform(  # type: ignore[attr-defined,arg-type]
+                element, normalized
+            )
             return
         available = self._actions(element)
         if normalized not in available:
@@ -2113,12 +2188,12 @@ class MacOS:
 
     # --- windows and screenshots ----------------------------------------
 
-    def windows(self, app: str | None = None) -> list[dict[str, Any]]:
+    def windows(self, app: str | None = None) -> list[WindowInfo]:
         _, info = self._resolve_app(app)
         values = AS.CGWindowListCopyWindowInfo(
             AS.kCGWindowListOptionAll, AS.kCGNullWindowID
         )
-        windows: list[dict[str, Any]] = []
+        windows: list[WindowInfo] = []
         for value in values or []:
             if int(value.get(AS.kCGWindowOwnerPID, -1)) != info["pid"]:
                 continue
@@ -2158,7 +2233,7 @@ class MacOS:
         *,
         window_index: int = 0,
         path: str | Path | None = None,
-    ) -> dict[str, Any]:
+    ) -> ScreenshotInfo:
         self._ensure_screen_recording()
         _, info = self._resolve_app(app)
         windows = self.windows(str(info["pid"]))
@@ -2215,7 +2290,7 @@ class MacOS:
 
         width, height = _png_size(output)
         bounds = window["bounds"]
-        screenshot = {
+        screenshot: ScreenshotInfo = {
             "path": str(output),
             "app": info,
             "pid": info["pid"],
@@ -2240,7 +2315,7 @@ class MacOS:
         max_width: int = 1280,
         max_height: int = 1280,
         show_pointer: bool = True,
-    ) -> dict[str, Any]:
+    ) -> ScreenshotInfo:
         """Capture a bounded window image and draw the harness pointer onto it."""
         if max_width <= 0 or max_height <= 0:
             raise MacOSError(
@@ -2267,7 +2342,7 @@ class MacOS:
         scale_x = image.width / float(bounds["width"])
         scale_y = image.height / float(bounds["height"])
         pointer = self._pointer_position
-        pointer_info: dict[str, Any] | None = None
+        pointer_info: PointerInfo | None = None
         if pointer is not None:
             image_x = (pointer[0] - float(bounds["x"])) * scale_x
             image_y = (pointer[1] - float(bounds["y"])) * scale_y
@@ -2339,15 +2414,14 @@ class MacOS:
         self._last_app = info
         return int(info["pid"])
 
-    @staticmethod
-    def _post(event: Any, pid: int | None) -> None:
+    def _post(self, event: CGEvent, pid: int | None) -> None:
         if pid is None:
             raise MacOSError(
                 "Input requires an app or prior app snapshot",
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "app"},
             )
-        AS.CGEventPostToPid(pid, event)
+        self._application_services.CGEventPostToPid(pid, event)
 
     def _screen_point(
         self, x: float, y: float, coordinate_space: str, *, pid: int | None = None
@@ -2395,7 +2469,7 @@ class MacOS:
             )
         return bounds["x"] + float(x), bounds["y"] + float(y)
 
-    def _pointer_info(self, *, pid: int | None = None) -> dict[str, object] | None:
+    def _pointer_info(self, *, pid: int | None = None) -> PointerInfo | None:
         """Describe the current virtual pointer position.
 
         ``pid``, when given, is the OS process id the caller's action just
@@ -2413,7 +2487,7 @@ class MacOS:
         if self._pointer_position is None:
             return None
         screen_x, screen_y = self._pointer_position
-        result: dict[str, object] = {"screen": {"x": screen_x, "y": screen_y}}
+        result: PointerInfo = {"screen": {"x": screen_x, "y": screen_y}}
         shot = self._last_screenshot
         if shot is not None and (pid is None or int(shot["pid"]) == int(pid)):
             bounds = shot["bounds"]
@@ -2433,7 +2507,7 @@ class MacOS:
         app: str | None = None,
         coordinate_space: str = "screenshot",
         duration: float = 0.16,
-    ) -> dict[str, Any]:
+    ) -> PointerInfo:
         """Animate the virtual pointer without moving the physical cursor.
 
         ``coordinate_space="screen"`` stays app-free, exactly like every
@@ -2461,7 +2535,7 @@ class MacOS:
         assert pointer is not None
         return pointer
 
-    def show_pointer(self) -> dict[str, Any]:
+    def show_pointer(self) -> PointerInfo:
         if self._pointer_position is None:
             raise MacOSError(
                 "Move the virtual pointer before showing it",
@@ -2485,7 +2559,7 @@ class MacOS:
         button: str = "left",
         clicks: int = 1,
         coordinate_space: str = "screenshot",
-    ) -> dict[str, Any]:
+    ) -> PointerInfo:
         """Send one raw coordinate click to an app PID; never guess an AX action."""
         self._ensure_accessibility()
         self._ensure_post_events()
@@ -2509,20 +2583,20 @@ class MacOS:
         self._overlay.move(*point)
         down_type, up_type, _ = _MOUSE_EVENTS[button]
         for click_count in range(1, max(1, int(clicks)) + 1):
-            down = AS.CGEventCreateMouseEvent(
+            down = self._application_services.CGEventCreateMouseEvent(
                 self._event_source, down_type, point, _BUTTONS[button]
             )
-            up = AS.CGEventCreateMouseEvent(
+            up = self._application_services.CGEventCreateMouseEvent(
                 self._event_source, up_type, point, _BUTTONS[button]
             )
-            AS.CGEventSetIntegerValueField(
-                down, AS.kCGMouseEventClickState, click_count
+            self._application_services.CGEventSetIntegerValueField(
+                down, self._application_services.kCGMouseEventClickState, click_count
             )
-            AS.CGEventSetIntegerValueField(up, AS.kCGMouseEventClickState, click_count)
+            self._application_services.CGEventSetIntegerValueField(up, self._application_services.kCGMouseEventClickState, click_count)
             self._post(down, pid)
-            time.sleep(0.03)
+            self._sleep(0.03)
             self._post(up, pid)
-            time.sleep(0.03)
+            self._sleep(0.03)
             self._guard_focus(focus_before, pid, "click")
         self._overlay.click()
         pointer = self._pointer_info(pid=pid)
@@ -2566,7 +2640,7 @@ class MacOS:
         self._overlay.move(*end, duration=duration)
         down_type, up_type, drag_type = _MOUSE_EVENTS[button]
         self._post(
-            AS.CGEventCreateMouseEvent(
+            self._application_services.CGEventCreateMouseEvent(
                 self._event_source, down_type, start, _BUTTONS[button]
             ),
             pid,
@@ -2579,14 +2653,14 @@ class MacOS:
                 start[1] + (end[1] - start[1]) * ratio,
             )
             self._post(
-                AS.CGEventCreateMouseEvent(
+                self._application_services.CGEventCreateMouseEvent(
                     self._event_source, drag_type, point, _BUTTONS[button]
                 ),
                 pid,
             )
-            time.sleep(max(0.0, duration) / max(1, steps))
+            self._sleep(max(0.0, duration) / max(1, steps))
         self._post(
-            AS.CGEventCreateMouseEvent(
+            self._application_services.CGEventCreateMouseEvent(
                 self._event_source, up_type, end, _BUTTONS[button]
             ),
             pid,
@@ -2607,8 +2681,8 @@ class MacOS:
         self._ensure_accessibility()
         self._ensure_post_events()
         units = {
-            "pixel": AS.kCGScrollEventUnitPixel,
-            "line": AS.kCGScrollEventUnitLine,
+            "pixel": self._application_services.kCGScrollEventUnitPixel,
+            "line": self._application_services.kCGScrollEventUnitLine,
         }
         try:
             scroll_unit = units[unit]
@@ -2647,13 +2721,13 @@ class MacOS:
         x_steps.extend([0] * (count - len(x_steps)))
 
         for step_y, step_x in zip(y_steps, x_steps, strict=True):
-            event = AS.CGEventCreateScrollWheelEvent(
+            event = self._application_services.CGEventCreateScrollWheelEvent(
                 self._event_source, scroll_unit, 2, int(step_y), int(step_x)
             )
             if point:
-                AS.CGEventSetLocation(event, point)
+                self._application_services.CGEventSetLocation(event, point)
             self._post(event, pid)
-            time.sleep(0.01)
+            self._sleep(0.01)
             self._guard_focus(focus_before, pid, "scroll")
 
     def type(self, text: str, *, app: str | None = None) -> None:
@@ -2673,21 +2747,21 @@ class MacOS:
                 character, aliases.get(character, character.casefold())
             )
             flags = (
-                AS.kCGEventFlagMaskShift
+                self._application_services.kCGEventFlagMaskShift
                 if character.isupper() or character in _SHIFTED_CHARACTERS
                 else 0
             )
             keycode = _KEYCODES.get(base, 0)
-            down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
-            up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
+            down = self._application_services.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
+            up = self._application_services.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
             length = len(character.encode("utf-16-le")) // 2
-            AS.CGEventKeyboardSetUnicodeString(down, length, character)
-            AS.CGEventKeyboardSetUnicodeString(up, length, character)
-            AS.CGEventSetFlags(down, flags)
-            AS.CGEventSetFlags(up, flags)
+            self._application_services.CGEventKeyboardSetUnicodeString(down, length, character)
+            self._application_services.CGEventKeyboardSetUnicodeString(up, length, character)
+            self._application_services.CGEventSetFlags(down, flags)
+            self._application_services.CGEventSetFlags(up, flags)
             self._post(down, pid)
             self._post(up, pid)
-            time.sleep(0.01)
+            self._sleep(0.01)
             self._guard_focus(focus_before, pid, "typing")
 
     @staticmethod
@@ -2711,29 +2785,29 @@ class MacOS:
         try:
             for modifier_keycode, modifier_flag in parsed_modifiers:
                 active_flags |= modifier_flag
-                event = AS.CGEventCreateKeyboardEvent(
+                event = self._application_services.CGEventCreateKeyboardEvent(
                     self._event_source, modifier_keycode, True
                 )
-                AS.CGEventSetFlags(event, active_flags)
+                self._application_services.CGEventSetFlags(event, active_flags)
                 self._post(event, pid)
                 pressed.append((modifier_keycode, modifier_flag))
-                time.sleep(0.005)
+                self._sleep(0.005)
 
-            down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
-            up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
-            AS.CGEventSetFlags(down, active_flags)
-            AS.CGEventSetFlags(up, active_flags)
+            down = self._application_services.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
+            up = self._application_services.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
+            self._application_services.CGEventSetFlags(down, active_flags)
+            self._application_services.CGEventSetFlags(up, active_flags)
             self._post(down, pid)
             self._post(up, pid)
         finally:
             for modifier_keycode, modifier_flag in reversed(pressed):
                 active_flags &= ~modifier_flag
-                event = AS.CGEventCreateKeyboardEvent(
+                event = self._application_services.CGEventCreateKeyboardEvent(
                     self._event_source, modifier_keycode, False
                 )
-                AS.CGEventSetFlags(event, active_flags)
+                self._application_services.CGEventSetFlags(event, active_flags)
                 self._post(event, pid)
-        time.sleep(0.01)
+        self._sleep(0.01)
         self._guard_focus(focus_before, pid, f"key {key!r}")
 
     # --- Apple Events escape hatch --------------------------------------

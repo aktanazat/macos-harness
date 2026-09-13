@@ -1091,6 +1091,7 @@ class Operations:
         *,
         _spawn: _Spawner = subprocess.Popen,
         _monotonic: Callable[[], float] = time.monotonic,
+        _process_id: Callable[[], int] = os.getpid,
     ) -> None:
         # A weak reference, exactly like `Accessibility` in controls.py:
         # `MacOS.__init__` does `self.do = Operations(self)`, so a strong
@@ -1101,7 +1102,8 @@ class Operations:
         self._ledger = _Ledger()
         self._monotonic = _monotonic
         self._spawn = _spawn
-        self._creator_pid = os.getpid()
+        self._process_id = _process_id
+        self._creator_pid = _process_id()
         # Reentrant so a helper called while this thread already holds
         # the lock (from inside one verb's own resolve->verify pipeline)
         # can never self-deadlock by acquiring it again.
@@ -1135,7 +1137,7 @@ class Operations:
         acquiring it first would hang this check, and everything after
         it, rather than ever reaching this fail-closed raise.
         """
-        pid = os.getpid()
+        pid = self._process_id()
         if pid != self._creator_pid:
             raise MacOSError(
                 f"This Operations (mac.do) surface was created in pid "

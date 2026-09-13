@@ -38,7 +38,7 @@ import socket
 import subprocess
 import threading
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -126,17 +126,20 @@ def _bundled_executable_path() -> Path:
     return Path(__file__).resolve().parent / "bin" / _EXECUTABLE_NAME
 
 
-def _local_release_path() -> Path:
-    return _repo_native_package_dir() / ".build" / "release" / _EXECUTABLE_NAME
+def _local_release_path(*, package_dir: Path | None = None) -> Path:
+    package_dir = _repo_native_package_dir() if package_dir is None else package_dir
+    return package_dir / ".build" / "release" / _EXECUTABLE_NAME
 
 
-def _native_manifest_and_sources() -> Iterator[Path]:
+def _native_manifest_and_sources(
+    *, package_dir: Path | None = None
+) -> Iterator[Path]:
     """Every file whose mtime determines whether the local release binary
     built from it is stale: the package manifest and its Swift sources.
     Test sources are deliberately excluded -- they never change what the
     built executable itself does.
     """
-    package_dir = _repo_native_package_dir()
+    package_dir = _repo_native_package_dir() if package_dir is None else package_dir
     manifest = package_dir / "Package.swift"
     if manifest.exists():
         yield manifest
@@ -145,7 +148,7 @@ def _native_manifest_and_sources() -> Iterator[Path]:
         yield from sources.rglob("*.swift")
 
 
-def _has_production_sources() -> bool:
+def _has_production_sources(*, package_dir: Path | None = None) -> bool:
     """``True`` only when the native package's manifest and at least one
     production Swift source file (under ``Sources/``, never ``Tests/``)
     both exist on disk -- the minimum positive evidence needed before
@@ -155,7 +158,7 @@ def _has_production_sources() -> bool:
     stray binary at that path as up to date just because it happens to
     exist.
     """
-    package_dir = _repo_native_package_dir()
+    package_dir = _repo_native_package_dir() if package_dir is None else package_dir
     if not (package_dir / "Package.swift").exists():
         return False
     sources = package_dir / "Sources"
@@ -164,18 +167,20 @@ def _has_production_sources() -> bool:
     return any(sources.rglob("*.swift"))
 
 
-def _is_local_release_fresh(binary: Path) -> bool:
+def _is_local_release_fresh(
+    binary: Path, *, package_dir: Path | None = None
+) -> bool:
     """``True`` when ``binary`` exists and is newer than every native
     source file and the package manifest -- i.e. a ``swift build`` right
     now would be a no-op, so skip even invoking ``swift`` to confirm it.
     """
-    if not _has_production_sources():
+    if not _has_production_sources(package_dir=package_dir):
         return False
     try:
         binary_mtime = binary.stat().st_mtime
     except OSError:
         return False
-    for source in _native_manifest_and_sources():
+    for source in _native_manifest_and_sources(package_dir=package_dir):
         try:
             if source.stat().st_mtime > binary_mtime:
                 return False
@@ -184,7 +189,13 @@ def _is_local_release_fresh(binary: Path) -> bool:
     return True
 
 
-def _build_executable(*, configuration: str = "release") -> Path:
+def _build_executable(
+    *,
+    configuration: str = "release",
+    package_dir: Path | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> Path:
     """Build the native agent and return its executable path.
 
     Raises ``AgentUnavailableError`` with a clear, actionable message when
@@ -196,8 +207,8 @@ def _build_executable(*, configuration: str = "release") -> Path:
     otherwise-unnecessary process) as a fallback for a non-standard
     build configuration or output layout.
     """
-    package_dir = _repo_native_package_dir()
-    swift = shutil.which("swift")
+    package_dir = _repo_native_package_dir() if package_dir is None else package_dir
+    swift = which("swift")
     if swift is None:
         raise AgentUnavailableError(
             "Swift toolchain not found; install Xcode Command Line Tools "
@@ -207,7 +218,7 @@ def _build_executable(*, configuration: str = "release") -> Path:
         raise AgentUnavailableError(
             f"Native agent package source not found at {package_dir}"
         )
-    build = subprocess.run(
+    build = run(
         [swift, "build", "-c", configuration, "--package-path", str(package_dir)],
         capture_output=True,
         text=True,
@@ -217,10 +228,10 @@ def _build_executable(*, configuration: str = "release") -> Path:
         detail = (build.stderr or build.stdout or "").strip()[-4000:]
         raise AgentUnavailableError(f"swift build failed for the native agent:\n{detail}")
     if configuration == "release":
-        direct = _local_release_path()
+        direct = _local_release_path(package_dir=package_dir)
         if direct.is_file():
             return direct
-    show_bin_path = subprocess.run(
+    show_bin_path = run(
         [
             swift,
             "build",
@@ -247,7 +258,12 @@ def _build_executable(*, configuration: str = "release") -> Path:
     return binary
 
 
-def _ensure_local_release(*, force: bool = False) -> Path:
+def _ensure_local_release(
+    *,
+    force: bool = False,
+    package_dir: Path | None = None,
+    build: Callable[..., Path] = _build_executable,
+) -> Path:
     """Return a ready-to-run local SwiftPM release build of the agent.
 
     Reuses the existing ``.build/release`` binary when it is already
@@ -256,10 +272,10 @@ def _ensure_local_release(*, force: bool = False) -> Path:
     unless the Swift source actually changed. ``force=True`` always
     rebuilds.
     """
-    binary = _local_release_path()
-    if not force and _is_local_release_fresh(binary):
+    binary = _local_release_path(package_dir=package_dir)
+    if not force and _is_local_release_fresh(binary, package_dir=package_dir):
         return binary
-    return _build_executable()
+    return build(package_dir=package_dir)
 
 
 def _validate_executable(path: Path, *, source: str) -> Path:
@@ -288,7 +304,12 @@ def _validate_executable(path: Path, *, source: str) -> Path:
     return resolved
 
 
-def _resolve_executable() -> Path:
+def _resolve_executable(
+    *,
+    bundled_path: Path | None = None,
+    package_dir: Path | None = None,
+    build: Callable[..., Path] = _build_executable,
+) -> Path:
     """Resolve the agent executable: an explicit override, the bundled
     binary, or a local SwiftPM release artifact -- reused as-is when
     fresh, rebuilt when missing or stale. The override and bundled tiers
@@ -301,11 +322,12 @@ def _resolve_executable() -> Path:
         return _validate_executable(
             Path(override).expanduser(), source=f"{_AGENT_BIN_ENV}={override}"
         )
-    bundled = _bundled_executable_path()
+    bundled = _bundled_executable_path() if bundled_path is None else bundled_path
     if bundled.is_file():
         return _validate_executable(bundled, source="the bundled agent binary")
     return _validate_executable(
-        _ensure_local_release(), source="the local SwiftPM release build"
+        _ensure_local_release(package_dir=package_dir, build=build),
+        source="the local SwiftPM release build",
     )
 
 
@@ -329,6 +351,12 @@ class AgentSession:
     #: tell a forked child's byte-for-byte copy of this object apart from
     #: the process that actually launched ``process`` -- see ``close()``.
     _creator_pid: int = field(default_factory=os.getpid, repr=False, compare=False)
+    _eof_grace_period: float = field(
+        default=_EOF_GRACE_PERIOD, repr=False, compare=False
+    )
+    _kill_grace_period: float = field(
+        default=_KILL_GRACE_PERIOD, repr=False, compare=False
+    )
 
     @property
     def pid(self) -> int:
@@ -355,7 +383,13 @@ class AgentSession:
         if os.getpid() != self._creator_pid:
             return
         with self._close_lock:
-            _close_session(self.process, self.client, timeout=timeout)
+            _close_session(
+                self.process,
+                self.client,
+                timeout=timeout,
+                eof_grace_period=self._eof_grace_period,
+                kill_grace_period=self._kill_grace_period,
+            )
 
 
 def _reap_session_on_terminal_failure(session_ref: weakref.ref[AgentSession]) -> None:
@@ -404,7 +438,16 @@ def _spawn(binary: Path, child_sock: socket.socket) -> subprocess.Popen[bytes]:
     )
 
 
-def launch(*, timeout: float = _DEFAULT_LAUNCH_TIMEOUT) -> AgentSession:
+def launch(
+    *,
+    timeout: float = _DEFAULT_LAUNCH_TIMEOUT,
+    resolve_executable: Callable[[], Path] = _resolve_executable,
+    socket_pair: Callable[
+        [int, int], tuple[socket.socket, socket.socket]
+    ] = socket.socketpair,
+    spawn: Callable[[Path, socket.socket], subprocess.Popen[bytes]] = _spawn,
+    connect: Callable[[NativeClient], None] = NativeClient.connect,
+) -> AgentSession:
     """Launch a brand-new, private native agent child and verify it.
 
     Resolves the executable, creates an ``AF_UNIX`` ``socket.socketpair()``,
@@ -437,11 +480,11 @@ def launch(*, timeout: float = _DEFAULT_LAUNCH_TIMEOUT) -> AgentSession:
     failure, never grounds for falling back, reconnecting, or
     respawning.
     """
-    binary = _resolve_executable()
-    parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    binary = resolve_executable()
+    parent_sock, child_sock = socket_pair(socket.AF_UNIX, socket.SOCK_STREAM)
     child_sock = _normalize_child_fd(child_sock)
     try:
-        process = _spawn(binary, child_sock)
+        process = spawn(binary, child_sock)
     except BaseException as exc:
         parent_sock.close()
         if isinstance(exc, OSError):
@@ -452,7 +495,7 @@ def launch(*, timeout: float = _DEFAULT_LAUNCH_TIMEOUT) -> AgentSession:
 
     client = NativeClient(sock=parent_sock, connect_timeout=timeout, expected_pid=process.pid)
     try:
-        client.connect()
+        connect(client)
     except BaseException as exc:
         _close_session(process, client)
         if isinstance(exc, NativeConnectionError):
@@ -473,6 +516,8 @@ def _close_session(
     client: NativeClient,
     *,
     timeout: float = _DEFAULT_CLOSE_TIMEOUT,
+    eof_grace_period: float = _EOF_GRACE_PERIOD,
+    kill_grace_period: float = _KILL_GRACE_PERIOD,
 ) -> None:
     """Total, idempotent teardown of one launched child.
 
@@ -496,7 +541,7 @@ def _close_session(
     client.close()
     if process.poll() is None:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            process.wait(timeout=_EOF_GRACE_PERIOD)
+            process.wait(timeout=eof_grace_period)
     if process.poll() is None:
         with contextlib.suppress(ProcessLookupError):
             process.terminate()
@@ -507,4 +552,4 @@ def _close_session(
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
             with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=_KILL_GRACE_PERIOD)
+                process.wait(timeout=kill_grace_period)

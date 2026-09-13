@@ -23,6 +23,11 @@ import XCTest
 
 final class ProtocolCodecTests: XCTestCase {
 
+  private func wireFields(from data: Data) throws -> [String: JSONValue] {
+    let value = try JSONDecoder().decode(JSONValue.self, from: data)
+    return try XCTUnwrap(value.objectValue)
+  }
+
   // MARK: Request decoding
 
   func testWireRequestDecodesFullEnvelope() throws {
@@ -60,34 +65,35 @@ final class ProtocolCodecTests: XCTestCase {
   func testSuccessResponseOmitsErrorKeyOnEncode() throws {
     let response = WireResponse(id: 3, ok: true, result: .object(["apps": .array([])]), error: nil)
     let data = try JSONEncoder().encode(response)
-    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-    XCTAssertEqual(object["id"] as? Int, 3)
-    XCTAssertEqual(object["ok"] as? Bool, true)
-    XCTAssertNotNil(object["result"])
-    XCTAssertNil(object["error"], "ok:true envelopes must not carry an error key")
+    let fields = try wireFields(from: data)
+    XCTAssertEqual(fields["id"], .number(3))
+    XCTAssertEqual(fields["ok"], .bool(true))
+    XCTAssertNotNil(fields["result"])
+    XCTAssertNil(fields["error"], "ok:true envelopes must not carry an error key")
   }
 
   func testFailureResponseOmitsResultKeyOnEncode() throws {
     let error = WireError(code: "app.not_found", message: "no match", axError: nil)
     let response = WireResponse(id: 9, ok: false, result: nil, error: error)
     let data = try JSONEncoder().encode(response)
-    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-    XCTAssertEqual(object["id"] as? Int, 9)
-    XCTAssertEqual(object["ok"] as? Bool, false)
-    XCTAssertNil(object["result"], "ok:false envelopes must not carry a result key")
-    let wireError = try XCTUnwrap(object["error"] as? [String: Any])
-    XCTAssertEqual(wireError["code"] as? String, "app.not_found")
-    XCTAssertNil(wireError["ax_error"], "ax_error must be omitted when absent")
+    let fields = try wireFields(from: data)
+    XCTAssertEqual(fields["id"], .number(9))
+    XCTAssertEqual(fields["ok"], .bool(false))
+    XCTAssertNil(fields["result"], "ok:false envelopes must not carry a result key")
+    let errorFields = try XCTUnwrap(fields["error"]?.objectValue)
+    XCTAssertEqual(errorFields["code"], .string("app.not_found"))
+    XCTAssertNil(errorFields["ax_error"], "ax_error must be omitted when absent")
   }
 
   func testAxErrorSurvivesEncodeDecodeUnderItsWireKey() throws {
     let error = WireError(code: "ax.error", message: "kAXErrorFailure", axError: -25200)
     let response = WireResponse(id: 12, ok: false, result: nil, error: error)
     let data = try JSONEncoder().encode(response)
-    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
-    let wireError = try XCTUnwrap(object["error"] as? [String: Any])
+    let fields = try wireFields(from: data)
+    let errorFields = try XCTUnwrap(fields["error"]?.objectValue)
     XCTAssertEqual(
-      wireError["ax_error"] as? Int, -25200, "ax_error must round trip under its literal wire key")
+      errorFields["ax_error"], .number(-25200),
+      "ax_error must round trip under its literal wire key")
 
     let decoded = try JSONDecoder().decode(WireResponse.self, from: data)
     XCTAssertEqual(decoded.error?.axError, -25200)

@@ -18,7 +18,13 @@ import Foundation
 @main
 struct Main {
   static func main() {
-    guard let fd = parseFileDescriptor(CommandLine.arguments.dropFirst()) else {
+    let arguments = Array(CommandLine.arguments.dropFirst())
+    if arguments == ["--version"] {
+      print(agentVersion)
+      return
+    }
+
+    guard let fd = parseFileDescriptor(arguments) else {
       printUsage()
       exit(2)
     }
@@ -143,6 +149,7 @@ struct Main {
   }
 
   private static func printUsage() {
-    FileHandle.standardError.write(Data("usage: macos-harness-agent --fd FD\n".utf8))
+    FileHandle.standardError.write(
+      Data("usage: macos-harness-agent --fd FD | --version\n".utf8))
   }
 }

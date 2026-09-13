@@ -5,12 +5,24 @@ import queue
 import subprocess
 import sys
 import threading
-from collections.abc import Mapping, Sequence
-from typing import Any
+import time
+from collections.abc import Callable, Mapping, Sequence
+from types import ModuleType
 
 import pytest
 
 import macos_harness.macos as macos_module
+from macos_harness import agent as agent_module
+from macos_harness._types import (
+    AppInfo,
+    AXNode,
+    AXQueryParams,
+    AXValueInput,
+    JSONObject,
+    JSONValue,
+    NativeAXMatch,
+    NativePing,
+)
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import (
     AccessibilityPermissionError,
@@ -30,10 +42,10 @@ class _FakeNativeClient:
     """
 
     def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
+        self.calls: list[tuple[str, object]] = []
         self.generation = 3
         self._next_handle = 0
-        self.apps: list[dict[str, Any]] = [
+        self.apps: list[AppInfo] = [
             {
                 "name": "Finder",
                 "bundle_id": "com.apple.finder",
@@ -41,10 +53,12 @@ class _FakeNativeClient:
                 "path": "/System/Library/CoreServices/Finder.app",
             }
         ]
-        self.query_result: list[dict[str, Any]] = [
+        self.query_result: list[JSONObject] = [
             {"role": "AXButton", "title": "Not Now"}
         ]
-        self.press_result: dict[str, Any] = {"role": "AXButton", "title": "Not Now"}
+        self.press_result: JSONObject = {"role": "AXButton", "title": "Not Now"}
+        self.query_error: BaseException | None = None
+        self.connected = True
         # Queue of exceptions `press()` raises (in order) before falling through
         # to `press_result`; empty by default, so every existing test that never
         # sets this keeps seeing a single unconditional success.
@@ -55,39 +69,44 @@ class _FakeNativeClient:
         self._next_handle += 1
         return handle
 
-    def list_apps(self) -> list[dict[str, Any]]:
+    def list_apps(self) -> list[AppInfo]:
         self.calls.append(("list_apps", None))
         return [dict(app) for app in self.apps]
 
-    def query(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def query(self, params: AXQueryParams) -> list[NativeAXMatch]:
         self.calls.append(("query", params))
+        if self.query_error is not None:
+            raise self.query_error
         return [{**match, "handle": self._mint()} for match in self.query_result]
 
-    def press(self, params: dict[str, Any]) -> dict[str, Any]:
+    def press(self, params: AXQueryParams) -> NativeAXMatch:
         self.calls.append(("press", params))
         if self.press_errors:
             raise self.press_errors.pop(0)
         return {**self.press_result, "handle": self._mint()}
 
-    def get(self, handle: Any, attribute: str) -> Any:
+    def get(self, handle: object, attribute: str) -> JSONValue:
         self.calls.append(("get", {"handle": handle, "attribute": attribute}))
         return f"value:{attribute}"
 
     def get_attributes(
-        self, handle: Any, attributes: tuple[str, ...]
-    ) -> dict[str, Any]:
+        self, handle: object, attributes: tuple[str, ...]
+    ) -> JSONObject:
         self.calls.append(
             ("get_attributes", {"handle": handle, "attributes": attributes})
         )
         return {name: f"value:{name}" for name in attributes}
 
-    def set(self, handle: Any, attribute: str, value: Any) -> None:
+    def set(self, handle: object, attribute: str, value: AXValueInput) -> None:
         self.calls.append(
             ("set", {"handle": handle, "attribute": attribute, "value": value})
         )
 
-    def perform(self, handle: Any, action: str) -> None:
+    def perform(self, handle: object, action: str) -> None:
         self.calls.append(("perform", {"handle": handle, "action": action}))
+
+    def close(self) -> None:
+        self.connected = False
 
 
 class _StubProcess:
@@ -124,7 +143,12 @@ class _StubClient:
     close() actually happened.
     """
 
-    def __init__(self, *, expected_pid: int | None = None, on_close=None) -> None:
+    def __init__(
+        self,
+        *,
+        expected_pid: int | None = None,
+        on_close: Callable[[], None] | None = None,
+    ) -> None:
         self.expected_pid = expected_pid
         self.connected = True
         self.close_calls = 0
@@ -137,7 +161,104 @@ class _StubClient:
             self._on_close()
 
 
-def _native_agent_status() -> dict[str, Any] | None:
+class _BundleURL:
+    def __init__(self, path: str | None) -> None:
+        self._path = path
+
+    def path(self) -> str | None:
+        return self._path
+
+
+class _FakeRunningApp:
+    def __init__(self, info: AppInfo) -> None:
+        self.info = info
+
+    def localizedName(self) -> str:
+        return self.info["name"]
+
+    def bundleIdentifier(self) -> str | None:
+        return self.info["bundle_id"]
+
+    def bundleURL(self) -> _BundleURL | None:
+        path = self.info["path"]
+        return None if path is None else _BundleURL(path)
+
+    def processIdentifier(self) -> int:
+        return self.info["pid"]
+
+    def isTerminated(self) -> bool:
+        return False
+
+
+class _TrustedApplicationServices(ModuleType):
+    kCGEventSourceStatePrivate = 0
+    kAXErrorParameterizedAttributeUnsupported = (
+        macos_module.AS.kAXErrorParameterizedAttributeUnsupported
+    )
+
+    def __init__(self) -> None:
+        super().__init__("fake_application_services")
+        self.root = object()
+
+    def CGEventSourceCreate(self, _state: int) -> object:
+        return object()
+
+    def AXIsProcessTrusted(self) -> bool:
+        return True
+
+    def AXUIElementCreateApplication(self, _pid: int) -> object:
+        return self.root
+
+    def AXUIElementSetMessagingTimeout(self, _element: object, _timeout: float) -> int:
+        return 0
+
+    def AXUIElementCopyAttributeValue(
+        self, _element: object, _attribute: str, _error: None
+    ) -> tuple[int, bool]:
+        return 0, True
+
+    def AXUIElementCopyParameterizedAttributeValue(
+        self,
+        _element: object,
+        _attribute: str,
+        _parameter: object,
+        _error: None,
+    ) -> tuple[int, None]:
+        return self.kAXErrorParameterizedAttributeUnsupported, None
+
+
+def _native_session(client: _FakeNativeClient | _StubClient) -> agent_module.AgentSession:
+    return agent_module.AgentSession(process=_StubProcess(), client=client)
+
+
+def _native_mac(
+    client: _FakeNativeClient,
+    *,
+    backend: str = "native",
+    app_info: AppInfo | None = None,
+    application_services: ModuleType | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    mac_type: type[MacOS] = MacOS,
+) -> MacOS:
+    info = app_info or {
+        "name": "Chrome",
+        "bundle_id": "com.google.Chrome",
+        "pid": 55,
+        "path": "/Applications/Google Chrome.app",
+    }
+    app = _FakeRunningApp(info)
+    return mac_type(
+        backend=backend,
+        application_services=application_services,
+        running_apps=lambda: [app],
+        running_app_with_pid=lambda pid: app if pid == info["pid"] else None,
+        frontmost_app=lambda: None,
+        sleep=sleep,
+        agent_launcher=lambda: _native_session(client),
+    )
+
+
+def _native_agent_status() -> NativePing | None:
     """Launch a throwaway session and return its ping result when the
     toolchain/agent is reachable, else None."""
     try:
@@ -186,11 +307,18 @@ def test_backend_resolves_from_environment(monkeypatch) -> None:
         MacOS(backend="bogus")
 
 
-def test_python_backend_never_acquires_a_native_client(monkeypatch) -> None:
-    mac = MacOS(backend="python")
+def test_python_backend_never_acquires_a_native_client() -> None:
     calls: list[str] = []
-    monkeypatch.setattr(mac, "_acquire_native", lambda: calls.append("called"))
 
+    def _launch() -> agent_module.AgentSession:
+        calls.append("called")
+        raise AssertionError("python backend must not launch the native agent")
+
+    mac = MacOS(
+        backend="python",
+        running_apps=list,
+        agent_launcher=_launch,
+    )
     mac.list_apps()
 
     assert calls == []
@@ -218,7 +346,6 @@ def test_native_acquire_caches_failure_and_never_reprobes() -> None:
     always re-raises the exact cached instance. Only a cached
     ``AgentUnavailableError`` under ``auto`` may ever resolve to
     ``None`` instead."""
-    from macos_harness import agent as agent_module
 
     mac = MacOS(backend="native")
     sentinel_error = MacOSError("agent unreachable")
@@ -234,19 +361,16 @@ def test_native_acquire_caches_failure_and_never_reprobes() -> None:
     assert mac_auto._acquire_native() is None
 
 
-def test_acquire_native_threads_the_verified_popen_pid_into_the_client(
-    monkeypatch,
-) -> None:
+def test_acquire_native_threads_the_verified_popen_pid_into_the_client() -> None:
     """The pid ``agent.launch()`` itself verified via its own handshake is
     the one pid the returned session's client is bound to — macos.py
     never re-derives or re-checks a pid of its own, and never re-launches
     once a session is cached.
     """
-    from macos_harness import agent as agent_module
 
     launch_count = 0
 
-    def _fake_launch(**kwargs: object) -> agent_module.AgentSession:
+    def _fake_launch() -> agent_module.AgentSession:
         nonlocal launch_count
         launch_count += 1
         process = _StubProcess()
@@ -254,9 +378,7 @@ def test_acquire_native_threads_the_verified_popen_pid_into_the_client(
             process=process, client=_StubClient(expected_pid=process.pid)
         )
 
-    monkeypatch.setattr(agent_module, "launch", _fake_launch)
-
-    mac = MacOS(backend="native")
+    mac = MacOS(backend="native", agent_launcher=_fake_launch)
     client = mac._acquire_native()
 
     assert client.expected_pid == 4242
@@ -265,41 +387,36 @@ def test_acquire_native_threads_the_verified_popen_pid_into_the_client(
     assert launch_count == 1
 
 
-def test_acquire_native_auto_falls_back_only_before_a_response_is_received(
-    monkeypatch,
-) -> None:
+def test_acquire_native_auto_falls_back_only_before_a_response_is_received() -> None:
     """An ``AgentUnavailableError`` from ``agent.launch()`` — no usable
     executable, a spawn failure, or the freshly spawned child never
     producing a valid handshake response — is the one native failure
     ``backend="auto"`` may treat as "no native agent available". It is
     cached, so a second call never re-launches.
     """
-    from macos_harness import agent as agent_module
 
     launch_count = 0
 
-    def _fake_launch(**kwargs: object) -> agent_module.AgentSession:
+    def _fake_launch() -> agent_module.AgentSession:
         nonlocal launch_count
         launch_count += 1
         raise agent_module.AgentUnavailableError("no toolchain")
 
-    monkeypatch.setattr(agent_module, "launch", _fake_launch)
-
-    mac_native = MacOS(backend="native")
+    mac_native = MacOS(backend="native", agent_launcher=_fake_launch)
     with pytest.raises(agent_module.AgentUnavailableError):
         mac_native._acquire_native()
     with pytest.raises(agent_module.AgentUnavailableError):
         mac_native._acquire_native()
     assert launch_count == 1
 
-    mac_auto = MacOS(backend="auto")
+    mac_auto = MacOS(backend="auto", agent_launcher=_fake_launch)
     assert mac_auto._acquire_native() is None
     assert isinstance(mac_auto._native_error, agent_module.AgentUnavailableError)
     assert mac_auto._acquire_native() is None
     assert launch_count == 2
 
 
-def test_acquire_native_caches_hard_failures_and_never_respawns(monkeypatch) -> None:
+def test_acquire_native_caches_hard_failures_and_never_respawns() -> None:
     """A protocol-version or pid mismatch means ``agent.launch()`` itself
     already received a real handshake response — never fallback-eligible
     for either backend. Unlike ``AgentUnavailableError``, it *is* cached:
@@ -307,19 +424,16 @@ def test_acquire_native_caches_hard_failures_and_never_respawns(monkeypatch) -> 
     must keep raising it forever instead of quietly resolving to the
     Python engine.
     """
-    from macos_harness import agent as agent_module
     from macos_harness import native as native_module
 
     launch_count = 0
 
-    def _fake_launch(**kwargs: object) -> agent_module.AgentSession:
+    def _fake_launch() -> agent_module.AgentSession:
         nonlocal launch_count
         launch_count += 1
         raise native_module.NativeProtocolError("reported pid 999, expected 4242")
 
-    monkeypatch.setattr(agent_module, "launch", _fake_launch)
-
-    mac_native = MacOS(backend="native")
+    mac_native = MacOS(backend="native", agent_launcher=_fake_launch)
     with pytest.raises(native_module.NativeProtocolError, match="expected 4242"):
         mac_native._acquire_native()
     assert mac_native._native_error is not None
@@ -327,7 +441,7 @@ def test_acquire_native_caches_hard_failures_and_never_respawns(monkeypatch) -> 
         mac_native._acquire_native()
     assert launch_count == 1  # cached: never spawns a second child
 
-    mac_auto = MacOS(backend="auto")
+    mac_auto = MacOS(backend="auto", agent_launcher=_fake_launch)
     with pytest.raises(native_module.NativeProtocolError, match="expected 4242"):
         mac_auto._acquire_native()
     assert mac_auto._native_error is not None
@@ -336,16 +450,13 @@ def test_acquire_native_caches_hard_failures_and_never_respawns(monkeypatch) -> 
     assert launch_count == 2
 
 
-def test_acquire_native_closes_a_session_orphaned_by_baseexception_during_storage(
-    monkeypatch,
-) -> None:
+def test_acquire_native_closes_a_session_orphaned_by_baseexception_during_storage() -> None:
     """A ``KeyboardInterrupt`` landing after ``agent.launch()`` already
     returned a live session, but before that session is fully stored in
     ``_native_session_box``/``_native_client``, must close that exact
     session (never leaking its child) and leave no partial client or
     session recorded -- exercised here by making ``.client`` access
     itself raise, simulating an interrupt landing mid-assignment."""
-    from macos_harness import agent as agent_module
 
     close_calls = 0
 
@@ -364,9 +475,7 @@ def test_acquire_native_closes_a_session_orphaned_by_baseexception_during_storag
             raise KeyboardInterrupt()
 
     fake_session = _FakeSession()
-    monkeypatch.setattr(agent_module, "launch", lambda **kwargs: fake_session)
-
-    mac = MacOS(backend="native")
+    mac = MacOS(backend="native", agent_launcher=lambda: fake_session)
     with pytest.raises(KeyboardInterrupt):
         mac._acquire_native()
 
@@ -381,21 +490,17 @@ def test_macos_close_is_idempotent_and_safe_when_never_launched() -> None:
     mac.close()  # idempotent, no error
 
 
-def test_macos_close_tears_down_the_launched_session(monkeypatch) -> None:
-    from macos_harness import agent as agent_module
+def test_macos_close_tears_down_the_launched_session() -> None:
 
     closed: list[str] = []
 
-    monkeypatch.setattr(
-        agent_module,
-        "launch",
-        lambda **kwargs: agent_module.AgentSession(
+    def _launch() -> agent_module.AgentSession:
+        return agent_module.AgentSession(
             process=_StubProcess(),
             client=_StubClient(on_close=lambda: closed.append("client")),
-        ),
-    )
+        )
 
-    mac = MacOS(backend="native")
+    mac = MacOS(backend="native", agent_launcher=_launch)
     mac._acquire_native()
 
     mac.close()
@@ -405,48 +510,39 @@ def test_macos_close_tears_down_the_launched_session(monkeypatch) -> None:
     assert closed == ["client"]
 
 
-def test_macos_context_manager_closes_on_normal_and_exceptional_exit(monkeypatch) -> None:
-    from macos_harness import agent as agent_module
+def test_macos_context_manager_closes_on_normal_and_exceptional_exit() -> None:
 
     closed: list[str] = []
 
-    monkeypatch.setattr(
-        agent_module,
-        "launch",
-        lambda **kwargs: agent_module.AgentSession(
+    def _launch() -> agent_module.AgentSession:
+        return agent_module.AgentSession(
             process=_StubProcess(),
             client=_StubClient(on_close=lambda: closed.append("client")),
-        ),
-    )
+        )
 
-    with MacOS(backend="native") as mac:
+    with MacOS(backend="native", agent_launcher=_launch) as mac:
         mac._acquire_native()
     assert closed == ["client"]
 
     closed.clear()
-    with pytest.raises(ValueError, match="boom"), MacOS(backend="native") as mac:
+    with pytest.raises(ValueError, match="boom"), MacOS(backend="native", agent_launcher=_launch) as mac:
         mac._acquire_native()
         raise ValueError("boom")
     assert closed == ["client"]
 
 
-def test_macos_post_close_native_call_raises_explicitly_without_relaunching(
-    monkeypatch,
-) -> None:
-    from macos_harness import agent as agent_module
+def test_macos_post_close_native_call_raises_explicitly_without_relaunching() -> None:
 
     launch_count = 0
 
 
 
-    def _fake_launch(**kwargs: object) -> agent_module.AgentSession:
+    def _fake_launch() -> agent_module.AgentSession:
         nonlocal launch_count
         launch_count += 1
         return agent_module.AgentSession(process=_StubProcess(), client=_StubClient())
 
-    monkeypatch.setattr(agent_module, "launch", _fake_launch)
-
-    mac = MacOS(backend="native")
+    mac = MacOS(backend="native", agent_launcher=_fake_launch)
     mac._acquire_native()
     assert launch_count == 1
     mac.close()
@@ -457,14 +553,14 @@ def test_macos_post_close_native_call_raises_explicitly_without_relaunching(
 
     # The same explicit failure applies even under backend="auto" -- a
     # post-close call is a usage bug, never grounds for a silent fallback.
-    mac_auto = MacOS(backend="auto")
+    mac_auto = MacOS(backend="auto", agent_launcher=_fake_launch)
     mac_auto.close()
     with pytest.raises(MacOSError, match=r"close\(\) already tore down"):
         mac_auto._acquire_native()
     assert launch_count == 1
 
 
-def test_dropping_macos_promptly_closes_its_native_session_under_cpython(monkeypatch) -> None:
+def test_dropping_macos_promptly_closes_its_native_session_under_cpython() -> None:
     """``Accessibility`` holds a *weak* reference back to its ``MacOS``
     host (breaking the ``MacOS.ax`` <-> ``Accessibility._host`` strong
     cycle): dropping the last strong reference to a ``MacOS`` must let
@@ -476,21 +572,17 @@ def test_dropping_macos_promptly_closes_its_native_session_under_cpython(monkeyp
     """
     import weakref
 
-    from macos_harness import agent as agent_module
     from macos_harness.macos import MacOSError
 
     closed: list[str] = []
 
-    monkeypatch.setattr(
-        agent_module,
-        "launch",
-        lambda **kwargs: agent_module.AgentSession(
+    def _launch() -> agent_module.AgentSession:
+        return agent_module.AgentSession(
             process=_StubProcess(),
             client=_StubClient(on_close=lambda: closed.append("client")),
-        ),
-    )
+        )
 
-    mac = MacOS(backend="native")
+    mac = MacOS(backend="native", agent_launcher=_launch)
     ax = mac.ax  # retained separately -- must not itself keep `mac` alive
     mac._acquire_native()
     assert closed == []
@@ -507,27 +599,21 @@ def test_dropping_macos_promptly_closes_its_native_session_under_cpython(monkeyp
         ax.raw(0)
 
 
-def test_macos_concurrent_first_use_launches_exactly_one_child(monkeypatch) -> None:
-    import threading
-    import time as time_module
-
-    from macos_harness import agent as agent_module
+def test_macos_concurrent_first_use_launches_exactly_one_child() -> None:
 
     launch_count = 0
     launch_lock = threading.Lock()
 
 
-    def _fake_launch(**kwargs: object) -> agent_module.AgentSession:
+    def _fake_launch() -> agent_module.AgentSession:
         nonlocal launch_count
         with launch_lock:
             launch_count += 1
-        time_module.sleep(0.05)  # widen the race window
+        time.sleep(0.05)  # widen the race window
         return agent_module.AgentSession(process=_StubProcess(), client=_StubClient())
 
-    monkeypatch.setattr(agent_module, "launch", _fake_launch)
-
-    mac = MacOS(backend="native")
-    results: list[Any] = []
+    mac = MacOS(backend="native", agent_launcher=_fake_launch)
+    results: list[object] = []
     results_lock = threading.Lock()
 
     def _worker() -> None:
@@ -546,10 +632,9 @@ def test_macos_concurrent_first_use_launches_exactly_one_child(monkeypatch) -> N
     assert len({id(client) for client in results}) == 1
 
 
-def test_native_backend_routes_list_apps_through_the_client(monkeypatch) -> None:
+def test_native_backend_routes_list_apps_through_the_client() -> None:
     client = _FakeNativeClient()
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
+    mac = _native_mac(client)
 
     apps = mac.list_apps()
 
@@ -557,17 +642,18 @@ def test_native_backend_routes_list_apps_through_the_client(monkeypatch) -> None
     assert [call[0] for call in client.calls] == ["list_apps"]
 
 
-def test_native_backend_routes_targeted_ax_search_and_interns_handles(
-    monkeypatch,
-) -> None:
+def test_native_backend_routes_targeted_ax_search_and_interns_handles() -> None:
     client = _FakeNativeClient()
     client.query_result = [
         {"role": "AXButton", "title": "Not Now"},
         {"role": "AXButton", "title": "Never"},
     ]
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 4242)
+    mac = _native_mac(client, app_info={
+            "name": "Chrome",
+            "bundle_id": "com.google.Chrome",
+            "pid": 4242,
+            "path": "/Applications/Google Chrome.app",
+        })
 
     matches = mac.ax_search(app="Chrome", text="N", limit=5, reset_elements=True)
 
@@ -586,13 +672,14 @@ def test_native_backend_routes_targeted_ax_search_and_interns_handles(
     assert params["reset_elements"] is True
 
 
-def test_native_handles_share_the_monotonic_element_registry_with_local_elements(
-    monkeypatch,
-) -> None:
+def test_native_handles_share_the_monotonic_element_registry_with_local_elements() -> None:
     client = _FakeNativeClient()
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 99)
+    mac = _native_mac(client, app_info={
+            "name": "Chrome",
+            "bundle_id": "com.google.Chrome",
+            "pid": 99,
+            "path": "/Applications/Google Chrome.app",
+        })
 
     local_index = mac._remember_element(object())
     native_matches = mac.ax_search(app="Chrome", text="Save", reset_elements=False)
@@ -609,12 +696,13 @@ def test_native_handles_share_the_monotonic_element_registry_with_local_elements
         mac._element(native_index)
 
 
-def test_subtree_search_on_a_native_handle_fails_explicitly(monkeypatch) -> None:
+def test_subtree_search_on_a_native_handle_fails_explicitly() -> None:
     from macos_harness.native import _NativeHandle
 
     client = _FakeNativeClient()
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
+    mac = _native_mac(
+        client, application_services=_TrustedApplicationServices()
+    )
     sentinel = _NativeHandle(client, 7, client.generation)
     index = mac._remember_element(sentinel)
 
@@ -652,32 +740,27 @@ def test_element_actions_route_through_the_native_handle_client(monkeypatch) -> 
     assert client.calls[3][1] == {"handle": sentinel, "action": "AXPress"}
 
 
-def test_targeted_ax_press_dispatches_once_through_native_and_never_locally(
-    monkeypatch,
-) -> None:
+def test_targeted_ax_press_dispatches_once_through_native_and_never_locally() -> None:
     client = _FakeNativeClient()
     client.press_result = {"role": "AXButton", "title": "Not Now"}
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 55)
+
+    class _NativeOnlyMacOS(MacOS):
+        def ax_wait(self, **_kwargs: object) -> NativeAXMatch:
+            raise AssertionError(
+                "targeted native press must not call ax_wait (redundant traversal)"
+            )
+
+        def ax_search(self, **_kwargs: object) -> list[NativeAXMatch]:
+            raise AssertionError(
+                "targeted native press must not call ax_search (redundant traversal)"
+            )
+
+        def perform_action(self, element_index: int, action: str) -> None:
+            del element_index, action
+            raise AssertionError("targeted native press must not also perform locally")
+
+    mac = _native_mac(client, mac_type=_NativeOnlyMacOS)
     stale_index = mac._remember_element(object())
-
-    def _fail_wait(**kwargs: Any) -> None:
-        raise AssertionError(
-            "targeted native press must not call ax_wait (redundant traversal)"
-        )
-
-    def _fail_search(**kwargs: Any) -> None:
-        raise AssertionError(
-            "targeted native press must not call ax_search (redundant traversal)"
-        )
-
-    def _fail_perform(element_index: int, action: str) -> None:
-        raise AssertionError("targeted native press must not also perform locally")
-
-    monkeypatch.setattr(mac, "ax_wait", _fail_wait)
-    monkeypatch.setattr(mac, "ax_search", _fail_search)
-    monkeypatch.setattr(mac, "perform_action", _fail_perform)
 
     match = mac.ax_press(app="Chrome", text="Not Now")
 
@@ -686,90 +769,109 @@ def test_targeted_ax_press_dispatches_once_through_native_and_never_locally(
     with pytest.raises(MacOSError, match="Unknown element index"):
         mac._element(stale_index)
 
-
-def test_cross_app_press_never_routes_to_native_directly(monkeypatch) -> None:
+def test_cross_app_press_never_routes_to_native_directly() -> None:
     client = _FakeNativeClient()
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    fake_match = {
+
+    class _CrossAppMacOS(MacOS):
+        match: AXNode
+
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)
+            self.performed: list[tuple[int, str]] = []
+
+        def ax_wait(self, **_kwargs: object) -> AXNode:
+            return self.match
+
+        def _frontmost_app(self) -> AppInfo:
+            return {
+                "name": "Chrome",
+                "bundle_id": "com.google.Chrome",
+                "pid": 7,
+                "path": "/Applications/Google Chrome.app",
+            }
+
+        def perform_action(self, element_index: int, action: str) -> None:
+            self.performed.append((element_index, action))
+
+    mac = _native_mac(client, mac_type=_CrossAppMacOS)
+    fake_match: AXNode = {
         "element_index": mac._remember_element(object()),
         "role": "AXButton",
-        "app": {"name": "Chrome", "pid": 7},
+        "app": {
+            "name": "Chrome",
+            "bundle_id": "com.google.Chrome",
+            "pid": 7,
+            "path": "/Applications/Google Chrome.app",
+        },
     }
-    monkeypatch.setattr(mac, "ax_wait", lambda **kwargs: fake_match)
-    monkeypatch.setattr(mac, "_frontmost_app", lambda: {"name": "Chrome", "pid": 7})
-    performed: list[tuple[int, str]] = []
-    monkeypatch.setattr(
-        mac,
-        "perform_action",
-        lambda element_index, action: performed.append((element_index, action)),
-    )
+    mac.match = fake_match
 
     result = mac.ax_press(text="Not Now", all_apps=True)
 
     assert result is fake_match
-    assert performed == [(fake_match["element_index"], "AXPress")]
+    assert mac.performed == [(fake_match["element_index"], "AXPress")]
     assert client.calls == []
 
+def test_auto_backend_falls_back_to_python_when_native_client_is_none() -> None:
+    services = _TrustedApplicationServices()
+    info: AppInfo = {
+        "name": "Finder",
+        "bundle_id": "com.apple.finder",
+        "pid": 42,
+        "path": "/System/Library/CoreServices/Finder.app",
+    }
+    app = _FakeRunningApp(info)
 
-def test_auto_backend_falls_back_to_python_when_native_client_is_none(
-    monkeypatch,
-) -> None:
-    client = _FakeNativeClient()
-    mac = MacOS(backend="auto")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_application_element", lambda pid, **kwargs: object())
-    monkeypatch.setattr(
-        macos_module.AS,
-        "AXUIElementCopyParameterizedAttributeValue",
-        lambda *args: (macos_module.AS.kAXErrorParameterizedAttributeUnsupported, None),
-    )
-    monkeypatch.setattr(
-        mac,
-        "_snapshot_tree",
-        lambda *args, **kwargs: [
-            {"element_index": 0, "depth": 0, "role": "AXApplication"}
-        ],
+    class _FallbackMacOS(MacOS):
+        def _snapshot_tree(
+            self, *_args: object, **_kwargs: object
+        ) -> list[AXNode]:
+            return [{"element_index": 0, "role": "AXApplication"}]
+
+    def _unavailable() -> agent_module.AgentSession:
+        raise agent_module.AgentUnavailableError("native agent unavailable")
+
+    mac = _FallbackMacOS(
+        backend="auto",
+        application_services=services,
+        running_apps=lambda: [app],
+        running_app_with_pid=lambda pid: app if pid == info["pid"] else None,
+        frontmost_app=lambda: None,
+        agent_launcher=_unavailable,
     )
 
     matches = mac.ax_search(app="Finder", text="whatever")
 
     assert matches == []
-    assert client.calls == []
 
-
-def test_auto_backend_never_falls_back_after_a_request_is_dispatched(
-    monkeypatch,
-) -> None:
+def test_auto_backend_never_falls_back_after_a_request_is_dispatched() -> None:
     client = _FakeNativeClient()
 
-    def _boom(params: dict[str, Any]) -> list[dict[str, Any]]:
-        raise MacOSError("agent-side failure")
-
-    client.query = _boom  # type: ignore[method-assign]
-    mac = MacOS(backend="auto")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
+    client.query_error = MacOSError("agent-side failure")
+    mac = _native_mac(
+        client,
+        backend="auto",
+        app_info={
+            "name": "Finder",
+            "bundle_id": "com.apple.finder",
+            "pid": 42,
+            "path": "/System/Library/CoreServices/Finder.app",
+        },
+    )
 
     with pytest.raises(MacOSError, match="agent-side failure"):
         mac.ax_search(app="Finder", text="whatever")
 
 
-def test_native_search_still_updates_last_app_for_later_local_calls(
-    monkeypatch,
-) -> None:
+def test_native_search_still_updates_last_app_for_later_local_calls() -> None:
     client = _FakeNativeClient()
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
     info = {
         "name": "Chrome",
         "bundle_id": "com.google.Chrome",
         "pid": 321,
         "path": "/Chrome",
     }
-    monkeypatch.setattr(mac, "_resolve_app", lambda query: (object(), info))
+    mac = _native_mac(client, app_info=info)
 
     mac.ax_search(app="Chrome", text="Save")
 
@@ -777,43 +879,33 @@ def test_native_search_still_updates_last_app_for_later_local_calls(
     assert mac._pid(None) == 321
 
 
-def test_ax_search_all_reraises_accessibility_permission_error_unwrapped(
-    monkeypatch,
-) -> None:
-    mac = MacOS(backend="auto")
+def test_ax_search_all_reraises_accessibility_permission_error_unwrapped() -> None:
+    client = _FakeNativeClient()
     info = {
         "name": "Finder",
         "bundle_id": "com.apple.finder",
         "pid": 111,
         "path": "/System/Library/CoreServices/Finder.app",
     }
-    monkeypatch.setattr(mac, "_resolve_app", lambda query: (object(), info))
+    client.query_error = AccessibilityPermissionError("Accessibility permission is required.")
+    mac = _native_mac(client, backend="auto", app_info=info)
 
-    def _boom(**kwargs: Any) -> list[dict[str, Any]]:
-        raise AccessibilityPermissionError("Accessibility permission is required.")
-
-    monkeypatch.setattr(mac, "ax_search", _boom)
 
     with pytest.raises(AccessibilityPermissionError):
         mac.ax_search_all(apps="Finder", text="Not Now")
 
 
-def test_ax_search_all_still_wraps_non_permission_errors_when_strict(
-    monkeypatch,
-) -> None:
-    mac = MacOS(backend="auto")
+def test_ax_search_all_still_wraps_non_permission_errors_when_strict() -> None:
+    client = _FakeNativeClient()
     info = {
         "name": "Finder",
         "bundle_id": "com.apple.finder",
         "pid": 111,
         "path": "/System/Library/CoreServices/Finder.app",
     }
-    monkeypatch.setattr(mac, "_resolve_app", lambda query: (object(), info))
+    client.query_error = MacOSError("agent-side failure")
+    mac = _native_mac(client, backend="auto", app_info=info)
 
-    def _boom(**kwargs: Any) -> list[dict[str, Any]]:
-        raise MacOSError("agent-side failure")
-
-    monkeypatch.setattr(mac, "ax_search", _boom)
 
     with pytest.raises(MacOSError, match="AX search failed for Finder"):
         mac.ax_search_all(apps="Finder", text="Not Now")
@@ -970,7 +1062,7 @@ def test_native_press_round_trip_without_activation() -> None:
     unchanged before and after."""
     _require_trusted_native_agent()
 
-    before = MacOS._frontmost_app()
+    before = MacOS()._frontmost_app()
     proc = subprocess.Popen(
         [sys.executable, "-c", _HARNESS_PROBE_HELPER],
         stdout=subprocess.PIPE,
@@ -996,7 +1088,7 @@ def test_native_press_round_trip_without_activation() -> None:
         assert old_title == "harness-ok"
         assert new_title == "harness-pressed"
 
-        after = MacOS._frontmost_app()
+        after = MacOS()._frontmost_app()
         before_pid = before["pid"] if before else None
         after_pid = after["pid"] if after else None
         assert before_pid == after_pid
@@ -1009,7 +1101,7 @@ def test_native_press_round_trip_without_activation() -> None:
                 proc.kill()
 
 
-def test_native_press_retries_only_on_delayed_appearance(monkeypatch) -> None:
+def test_native_press_retries_only_on_delayed_appearance() -> None:
     """A native targeted press that finds no unique match yet -- the
     agent's own ``PressCoordinator`` always reports this as
     ``element.unknown`` before ``AXPress`` is ever dispatched -- is
@@ -1027,10 +1119,7 @@ def test_native_press_retries_only_on_delayed_appearance(monkeypatch) -> None:
         ),
     ]
     client.press_result = {"role": "AXButton", "title": "Not Now"}
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 55)
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
+    mac = _native_mac(client, sleep=lambda _seconds: None)
 
     match = mac.ax_press(app="Chrome", text="Not Now", timeout=1.0, interval=0.01)
 
@@ -1038,9 +1127,7 @@ def test_native_press_retries_only_on_delayed_appearance(monkeypatch) -> None:
     assert [call[0] for call in client.calls] == ["press", "press", "press"]
 
 
-def test_native_press_gives_up_with_a_timeout_code_once_the_deadline_passes(
-    monkeypatch,
-) -> None:
+def test_native_press_gives_up_with_a_timeout_code_once_the_deadline_passes() -> None:
     """A single ``element.unknown`` with ``timeout=0`` is promoted to a
     dedicated ``timeout`` error -- the same machine-readable outcome
     ``ax_wait`` reports for the local backend -- rather than surfacing
@@ -1052,10 +1139,7 @@ def test_native_press_gives_up_with_a_timeout_code_once_the_deadline_passes(
             code=ErrorCode.ELEMENT_UNKNOWN,
         ),
     ]
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 55)
-    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
+    mac = _native_mac(client, sleep=lambda _seconds: None)
 
     with pytest.raises(MacOSError, match="timed out") as exc_info:
         mac.ax_press(app="Chrome", text="Not Now", timeout=0, interval=0.01)
@@ -1065,7 +1149,7 @@ def test_native_press_gives_up_with_a_timeout_code_once_the_deadline_passes(
     assert [call[0] for call in client.calls] == ["press"]  # timeout=0 still tries once
 
 
-def test_native_press_never_retries_after_a_possibly_applied_failure(monkeypatch) -> None:
+def test_native_press_never_retries_after_a_possibly_applied_failure() -> None:
     """Any native press failure other than a pre-dispatch
     ``element.unknown`` -- here ``focus.changed``, reported only after
     the agent's own ``AXPress`` already ran -- propagates immediately:
@@ -1074,13 +1158,9 @@ def test_native_press_never_retries_after_a_possibly_applied_failure(monkeypatch
     client.press_errors = [
         FocusChangedError("Process 55 became frontmost during AX press; stopped")
     ]
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 55)
-    monkeypatch.setattr(
-        macos_module.time,
-        "sleep",
-        lambda seconds: pytest.fail("must not retry a possibly-applied failure"),
+    mac = _native_mac(
+        client,
+        sleep=lambda _seconds: pytest.fail("must not retry a possibly-applied failure"),
     )
 
     with pytest.raises(FocusChangedError, match="became frontmost"):
@@ -1089,7 +1169,7 @@ def test_native_press_never_retries_after_a_possibly_applied_failure(monkeypatch
     assert [call[0] for call in client.calls] == ["press"]
 
 
-def test_native_press_never_retries_an_ambiguous_match(monkeypatch) -> None:
+def test_native_press_never_retries_an_ambiguous_match() -> None:
     """A native press whose search settles on more than one match is
     ``bad_request`` -- an ambiguous target, not an unknown one -- and
     retrying could never resolve it: the same search criteria will find
@@ -1103,13 +1183,9 @@ def test_native_press_never_retries_an_ambiguous_match(monkeypatch) -> None:
             details={"count": 2},
         )
     ]
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 55)
-    monkeypatch.setattr(
-        macos_module.time,
-        "sleep",
-        lambda seconds: pytest.fail("must not retry an ambiguous match"),
+    mac = _native_mac(
+        client,
+        sleep=lambda _seconds: pytest.fail("must not retry an ambiguous match"),
     )
 
     with pytest.raises(MacOSError, match="ambiguous") as exc_info:
@@ -1120,7 +1196,7 @@ def test_native_press_never_retries_an_ambiguous_match(monkeypatch) -> None:
     assert [call[0] for call in client.calls] == ["press"]
 
 
-def test_native_press_never_retries_a_nonpressable_match(monkeypatch) -> None:
+def test_native_press_never_retries_a_nonpressable_match() -> None:
     """A native press whose unique match has no ``AXPress`` action is
     ``unsupported_op``: the element was found just fine, and retrying
     the same search will find the same unpressable element again, so
@@ -1132,13 +1208,9 @@ def test_native_press_never_retries_a_nonpressable_match(monkeypatch) -> None:
             code=ErrorCode.UNSUPPORTED_OP,
         )
     ]
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(mac, "_acquire_native", lambda: client)
-    monkeypatch.setattr(mac, "_pid", lambda app: 55)
-    monkeypatch.setattr(
-        macos_module.time,
-        "sleep",
-        lambda seconds: pytest.fail("must not retry a non-pressable match"),
+    mac = _native_mac(
+        client,
+        sleep=lambda _seconds: pytest.fail("must not retry a non-pressable match"),
     )
 
     with pytest.raises(MacOSError, match="does not expose AXPress") as exc_info:
@@ -1148,18 +1220,14 @@ def test_native_press_never_retries_a_nonpressable_match(monkeypatch) -> None:
     assert [call[0] for call in client.calls] == ["press"]
 
 
-def test_ax_press_validates_timeout_and_interval_before_backend_dispatch(
-    monkeypatch,
-) -> None:
+def test_ax_press_validates_timeout_and_interval_before_backend_dispatch() -> None:
     """Timeout/interval validation happens once, before either backend
     branch runs -- native and local callers see the identical rejection
     without ever touching the native agent."""
-    mac = MacOS(backend="native")
-    monkeypatch.setattr(
-        mac,
-        "_acquire_native",
-        lambda: pytest.fail("must not reach the native backend"),
-    )
+    def _fail_launch() -> agent_module.AgentSession:
+        pytest.fail("must not reach the native backend")
+
+    mac = MacOS(backend="native", agent_launcher=_fail_launch)
 
     with pytest.raises(MacOSError, match="timeout") as exc_info:
         mac.ax_press(app="Chrome", text="Not Now", timeout=-1)

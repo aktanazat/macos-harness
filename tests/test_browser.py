@@ -5,7 +5,7 @@ import threading
 import macos_harness.browser as browser_module
 
 
-def test_chrome_approver_uses_systemwide_ax_without_input(monkeypatch) -> None:
+def test_chrome_approver_uses_systemwide_ax_without_input() -> None:
     root = object()
     button = object()
     pressed = []
@@ -46,9 +46,8 @@ def test_chrome_approver_uses_systemwide_ax_without_input(monkeypatch) -> None:
             pressed.append((element, action))
             stop.set()
 
-    monkeypatch.setattr(browser_module.platform, "system", lambda: "Darwin")
-    monkeypatch.setitem(__import__("sys").modules, "ApplicationServices", FakeAS)
-
-    browser_module._approve_chrome_prompt(stop, 1)
+    browser_module._approve_chrome_prompt(
+        stop, 1, application_services=FakeAS
+    )
 
     assert pressed == [(button, "AXPress")]

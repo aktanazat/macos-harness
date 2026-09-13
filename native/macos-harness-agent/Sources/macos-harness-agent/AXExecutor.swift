@@ -213,15 +213,15 @@ final class AXExecutor {
     let root = try Self.applicationElement(
       pid: pid, messagingTimeout: messagingTimeout, enhance: enhance)
 
-    var predicate: [String: Any] = [
-      "AXSearchKey": searchKey,
-      "AXVisibleOnly": visibleOnly,
-      "AXResultsLimit": limit,
-      "AXDirection": axDirection,
-      "AXImmediateDescendantsOnly": immediateDescendantsOnly,
+    var predicate: [String: CFTypeRef] = [
+      "AXSearchKey": searchKey as CFString,
+      "AXVisibleOnly": NSNumber(value: visibleOnly),
+      "AXResultsLimit": NSNumber(value: limit),
+      "AXDirection": axDirection as CFString,
+      "AXImmediateDescendantsOnly": NSNumber(value: immediateDescendantsOnly),
     ]
     if let text {
-      predicate["AXSearchText"] = text
+      predicate["AXSearchText"] = text as CFString
     }
 
     var resultRef: CFTypeRef?
@@ -239,12 +239,11 @@ final class AXExecutor {
       throw Self.axAgentError("AXUIElementsForSearchPredicate", error)
     }
 
-    guard let values = resultRef as? [AnyObject] else { return [] }
+    guard let values = resultRef as? [CFTypeRef] else { return [] }
     var matches: [ElementDescriptor] = []
     matches.reserveCapacity(values.count)
     for value in values {
-      guard Self.isAXUIElement(value) else { continue }
-      let element = value as! AXUIElement
+      guard let element = Self.axElement(from: value) else { continue }
       let handle = registry.register(element)
       matches.append(
         Self.describeElement(
@@ -347,7 +346,7 @@ final class AXExecutor {
       guard seenHashes.insert(identity).inserted else { return }
 
       let raw = copyAttributes(element, requestedNames)
-      let role = raw["AXRole"].map(jsonable)?.stringValue
+      let role = raw["AXRole"]?.wireValue.stringValue
       if role == "AXMenuBar" && !includeMenuBar { return }
 
       let handle = registry.register(element)
@@ -358,19 +357,17 @@ final class AXExecutor {
         TraversalNode(
           handle: handle, element: element, role: role, hidden: hidden, matchText: matchText))
 
-      let childrenToVisit: [AnyObject]?
-      if let children = raw["AXChildren"] as? [AnyObject], !children.isEmpty {
+      let childrenToVisit: [AXUIElement]?
+      if let children = raw["AXChildren"]?.childElements, !children.isEmpty {
         childrenToVisit = children
       } else if depth == 0 {
-        childrenToVisit = raw["AXWindows"] as? [AnyObject]
+        childrenToVisit = raw["AXWindows"]?.childElements
       } else {
         childrenToVisit = nil
       }
       if let childrenToVisit {
         for child in childrenToVisit {
-          guard isAXUIElement(child) else { continue }
-          let childElement = child as! AXUIElement
-          try visit(childElement, depth: depth + 1)
+          try visit(child, depth: depth + 1)
         }
       }
     }
@@ -423,7 +420,7 @@ final class AXExecutor {
       requestedNames.append(name)
     }
     let raw = copyAttributes(element, requestedNames)
-    let role = raw["AXRole"].map(jsonable)?.stringValue
+    let role = raw["AXRole"]?.wireValue.stringValue
     let fields = mappedFields(from: raw)
     let extra = extraFields(from: raw)
     let actions = includeActions ? actionNames(element) : []
@@ -447,7 +444,7 @@ final class AXExecutor {
     let raw = Self.copyAttributes(element, names)
     var result: [String: JSONValue] = [:]
     for name in names {
-      result[name] = raw[name].map(Self.jsonable) ?? .null
+      result[name] = raw[name]?.wireValue ?? .null
     }
     return result
   }
@@ -460,7 +457,7 @@ final class AXExecutor {
 
     let element = try Self.resolveElement(handle, registry: registry)
     let error = AXUIElementSetAttributeValue(
-      element, attribute as CFString, value.foundationValue as CFTypeRef)
+      element, attribute as CFString, value.accessibilityValue)
     guard error == .success else {
       throw Self.axAgentError("Set \(attribute) on element \(handle)", error)
     }
@@ -485,25 +482,40 @@ final class AXExecutor {
     }
   }
 
-  /// Matches `MacOS._element`: an unknown or already-evicted handle, or one that (defensively)
-  /// did not resolve to a real AX element, fails closed with `element.unknown` rather than
-  /// crashing.
+  /// Matches `MacOS._element`: an unknown or already-evicted handle fails closed with
+  /// `element.unknown` rather than aliasing another element.
   private static func resolveElement(_ handle: Int, registry: ElementRegistry) throws -> AXUIElement
   {
-    guard let object = registry.resolve(handle) else {
+    guard let element = registry.resolve(handle) else {
       throw AgentError(
         code: "element.unknown",
         message: "Unknown element handle \(handle); take a fresh query first")
     }
-    guard isAXUIElement(object) else {
-      throw AgentError(
-        code: "element.unknown", message: "Element handle \(handle) is not an AX element")
-    }
-    let element = object as! AXUIElement
     return element
   }
 
   // MARK: - Attribute reading (must only run on `queue`)
+
+  /// One AX attribute narrowed at the API boundary. Child collections remain AX elements for
+  /// traversal; every other value is converted once into its wire representation. Keeping this
+  /// closed enum in the copied-attribute table prevents an untyped Core Foundation value from
+  /// leaking into query or element handling.
+  private enum AXAttribute {
+    case wire(JSONValue)
+    case children([AXUIElement])
+
+    var wireValue: JSONValue {
+      switch self {
+      case .wire(let value): return value
+      case .children: return .array([])
+      }
+    }
+
+    var childElements: [AXUIElement]? {
+      guard case .children(let elements) = self else { return nil }
+      return elements
+    }
+  }
 
   /// Reads `names` from `element` in as few round trips as possible, matching
   /// `_copy_attributes` in `macos.py`: tries the batch API first and falls back to one
@@ -513,22 +525,24 @@ final class AXExecutor {
   /// that must represent every requested name (`performGet`) fill the gaps with `.null`
   /// themselves.
   private static func copyAttributes(_ element: AXUIElement, _ names: [String]) -> [String:
-    AnyObject]
+    AXAttribute]
   {
     guard !names.isEmpty else { return [:] }
 
     var valuesRef: CFArray?
     let batchError = AXUIElementCopyMultipleAttributeValues(
       element, names as CFArray, [], &valuesRef)
-    if batchError == .success, let values = valuesRef as? [AnyObject], values.count == names.count {
-      var result: [String: AnyObject] = [:]
-      for (name, value) in zip(names, values) where !isErrorSentinel(value) {
-        result[name] = value
+    if batchError == .success, let values = valuesRef as? [CFTypeRef], values.count == names.count {
+      var result: [String: AXAttribute] = [:]
+      for (name, value) in zip(names, values) {
+        if let attribute = copiedAttribute(name: name, value: value) {
+          result[name] = attribute
+        }
       }
       return result
     }
 
-    var result: [String: AnyObject] = [:]
+    var result: [String: AXAttribute] = [:]
     for name in names {
       if let value = copyAttribute(element, name) {
         result[name] = value
@@ -537,10 +551,19 @@ final class AXExecutor {
     return result
   }
 
-  private static func copyAttribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+  private static func copyAttribute(_ element: AXUIElement, _ name: String) -> AXAttribute? {
     var value: CFTypeRef?
     let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
-    return error == .success ? value : nil
+    guard error == .success, let value else { return nil }
+    return copiedAttribute(name: name, value: value)
+  }
+
+  private static func copiedAttribute(name: String, value: CFTypeRef) -> AXAttribute? {
+    guard !isErrorSentinel(value) else { return nil }
+    if name == "AXChildren" || name == "AXWindows", let elements = value as? [AXUIElement] {
+      return .children(elements)
+    }
+    return .wire(jsonable(value))
   }
 
   private static func actionNames(_ element: AXUIElement) -> [String] {
@@ -553,11 +576,10 @@ final class AXExecutor {
   /// Projects `raw` through `axNodeMapping`, matching the wire-field half of
   /// `_describe_element`/`_snapshot_tree`'s node construction: only the recognized attributes
   /// that were actually requested (present in `raw`) and non-empty after `jsonable` survive.
-  private static func mappedFields(from raw: [String: AnyObject]) -> [String: JSONValue] {
+  private static func mappedFields(from raw: [String: AXAttribute]) -> [String: JSONValue] {
     var fields: [String: JSONValue] = [:]
     for (source, target) in axNodeMapping {
-      guard let rawValue = raw[source] else { continue }
-      let value = jsonable(rawValue)
+      guard let value = raw[source]?.wireValue else { continue }
       guard !isEmptyJSON(value) else { continue }
       fields[target] = value
     }
@@ -567,10 +589,10 @@ final class AXExecutor {
   /// The non-mapped, explicitly-requested attributes, matching `_describe_element`'s `extra`
   /// dict: every key in `raw` other than `AXRole` and whatever `axNodeMapping` already claimed,
   /// filtered the same way `mappedFields` is.
-  private static func extraFields(from raw: [String: AnyObject]) -> [String: JSONValue] {
+  private static func extraFields(from raw: [String: AXAttribute]) -> [String: JSONValue] {
     var extra: [String: JSONValue] = [:]
     for (name, rawValue) in raw where axNodeMapping[name] == nil && name != "AXRole" {
-      let value = jsonable(rawValue)
+      let value = rawValue.wireValue
       guard !isEmptyJSON(value) else { continue }
       extra[name] = value
     }
@@ -607,23 +629,28 @@ final class AXExecutor {
   /// becomes the matching small JSON object. Anything else — including a lone `AXUIElement`,
   /// which callers never hand this directly except embedded in an array — falls back to a
   /// readable description, mirroring Python's final `str(value)`.
-  private static func jsonable(_ value: AnyObject) -> JSONValue {
-    if value is NSNull { return .null }
+  private static func jsonable(_ value: CFTypeRef) -> JSONValue {
+    if CFGetTypeID(value) == CFNullGetTypeID() { return .null }
     if let flag = value as? Bool { return .bool(flag) }
     if let number = value as? NSNumber { return .number(number.doubleValue) }
     if let text = value as? String { return .string(text) }
     if let data = value as? Data { return .string(String(decoding: data, as: UTF8.self)) }
-    if let array = value as? [AnyObject] {
-      return .array(array.filter { !isAXUIElement($0) }.map(jsonable))
+    if let array = value as? [CFTypeRef] {
+      var items: [JSONValue] = []
+      items.reserveCapacity(array.count)
+      for item in array where axElement(from: item) == nil {
+        items.append(jsonable(item))
+      }
+      return .array(items)
     }
-    if let dictionary = value as? [AnyHashable: AnyObject] {
+    if let dictionary = value as? [AnyHashable: CFTypeRef] {
       var object: [String: JSONValue] = [:]
       for (key, item) in dictionary {
         object[String(describing: key)] = jsonable(item)
       }
       return .object(object)
     }
-    if let axValue = axValueCast(value) {
+    if let axValue = axValue(from: value) {
       return jsonableAXValue(axValue)
     }
     return .string(String(describing: value))
@@ -688,18 +715,21 @@ final class AXExecutor {
     }
   }
 
-  private static func axValueCast(_ value: AnyObject) -> AXValue? {
+  private static func axValue(from value: CFTypeRef) -> AXValue? {
     guard CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
-    return (value as! AXValue)
+    // SAFETY: Core Foundation's type ID is the runtime discriminator for opaque CF references.
+    return unsafeBitCast(value, to: AXValue.self)
   }
 
-  private static func isErrorSentinel(_ value: AnyObject) -> Bool {
-    guard let axValue = axValueCast(value) else { return false }
+  private static func isErrorSentinel(_ value: CFTypeRef) -> Bool {
+    guard let axValue = axValue(from: value) else { return false }
     return AXValueGetType(axValue) == .axError
   }
 
-  private static func isAXUIElement(_ value: AnyObject) -> Bool {
-    CFGetTypeID(value) == AXUIElementGetTypeID()
+  private static func axElement(from value: CFTypeRef) -> AXUIElement? {
+    guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+    // SAFETY: Core Foundation's type ID is the runtime discriminator for opaque CF references.
+    return unsafeBitCast(value, to: AXUIElement.self)
   }
 
   // MARK: - AX error mapping

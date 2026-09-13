@@ -1,65 +1,32 @@
-"""The one process that ever holds a provisioned-credential value.
+"""Isolated holder for one versioned credential bundle.
 
-``mem-secret`` -- the engram sops+age vault the broker
-(``credentials.py``) delegates to -- has no ``get`` subcommand by design:
-the only way to ever see a stored value is to *be* the subprocess
-``mem-secret run VAR -- CMD`` execs directly, with the value injected
-into that one subprocess's own environment. This module is that
-subprocess.
+The broker launches this file through ``mem-secret run`` in isolated Python
+mode. A closed job-v3 JSON object arrives on stdin. Values arrive only in one
+stable environment variable named by that job.
 
-The broker spawns it as an isolated script (``python -I <abs path>``),
-which is why nothing here may import a sibling module: isolated mode
-drops the script's own directory from ``sys.path`` along with
-``PYTHONPATH``, ``PYTHONHOME`` and user site-packages. That is the
-point -- nothing the caller's environment says can shadow a module
-inside the process that just received the vault secret -- so every
-import below is stdlib and absolute.
+The worker validates the complete job before it starts Ego. Ego attaches to one
+exact existing agent-owned task space and tab, proves the allowed document and
+every typed assignment, then opens a one-use FIFO. Only at that point does the
+worker pop and validate the vault bundle. TOTP generation and Gmail or Messages access also
+start at that point. Ego and GWS inherit an environment with every credential
+variable removed.
 
-Contract with the broker (the broker owns the other side):
+The FIFO carries a JSON array of values in assignment order. It never carries a
+seed or an unused login-bundle component. The browser child writes one closed
+result-v1 object with the broker operation ID, state, action state, and an
+author-time failure stage. It prints nothing.
 
-* Argv carries no job data, so there is no argv-shaped channel a secret
-  could ever leak through. One compact UTF-8 JSON object arrives on file
-  descriptor 0, closed once written; `_read_job` reads it to EOF.
-* A password or TOTP secret reaches this process only by already sitting
-  in `os.environ` under the broker-derived name the job names in
-  ``secret_env``. `_take_secret` *pops* it, so that name is gone from
-  this process's environment before any child is spawned. It is not
-  handed on that way either: ego's ``nodejs`` runtime does not inherit
-  custom environment variables from the process that invokes it, so the
-  value crosses into the child through a one-use FIFO whose *path* is
-  all the script ever names -- and for a TOTP entry what crosses is the
-  six-digit code, never the seed.
-* A ``gmail_otp`` job has no vault secret, but it still runs under
-  ``mem-secret``: `_authorize_gmail` pops the enrolled authorization
-  marker and requires it to equal the policy digest the job carries, so
-  editing the manifest alone cannot repoint a live Gmail credential.
-* Exit 0 means the fill genuinely completed -- every intended field held
-  exactly the intended value, on the intended document, at the end.
-  Every other outcome is a nonzero exit out of the closed `_EXITS` table
-  naming *which stage* refused, and nothing at all on stdout or stderr:
-  `main` never prints, and both of the children it spawns have their own
-  output sent to ``/dev/null``, so there is no diagnostic channel a
-  secret, a one-time code, an email body, or a child's own chatter could
-  leak through. A stage name is a keyword compiled into this file, never
-  anything a run observed, which is what makes saying it free.
-* An entry may name more than one field. They are filled in the order
-  the job lists them, inside one bounded window, on one document proven
-  not to have changed between them -- and the digest that authorized the
-  entry covered that whole ordered list, so filling the set is exactly
-  what was enrolled.
+Gmail automation accepts routine login codes only. It verifies the configured
+mailbox and message policy, caps provider output, and collapses every
+mailbox-derived refusal to ``gmail_unavailable``. It does not implement account
+recovery.
 
-The boundary this design does *not* claim: another process running as
-this same user is not an adversary it can exclude. Such a process can
-already invoke ``mem-secret`` and ``gws`` itself. What is defended here
-is everything else -- a mistaken or hostile *instruction*, a rebound
-``PATH`` or ``HOME``, an untrusted page or email, an accidental log, a
-stale policy, a wedged child, and a value delivered to the wrong place.
+Ego runs in a nested process group. The worker records its active Ego group and
+kills it in the SIGTERM handler. The broker owns the outer process group and the
+final deadline.
 
-Everything below the job-parsing boundary is ordinary dependency
-injection, not test-only scaffolding: `main` and `execute` both take the
-collaborators that reach the outside world (the ``gws`` CLI, the
-``ego-browser`` CLI, a clock) as keyword-only overrides whose defaults
-are the real ones.
+No sibling package import is allowed. ``python -I`` removes this directory from
+``sys.path`` so every import below is from the standard library.
 """
 
 from __future__ import annotations
@@ -70,9 +37,12 @@ import hashlib
 import hmac
 import json
 import os
+import plistlib
 import pwd
 import re
 import signal
+import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -81,7 +51,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from email.utils import getaddresses
 from html.parser import HTMLParser
 from pathlib import Path
@@ -102,29 +72,37 @@ def _account_home() -> Path:
 
 
 _ACCOUNT_HOME = _account_home()
+_MESSAGES_DB = _ACCOUNT_HOME / "Library" / "Messages" / "chat.db"
 
-# --- bounds. Ownership first: the broker starts this process in a new
-# session and is the only party that may SIGKILL that group, so ``gws``
-# and ``ego-browser`` are started here *without* a session of their own
-# and stay inside that one group -- one owner for every descendant, and
-# no nested group this process could kill only half of.
+# --- bounds. The broker owns the outer process group. GWS commands and Ego
+# work run in nested groups so this worker can stop each boundary before the
+# broker reaps the outer group. The browser also watches a private liveness
+# FIFO, which closes before local cancellation and stops a remote Ego helper
+# that no longer belongs to the local process tree.
 #
-# The numbers below are this process's promise to finish first. The
-# broker allows 45s for a password or TOTP fill and 120s for a Gmail
-# one; the worst case here is _BROWSER_TIMEOUT_S for the former, and for
-# the latter one getProfile plus one list plus at most
-# _GMAIL_CANDIDATE_LIMIT gets at _GWS_TIMEOUT_S each, plus one
-# _REGEX_TIMEOUT_S per candidate, plus the browser. No retries and no
-# sleeps anywhere: a credential fill that did not work the first time is
-# a fill that must be refused, not repeated.
+# The numbers below are this process's promise to finish first. The broker
+# allows 45 seconds for a password or TOTP fill and 120 seconds for Gmail. No
+# retry or sleep can repeat a fill after an uncertain action.
 #
-# Both binaries are pinned absolute paths, never PATH names: this
-# process holds a live secret, and resolving a helper through a
-# caller-supplied PATH would let whoever set that PATH choose what
-# receives it.
-_GWS_BIN = Path("/opt/homebrew/bin/gws")
+# Every non-system helper starts from an absolute account-owned path. GWS then
+# runs a hard link to the reviewed native payload from a private directory, so
+# a writable Homebrew launcher cannot change what this operation executes.
+_GWS_DEFAULT_PROFILE = "personal"
+_GWS_PROFILE_BINS = MappingProxyType(
+    {
+        "personal": _ACCOUNT_HOME / ".local" / "bin" / "gws-personal",
+        "ucdavis": _ACCOUNT_HOME / ".local" / "bin" / "gws-ucd",
+    }
+)
+_GWS_BIN = _GWS_PROFILE_BINS[_GWS_DEFAULT_PROFILE]
+_GWS_GUARD_LIB = _ACCOUNT_HOME / ".local" / "bin" / "gws-guard-lib.sh"
+_GWS_LAUNCHER_CANDIDATES = (Path("/opt/homebrew/bin/gws"), Path("/usr/local/bin/gws"))
+_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 _GWS_TIMEOUT_S = 10.0
 _GMAIL_CANDIDATE_LIMIT = 4
+_MESSAGES_CANDIDATE_LIMIT = 4
+_MESSAGES_DB_TIMEOUT_S = 1.0
+_MESSAGES_PROGRESS_OPCODES = 1_000
 
 _EGO_BROWSER_BIN = _ACCOUNT_HOME / ".local" / "bin" / "ego-browser"
 _EGO_TOOLKIT_PATH = _ACCOUNT_HOME / ".local" / "share" / "ego" / "skills" / "ego-browser" / "lib" / "ego-toolkit.js"
@@ -134,17 +112,22 @@ _REAP_TIMEOUT_S = 2.0
 #: A job is a few hundred bytes of validated policy. Reading a pipe to
 #: EOF is the one unbounded input this process has; this bounds it.
 _MAX_JOB_BYTES = 64 * 1024
-
-#: The one job `version` this release understands, and the ceiling on the
-#: ordered field list it carries. The broker owns the other side of both
-#: (`credentials._JOB_VERSION`, `credentials._MAX_FIELDS`); a job stamped
-#: with anything else is refused outright rather than read half-way.
-_JOB_VERSION = 2
-_MAX_FIELDS = 4
-
+#: Runtime accepts one closed job version. Assignment, target, result, and vault
+#: versions are checked independently before a value is resolved.
+_JOB_VERSION = 3
+_TARGET_VERSION = 1
+_RESULT_VERSION = 1
+_VAULT_BUNDLE_VERSION = 1
+_VALUES_VERSION = 1
+_MAX_ASSIGNMENTS = 4
+_MAX_SPACE_NAME = 128
+_MAX_TAB_ID = 128
+_MAX_REVISION = 2_147_483_647
 _MAX_AGE_SECONDS_CAP = 3600
+_MAX_GWS_OUTPUT_BYTES = 1024 * 1024
 
 #: A message may legitimately be stamped slightly in the future when the
+_MAX_JS_SAFE_INTEGER = 9_007_199_254_740_991
 #: sending server's clock leads this Mac's. Anything further ahead than
 #: this is not a fresh code, it is a clock nobody should trust.
 _CLOCK_SKEW_S = 60.0
@@ -164,93 +147,80 @@ _MAX_BODY_B64 = 4 * (_MAX_BODY_CHARS // 3 + 1)
 _MAX_HEADER_CHARS = 1024
 _MAX_MIME_PARTS = 64
 _TEXT_MIME = ("text/plain", "text/html")
+_MESSAGES_ATTRIBUTED_BODY_BYTES = 4 * _MAX_BODY_CHARS
+_MESSAGES_ARCHIVE_OBJECT_LIMIT = 4096
+_MESSAGES_ARCHIVE_DEPTH_LIMIT = 16
+_MESSAGES_ARCHIVE_TYPE_LIMIT = 64
+_MESSAGES_ARCHIVE_VALUE_LIMIT = 8192
 
 #: A one-time code is short and alphanumeric. Anything else -- a
 #: whitespace run, a control character, a whole captured paragraph -- is
 #: a pattern that matched the wrong thing, and typing it into a live
 #: login form is strictly worse than refusing.
 _CODE = re.compile(r"[A-Za-z0-9-]{4,32}")
+_MESSAGES_SERVICES = frozenset({"SMS", "iMessage"})
+_MESSAGES_HANDLE_LIMIT = 254
+_COREDATA_EPOCH_NS = 978_307_200 * 1_000_000_000
 
 #: The exact shape of the policy digest a Gmail job carries: SHA-256, in
 #: lower-case hex.
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-
-#: The two entries in the one private directory each fill creates.
-#:
-#: `_FIFO_NAME` is where the value crosses. A FIFO has a filesystem
-#: *name* but no filesystem *contents*: the bytes live in a kernel pipe
-#: buffer and pass straight from this process to the one child reading
-#: the other end, so the value never touches disk, never appears in
-#: argv, and never appears in the script text -- which carries only this
-#: path.
-#:
-#: `_STAGE_NAME` is where the child says *which stage refused*, and it
-#: is the only thing the browser side ever reports back. It has to be a
-#: plain file rather than a second FIFO because writing a FIFO blocks
-#: until a reader opens it, and the moment the child has to report is
-#: precisely the moment it is about to exit. That is safe here for one
-#: reason and one reason only: `_read_stage` accepts nothing outside
-#: `_EXITS`, so the channel cannot carry a page's text, a value, or a
-#: Node stack trace -- a token that is not already a compiled-in
-#: keyword is discarded unread. ego's own exit status could not carry
-#: this: measured 2026-08-22, `ego-browser nodejs` collapses every
-#: nonzero script exit to 1 and prints the real code on stdout, which
-#: this process deliberately routes to /dev/null.
-_FIFO_NAME = "fill"
-_STAGE_NAME = "stage"
-_MAX_STAGE_BYTES = 64
-
-#: The input types a fill may legitimately land in. A password goes
-#: nowhere but a password field. A one-time code goes into an ordinary
-#: short-text field; ``password`` is deliberately absent so one kind's
-#: target shape can never stand in for the other's.
-_INPUT_TYPES: Mapping[str, tuple[str, ...]] = MappingProxyType(
-    {
-        "password": ("password",),
-        "totp": ("text", "tel", "number"),
-        "gmail_otp": ("text", "tel", "number"),
-    }
+_OPERATION_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+_REF = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_SECRET_ENV = re.compile(r"MACOS_HARNESS_CRED_[0-9A-F]{32}")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_QUANTIFIED_GROUP = re.compile(r"\([^()]*[*+?|][^()]*\)\s*[*+{]")
+_BACKREFERENCE = re.compile(r"\\[1-9]|\(\?P=")
+_ORIGIN = re.compile(
+    r"https://"
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
+    r"(?::(?P<port>[0-9]{1,5}))?"
 )
 
+#: The FIFO carries the ordered JSON value array in kernel memory. The result
+#: file carries one bounded result-v1 object. The broker pre-creates that file
+#: with mode 0600 and rejects every other result shape.
+_FIFO_NAME = "fill"
+_ALIVE_NAME = "alive"
+_RESULT_NAME = "result"
+_MAX_RESULT_BYTES = 512
+
+_INPUT_TYPES: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "username": ("text", "email", "tel"),
+        "current_password": ("password",),
+        "totp": ("text", "tel", "number"),
+        "login_otp": ("text", "tel", "number"),
+    }
+)
+_KIND_ROLES: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "password": frozenset({"current_password"}),
+        "totp": frozenset({"totp"}),
+        "login_bundle": frozenset({"username", "current_password"}),
+        "gmail_login_otp": frozenset({"login_otp"}),
+        "messages_login_otp": frozenset({"login_otp"}),
+    }
+)
 _TOTP_STEP_SECONDS = 30
 _TOTP_DIGITS = 6
-
-#: Which stage refused, as one keyword. This is the whole
-#: worker-to-broker channel, and it is a *file* the broker owns and names
-#: in the job -- deliberately not this process's exit status.
-#:
-#: An exit status cannot carry it. `mem-secret run` execs, so a status
-#: does survive the trip (measured), but the worker is not the only thing
-#: that can produce one: mem-secret itself, sops, or the shell can exit
-#: nonzero *before* this module runs at all, and a number chosen here
-#: would then be read as a stage that never happened. A token this
-#: process writes only when it has actually reached a failure cannot be
-#: forged that way -- an absent or empty file is exactly the "something
-#: upstream failed" case, and reads as such.
-#:
-#: A stage is a keyword chosen here at author time, so naming it
-#: discloses nothing the caller did not already send: the two closed
-#: sets below are the entire vocabulary.
 _EXIT_OK = 0
 _EXIT_FAILED = 1
 
-#: Every stage this process may report to the broker. The broker owns the
-#: matching table (`credentials._STAGE_CODES`); the two are checked
-#: against each other by test rather than shared at runtime, because this
-#: module is spawned as an isolated script and may not import a sibling.
 _STAGES = frozenset(
     {
-        # Refused here, before or instead of a browser.
         "bad_job",
         "not_authorized",
-        "mailbox_mismatch",
         "secret_missing",
         "bad_totp_secret",
-        "gws_failed",
-        "otp_not_found",
         "unbounded_match",
+        "gmail_unavailable",
+        "messages_unavailable",
         "sink_failed",
-        # Refused by the browser side, relayed from its own stage file.
+        "sink_unavailable",
         "locate_space",
         "origin",
         "locate_field",
@@ -261,13 +231,9 @@ _STAGES = frozenset(
         "handoff_passkey",
     }
 )
-
-#: The stages the browser side may report. A narrower set than `_STAGES`:
-#: nothing the child says may claim a stage only this process can reach,
-#: so a compromised or confused script cannot report "not_authorized"
-#: for a fill that was never authorized.
 _SINK_STAGES = frozenset(
     {
+        "sink_failed",
         "locate_space",
         "origin",
         "locate_field",
@@ -278,11 +244,8 @@ _SINK_STAGES = frozenset(
         "handoff_passkey",
     }
 )
-
-#: What `execute` needs from the outside world, and all it needs. The
-#: value is passed as a *resolver* rather than a string: see `execute`.
 _GwsRunner = Callable[[list[str]], Mapping[str, object]]
-_Resolver = Callable[[], str]
+_Resolver = Callable[[], list[str]]
 _FillRunner = Callable[[Callable[[str, str], str], _Resolver], None]
 
 
@@ -353,86 +316,220 @@ def _read_job() -> str:
         raise _WorkerError("bad_job") from exc
 
 
+_JOB_KEYS = frozenset(
+    {
+        "version", "operation_id", "ref", "kind", "policy_revision",
+        "secret_version", "policy_digest", "step", "assignments", "origins",
+        "target", "source", "secret_env", "result_path",
+    }
+)
+_TARGET_KEYS = frozenset({"version", "space_id", "space_name", "tab_id"})
+_ASSIGNMENT_KEYS = frozenset({"role", "selector"})
+_GMAIL_SOURCE_KEYS = frozenset(
+    {"mailbox", "sender", "subject_regex", "body_regex", "max_age_seconds", "profile"}
+)
+_MESSAGES_SOURCE_KEYS = frozenset({"handle", "service", "body_regex", "max_age_seconds"})
+
+
+def _is_exact_version(value: object, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+def _opaque(value: object, limit: int) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= limit and _CONTROL.search(value) is None
+
+
+def _valid_origin(value: object) -> bool:
+    if not _opaque(value, 255):
+        return False
+    matched = _ORIGIN.fullmatch(value)
+    if matched is None:
+        return False
+    port = matched.group("port")
+    if port is None:
+        return True
+    number = int(port)
+    return 0 < number <= 65535 and number != 443
+
+
 def _parse_job(raw: str) -> dict[str, object]:
     try:
         job = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise _WorkerError("bad_job") from exc
-    if not isinstance(job, dict) or job.get("version") != _JOB_VERSION:
+    if not isinstance(job, dict):
         raise _WorkerError("bad_job")
-    if job.get("kind") not in _INPUT_TYPES:
-        raise _WorkerError("bad_job")
+    _validate_job(job)
     return job
 
 
-def _report_stage(job: Mapping[str, object] | None, stage: str) -> None:
-    """Name the stage that refused, in the file the broker set aside.
-
-    Best effort by design: the fill has already failed, and failing to
-    say where must not turn into failing differently. A missing path, an
-    unwritable file, a stage outside `_STAGES` -- each simply leaves the
-    broker with an unnamed failure, which is exactly what it means.
-
-    ``stage_path`` arrives in the job, so a job this process could not
-    parse has nowhere to report to; that too is the right answer, since a
-    job it could not read is a job whose stage it cannot vouch for.
-    """
-    if job is None or stage not in _STAGES:
-        return
-    path = job.get("stage_path")
-    if not isinstance(path, str) or not path:
-        return
-    try:
-        with open(path, "w", encoding="ascii") as stream:
-            stream.write(stage)
-    except OSError:
-        pass
-
-
 def _validate_job(job: Mapping[str, object]) -> str:
-    """Confirm the target's shape before any secret is resolved.
-
-    A malformed job is refused without ever touching the vault, computing
-    a code, or querying Gmail.
-    """
+    if set(job) != _JOB_KEYS or not _is_exact_version(job.get("version"), _JOB_VERSION):
+        raise _WorkerError("bad_job")
+    operation_id = job.get("operation_id")
+    ref = job.get("ref")
     kind = job.get("kind")
-    if kind not in _INPUT_TYPES:
+    policy_revision = job.get("policy_revision")
+    secret_version = job.get("secret_version")
+    digest = job.get("policy_digest")
+    step = job.get("step")
+    secret_env = job.get("secret_env")
+    result_path = job.get("result_path")
+    if not isinstance(operation_id, str) or _OPERATION_ID.fullmatch(operation_id) is None:
         raise _WorkerError("bad_job")
-    space = job.get("space")
+    if not isinstance(ref, str) or _REF.fullmatch(ref) is None or not isinstance(kind, str) or kind not in _KIND_ROLES:
+        raise _WorkerError("bad_job")
+    for revision in (policy_revision, secret_version):
+        if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= _MAX_REVISION:
+            raise _WorkerError("bad_job")
+    if not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
+        raise _WorkerError("bad_job")
+    if isinstance(step, bool) or not isinstance(step, int) or step <= 0:
+        raise _WorkerError("bad_job")
+    if not isinstance(secret_env, str) or _SECRET_ENV.fullmatch(secret_env) is None:
+        raise _WorkerError("bad_job")
+    if not _opaque(result_path, 1024) or not os.path.isabs(result_path):
+        raise _WorkerError("bad_job")
+
+    target = job.get("target")
+    if not isinstance(target, dict) or set(target) != _TARGET_KEYS or not _is_exact_version(target.get("version"), _TARGET_VERSION):
+        raise _WorkerError("bad_job")
+    space_id = target.get("space_id")
+    if (
+        isinstance(space_id, bool)
+        or not isinstance(space_id, int)
+        or not 1 <= space_id <= _MAX_JS_SAFE_INTEGER
+    ):
+        raise _WorkerError("bad_job")
+    if not _opaque(target.get("space_name"), _MAX_SPACE_NAME) or not _opaque(target.get("tab_id"), _MAX_TAB_ID):
+        raise _WorkerError("bad_job")
     origins = job.get("origins")
-    fields = job.get("fields")
-    if not isinstance(space, str) or not space:
+    if not isinstance(origins, list) or not origins or not all(
+        _valid_origin(origin) for origin in origins
+    ) or len(set(origins)) != len(origins):
         raise _WorkerError("bad_job")
-    if not isinstance(origins, list) or not origins or not all(isinstance(o, str) and o for o in origins):
+    assignments = job.get("assignments")
+    if not isinstance(assignments, list) or not 1 <= len(assignments) <= _MAX_ASSIGNMENTS:
         raise _WorkerError("bad_job")
-    # The broker already bounded and de-duplicated this list; refusing
-    # the same shapes again is what makes the two sides independent
-    # rather than one side trusting the other's validator.
-    if not isinstance(fields, list) or not 1 <= len(fields) <= _MAX_FIELDS:
+    roles: list[str] = []
+    selectors: list[str] = []
+    for assignment in assignments:
+        if not isinstance(assignment, dict) or set(assignment) != _ASSIGNMENT_KEYS:
+            raise _WorkerError("bad_job")
+        role = assignment.get("role")
+        selector = assignment.get("selector")
+        if not isinstance(role, str) or role not in _KIND_ROLES[kind] or not _opaque(selector, 256):
+            raise _WorkerError("bad_job")
+        if "*" in str(selector) or "," in str(selector):
+            raise _WorkerError("bad_job")
+        roles.append(str(role))
+        selectors.append(str(selector))
+    if len(set(selectors)) != len(selectors):
         raise _WorkerError("bad_job")
-    if not all(isinstance(f, str) and f for f in fields) or len(set(fields)) != len(fields):
+    if kind == "login_bundle":
+        if len(set(roles)) != len(roles) or not frozenset(roles) <= _KIND_ROLES[str(kind)]:
+            raise _WorkerError("bad_job")
+    elif kind == "messages_login_otp":
+        if step != 1 or roles != ["login_otp"]:
+            raise _WorkerError("bad_job")
+    elif not roles or frozenset(roles) != _KIND_ROLES[str(kind)]:
         raise _WorkerError("bad_job")
-    return kind
+    source = job.get("source")
+    if not isinstance(source, dict):
+        raise _WorkerError("bad_job")
+    if kind == "gmail_login_otp":
+        if set(source) != _GMAIL_SOURCE_KEYS:
+            raise _WorkerError("bad_job")
+    elif kind == "messages_login_otp":
+        if set(source) != _MESSAGES_SOURCE_KEYS:
+            raise _WorkerError("bad_job")
+    elif source:
+        raise _WorkerError("bad_job")
+    return str(kind)
 
 
-# --- password / TOTP: value already sitting in this process's own env --
+def _report_result(
+    job: Mapping[str, object] | None,
+    *,
+    state: str,
+    acted: str,
+    stage: str | None = None,
+) -> None:
+    if job is None or state not in {"filled", "failed"} or acted not in {"no", "yes"}:
+        return
+    operation_id = job.get("operation_id")
+    path = job.get("result_path")
+    if not isinstance(operation_id, str) or _OPERATION_ID.fullmatch(operation_id) is None:
+        return
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return
+    payload: dict[str, object] = {
+        "version": _RESULT_VERSION,
+        "operation_id": operation_id,
+        "state": state,
+        "acted": acted,
+    }
+    if state == "failed":
+        if stage not in _STAGES:
+            return
+        payload["stage"] = stage
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    try:
+        handle = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        info = os.fstat(handle)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            os.close(handle)
+            return
+        os.write(handle, encoded)
+        os.close(handle)
+    except OSError:
+        return
 
 
-def _take_secret(name: object) -> str:
-    """Remove and return the value the broker injected under `name`.
-
-    Popping rather than reading is the whole point: this process spawns
-    ``ego-browser``, which inherits a copy of this environment, and no
-    name in that copy may still carry a value.
-    """
-    if not isinstance(name, str) or not name:
+def _take_bundle(job: Mapping[str, object]) -> dict[str, object]:
+    name = job.get("secret_env")
+    if not isinstance(name, str):
         raise _WorkerError("bad_job")
-    value = os.environ.pop(name, None)
-    if not value:
+    raw = os.environ.pop(name, None)
+    if not raw:
         raise _WorkerError("secret_missing")
-    return value
-
-
+    try:
+        bundle = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise _WorkerError("not_authorized") from exc
+    if not isinstance(bundle, dict) or set(bundle) != {
+        "version", "policy_digest", "policy_revision", "secret_version", "values"
+    }:
+        raise _WorkerError("not_authorized")
+    bundle_policy_revision = bundle.get("policy_revision")
+    bundle_secret_version = bundle.get("secret_version")
+    if (
+        not _is_exact_version(bundle.get("version"), _VAULT_BUNDLE_VERSION)
+        or isinstance(bundle_policy_revision, bool)
+        or not isinstance(bundle_policy_revision, int)
+        or isinstance(bundle_secret_version, bool)
+        or not isinstance(bundle_secret_version, int)
+        or bundle.get("policy_digest") != job.get("policy_digest")
+        or bundle_policy_revision != job.get("policy_revision")
+        or bundle_secret_version != job.get("secret_version")
+    ):
+        raise _WorkerError("not_authorized")
+    values = bundle.get("values")
+    if not isinstance(values, dict) or not _is_exact_version(values.get("version"), _VALUES_VERSION):
+        raise _WorkerError("not_authorized")
+    kind = job.get("kind")
+    expected = {
+        "password": {"version", "password"},
+        "totp": {"version", "seed"},
+        "login_bundle": {"version", "username", "password"},
+        "gmail_login_otp": {"version"},
+        "messages_login_otp": {"version"},
+    }.get(str(kind))
+    if expected is None or set(values) != expected:
+        raise _WorkerError("not_authorized")
+    if any(not isinstance(value, str) or not value for key, value in values.items() if key != "version"):
+        raise _WorkerError("not_authorized")
+    return values
 def _hotp(key: bytes, counter: int, *, digits: int) -> str:
     """RFC 4226 HOTP: HMAC-SHA1 over the big-endian 8-byte counter, then
     the standard dynamic-truncation offset/mask, reduced mod ``10**digits``.
@@ -478,108 +575,219 @@ def _totp_code(seed: str, *, now: float | None = None) -> str:
 # resolved string. ---
 
 
+def _trusted_executable(path: Path, *, stage: str = "gws_failed") -> Path:
+    try:
+        resolved = path.resolve(strict=True)
+        info = resolved.stat()
+    except OSError as exc:
+        raise _WorkerError(stage) from exc
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+        or not os.access(resolved, os.X_OK)
+    ):
+        raise _WorkerError(stage)
+    return resolved
+
+
+def _child_env() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("MACOS_HARNESS_CRED_")
+    }
+
+
+def _native_gws_source(
+    *,
+    launchers: tuple[Path, ...] = _GWS_LAUNCHER_CANDIDATES,
+) -> Path:
+    for launcher in launchers:
+        try:
+            resolved = launcher.resolve(strict=True)
+            return _trusted_executable(resolved.parent / "bin" / "gws")
+        except (OSError, _WorkerError):
+            continue
+    raise _WorkerError("gws_failed")
+
+
+@contextmanager
+def _pinned_gws_environment(
+    *,
+    launchers: tuple[Path, ...] = _GWS_LAUNCHER_CANDIDATES,
+    guard_lib: Path = _GWS_GUARD_LIB,
+) -> Iterator[Mapping[str, str]]:
+    _trusted_executable(guard_lib)
+    with tempfile.TemporaryDirectory(prefix="macos-harness-gws-bin-") as raw:
+        directory = Path(raw)
+        directory.chmod(0o700)
+        destination = directory / "gws"
+        try:
+            os.link(_native_gws_source(launchers=launchers), destination)
+        except OSError:
+            raise _WorkerError("gws_failed") from None
+        _trusted_executable(destination)
+        environment = _child_env()
+        environment.update(
+            {
+                "GWS_TEST_MODE": "1",
+                "GWS_TEST_REAL": str(destination),
+                "PATH": _SYSTEM_PATH,
+            }
+        )
+        yield MappingProxyType(environment)
+
 @dataclass(frozen=True, slots=True)
 class _Gws:
-    """The ``gws`` CLI, as one callable collaborator.
-
-    One object owns the pinned binary and the per-call ceiling together,
-    so "which gws, for how long" has exactly one answer and one place to
-    read it from.
-    """
+    """Run one fixed Gmail wrapper with bounded output and lifetime."""
 
     binary: Path = _GWS_BIN
     timeout: float = _GWS_TIMEOUT_S
+    profile: str = _GWS_DEFAULT_PROFILE
+    environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        expected = _GWS_PROFILE_BINS.get(self.profile)
+        if expected is None:
+            raise _WorkerError("gws_failed")
+        if self.binary in _GWS_PROFILE_BINS.values() and self.binary != expected:
+            object.__setattr__(self, "binary", expected)
+
+    def for_profile(self, profile: str) -> _Gws:
+        expected = _GWS_PROFILE_BINS.get(profile)
+        if expected is None:
+            raise _WorkerError("gws_failed")
+        binary = expected if self.binary in _GWS_PROFILE_BINS.values() else self.binary
+        return _Gws(
+            binary=binary,
+            timeout=self.timeout,
+            profile=profile,
+            environment=self.environment,
+        )
+
+    def with_environment(self, environment: Mapping[str, str]) -> _Gws:
+        return _Gws(
+            binary=self.binary,
+            timeout=self.timeout,
+            profile=self.profile,
+            environment=environment,
+        )
 
     def __call__(self, args: list[str]) -> Mapping[str, object]:
+        global _ACTIVE_GWS_PROCESS
+        _trusted_executable(self.binary)
         try:
-            proc = subprocess.run(
-                [str(self.binary), *args],
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            with _defer_termination():
+                process = subprocess.Popen(
+                    [str(self.binary), *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=dict(self.environment) if self.environment is not None else _child_env(),
+                    start_new_session=True,
+                )
+                _ACTIVE_GWS_PROCESS = process
+        except OSError as exc:
             raise _WorkerError("gws_failed") from exc
-        if proc.returncode != 0:
-            raise _WorkerError("gws_failed")
+        captured = bytearray()
+        overflow = threading.Event()
+
+        def drain() -> None:
+            pipe = process.stdout
+            if pipe is None:
+                return
+            while True:
+                chunk = pipe.read(min(64 * 1024, _MAX_GWS_OUTPUT_BYTES + 1 - len(captured)))
+                if not chunk:
+                    return
+                captured.extend(chunk)
+                if len(captured) > _MAX_GWS_OUTPUT_BYTES:
+                    overflow.set()
+                    _kill_process_group(process.pid)
+                    return
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
         try:
-            parsed = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise _WorkerError("gws_failed") from exc
-        if not isinstance(parsed, Mapping):
-            raise _WorkerError("gws_failed")
-        return parsed
+            try:
+                returncode = process.wait(timeout=self.timeout)
+            except subprocess.TimeoutExpired as exc:
+                _kill_process_group(process.pid)
+                try:
+                    process.wait(timeout=_REAP_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+                reader.join(_REAP_TIMEOUT_S)
+                raise _WorkerError("gws_failed") from exc
+            reader.join(_REAP_TIMEOUT_S)
+            if reader.is_alive():
+                _kill_process_group(process.pid)
+                try:
+                    process.wait(timeout=_REAP_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise _WorkerError("gws_failed")
+            _kill_process_group(process.pid)
+            if returncode != 0 or overflow.is_set():
+                raise _WorkerError("gws_failed")
+            try:
+                parsed = json.loads(captured.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise _WorkerError("gws_failed") from exc
+            if not isinstance(parsed, Mapping):
+                raise _WorkerError("gws_failed")
+            return parsed
+        finally:
+            _ACTIVE_GWS_PROCESS = None
 
 
 @dataclass(frozen=True, slots=True)
 class _GmailPolicy:
-    """One Gmail entry's validated, entirely nonsecret search policy."""
-
     mailbox: str
     sender: str
     subject: re.Pattern[str]
     body: re.Pattern[str]
     max_age: int
-
-
-def _authorize_gmail(job: Mapping[str, object]) -> None:
-    """Refuse a Gmail read that was never enrolled for exactly this policy.
-
-    The manifest is a plain file this account can edit, and a Gmail entry
-    has no vault secret whose derived name would stop resolving if it
-    were edited. This is that binding instead: enrolment stores one
-    nonsecret marker -- the digest of the whole entry, mailbox, sender,
-    patterns, origins and destination field included -- under a vault
-    name derived from that same digest. Change any of it and the job
-    derives a name ``mem-secret`` has never heard of, so nothing is
-    injected and this refuses before a single Gmail call. The value is
-    compared as well as its presence, so a marker enrolled for one entry
-    cannot stand in for another.
-
-    Popped, not read, for the same reason as the secret itself: no child
-    of this process inherits it.
-    """
-    expected = job.get("policy_digest")
-    name = job.get("auth_env")
-    if not isinstance(expected, str) or _DIGEST.fullmatch(expected) is None:
-        raise _WorkerError("bad_job")
-    if not isinstance(name, str) or not name:
-        raise _WorkerError("bad_job")
-    marker = os.environ.pop(name, None)
-    if marker is None or not hmac.compare_digest(marker, expected):
-        raise _WorkerError("not_authorized")
+    profile: str
 
 
 def _gmail_policy(job: Mapping[str, object]) -> _GmailPolicy:
-    mailbox = job.get("mailbox")
-    sender = job.get("sender")
-    subject_pattern = job.get("subject_regex")
-    body_pattern = job.get("body_regex")
-    max_age = job.get("max_age_seconds")
+    source = job.get("source")
+    if not isinstance(source, Mapping) or set(source) != _GMAIL_SOURCE_KEYS:
+        raise _WorkerError("bad_job")
+    mailbox = source.get("mailbox")
+    sender = source.get("sender")
+    subject_pattern = source.get("subject_regex")
+    body_pattern = source.get("body_regex")
+    max_age = source.get("max_age_seconds")
+    profile = source.get("profile")
     if (
-        not isinstance(mailbox, str)
-        or not mailbox
-        or not isinstance(sender, str)
-        or not sender
-        or not isinstance(subject_pattern, str)
-        or not isinstance(body_pattern, str)
-        or not body_pattern
+        not _opaque(mailbox, 254)
+        or not _opaque(sender, 254)
+        or not _opaque(subject_pattern, 512)
+        or not _opaque(body_pattern, 512)
         or isinstance(max_age, bool)
         or not isinstance(max_age, int)
-        or not (0 < max_age <= _MAX_AGE_SECONDS_CAP)
+        or not 0 < max_age <= _MAX_AGE_SECONDS_CAP
+        or not isinstance(profile, str)
+        or profile not in _GWS_PROFILE_BINS
     ):
         raise _WorkerError("bad_job")
     try:
-        subject_re = re.compile(subject_pattern)
-        body_re = re.compile(body_pattern)
+        subject_re = re.compile(str(subject_pattern))
+        body_re = re.compile(str(body_pattern))
     except re.error as exc:
         raise _WorkerError("bad_job") from exc
-    if "code" not in body_re.groupindex:
+    if set(body_re.groupindex) != {"code"} or body_re.groups != 1 or subject_re.groups != 0:
         raise _WorkerError("bad_job")
-    return _GmailPolicy(mailbox=mailbox, sender=sender, subject=subject_re, body=body_re, max_age=max_age)
-
-
+    return _GmailPolicy(
+        mailbox=str(mailbox),
+        sender=str(sender),
+        subject=subject_re,
+        body=body_re,
+        max_age=max_age,
+        profile=profile,
+    )
 def _gmail_header(payload: Mapping[str, object], name: str) -> str | None:
     headers = payload.get("headers")
     if not isinstance(headers, list):
@@ -755,38 +963,32 @@ def _gmail_body_text(payload: Mapping[str, object]) -> str:
     return plain or _visible_text("\n".join(texts["text/html"]))
 
 
-def _gmail_code(payload: Mapping[str, object], policy: _GmailPolicy) -> str | None:
-    """The one code this message offers, or `None` if it offers anything else.
-
-    One: a message whose readable text yields two different code-shaped
-    captures is a message this policy cannot read unambiguously -- a
-    decoy beside the real code, or a pattern loose enough to match both
-    -- and choosing between them is how the wrong string gets typed into
-    a live login form. A capture that is not code-shaped at all rejects
-    the message for the same reason.
-
-    Both patterns are the caller's, so both run under one wall-clock
-    ceiling; a pattern that blows through it takes its own message out
-    of the running and nothing else.
-    """
+def _gmail_candidate_code(
+    payload: Mapping[str, object], policy: _GmailPolicy
+) -> tuple[str | None, str]:
+    """Return a code and a fixed, redacted matching stage."""
     subject = _gmail_header(payload, "Subject") or ""
-    text = _gmail_body_text(payload)
-    found: set[str] = set()
     try:
         with _bounded(_REGEX_TIMEOUT_S):
             if policy.subject.search(subject) is None:
-                return None
+                return None, "gmail_subject"
+            text = _gmail_body_text(payload)
+            found: set[str] = set()
             for match in policy.body.finditer(text):
                 code = match.group("code")
                 if not isinstance(code, str) or _CODE.fullmatch(code) is None:
-                    return None
+                    return None, "gmail_body"
                 found.add(code)
                 if len(found) > 1:
-                    return None
+                    return None, "gmail_body"
     except _Expired:
-        return None
-    return found.pop() if found else None
+        return None, "gmail_body"
+    return (found.pop(), "") if found else (None, "gmail_body")
 
+
+def _gmail_code(payload: Mapping[str, object], policy: _GmailPolicy) -> str | None:
+    """The one code this message offers, or None if it offers anything else."""
+    return _gmail_candidate_code(payload, policy)[0]
 
 def _gmail_code_for(
     policy: _GmailPolicy,
@@ -794,50 +996,78 @@ def _gmail_code_for(
     run_gws: _GwsRunner,
     now: float | None,
 ) -> str:
-    """The newest code the configured sender has sent to the configured
-    mailbox inside the configured window.
+    """Resolve the newest code under one reviewed gws profile."""
+    selected = run_gws
+    if isinstance(run_gws, _Gws):
+        selected = run_gws.for_profile(policy.profile)
 
-    Newest, not unique: a user who pressed "resend" has two live codes in
-    the mailbox and only the later one still works, so treating the pair
-    as ambiguous would fail exactly the flow resending exists to rescue.
-    ``internalDate`` orders them, not list position.
+    def call(args: list[str]) -> Mapping[str, object]:
+        try:
+            return selected(args)
+        except _WorkerError as exc:
+            if exc.args and exc.args[0] == "gws_failed":
+                raise _WorkerError("gmail_authentication") from None
+            raise
 
-    Takes an already-validated policy rather than the job, because
-    `execute` authorizes the read and validates the policy up front and
-    defers only the read itself -- so nothing here can run against a
-    policy nobody enrolled, and the mailbox is not touched at all for a
-    fill the browser side refuses.
-    """
-
-    profile = run_gws(["gmail", "users", "getProfile", "--params", json.dumps({"userId": "me"}), "--format", "json"])
+    profile = call(
+        [
+            "gmail",
+            "users",
+            "getProfile",
+            "--params",
+            json.dumps({"userId": "me"}),
+            "--format",
+            "json",
+        ]
+    )
     email = profile.get("emailAddress")
-    if not isinstance(email, str) or email.strip().casefold() != policy.mailbox.strip().casefold():
-        raise _WorkerError("mailbox_mismatch")
+    if not isinstance(email, str):
+        raise _WorkerError("gmail_authentication")
+    if email.strip().casefold() != policy.mailbox.strip().casefold():
+        raise _WorkerError("gmail_mailbox")
 
-    listing = run_gws(
+    listing = call(
         [
             "gmail",
             "users",
             "messages",
             "list",
             "--params",
-            json.dumps({"userId": "me", "q": f"from:{policy.sender}", "maxResults": _GMAIL_CANDIDATE_LIMIT}),
+            json.dumps(
+                {
+                    "userId": "me",
+                    "q": f"from:{policy.sender}",
+                    "maxResults": _GMAIL_CANDIDATE_LIMIT,
+                }
+            ),
             "--format",
             "json",
         ]
     )
     entries = listing.get("messages")
-    ids = (
-        [entry["id"] for entry in entries if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)]
-        if isinstance(entries, list)
-        else []
-    )
+    if not isinstance(entries, list):
+        raise _WorkerError("gmail_sender")
+    ids = [
+        entry["id"]
+        for entry in entries[:_GMAIL_CANDIDATE_LIMIT]
+        if isinstance(entry, Mapping) and isinstance(entry.get("id"), str)
+    ]
+    if not ids:
+        raise _WorkerError("gmail_sender")
 
     now_s = time.time() if now is None else now
     wanted_sender = policy.sender.strip().casefold()
     best: tuple[int, str] | None = None
-    for message_id in ids[:_GMAIL_CANDIDATE_LIMIT]:
-        message = run_gws(
+    furthest_failure: tuple[int, str] | None = None
+    failure_rank = {
+        "gmail_sender": 1,
+        "gmail_age": 2,
+        "gmail_subject": 3,
+        "gmail_body": 4,
+    }
+    allowed_age = policy.max_age
+    for message_id in ids:
+        message = call(
             [
                 "gmail",
                 "users",
@@ -851,29 +1081,690 @@ def _gmail_code_for(
         )
         internal_date = message.get("internalDate")
         if isinstance(internal_date, bool) or not isinstance(internal_date, (str, int)):
-            continue
-        try:
-            stamp_ms = int(internal_date)
-        except ValueError:
-            continue
-        age = now_s - stamp_ms / 1000.0
-        if not (-_CLOCK_SKEW_S <= age <= policy.max_age):
-            continue
-        payload = message.get("payload")
-        if not isinstance(payload, Mapping):
-            continue
-        if _from_address(payload) != wanted_sender:
-            continue
-        code = _gmail_code(payload, policy)
-        if code is None:
-            continue
-        if best is None or stamp_ms > best[0]:
-            best = (stamp_ms, code)
+            candidate_failure = "gmail_age"
+        else:
+            try:
+                stamp_ms = int(internal_date)
+            except (TypeError, ValueError):
+                candidate_failure = "gmail_age"
+            else:
+                age = now_s - stamp_ms / 1000.0
+                if not (-_CLOCK_SKEW_S <= age <= allowed_age):
+                    candidate_failure = "gmail_age"
+                else:
+                    payload = message.get("payload")
+                    if not isinstance(payload, Mapping):
+                        candidate_failure = "gmail_body"
+                    elif _from_address(payload) != wanted_sender:
+                        candidate_failure = "gmail_sender"
+                    else:
+                        code, candidate_failure = _gmail_candidate_code(payload, policy)
+                        if code is not None:
+                            if best is None or stamp_ms > best[0]:
+                                best = (stamp_ms, code)
+                            continue
+        rank = failure_rank[candidate_failure]
+        if furthest_failure is None or rank > furthest_failure[0]:
+            furthest_failure = (rank, candidate_failure)
 
     if best is None:
-        raise _WorkerError("otp_not_found")
+        raise _WorkerError(
+            furthest_failure[1] if furthest_failure is not None else "gmail_sender"
+        )
     return best[1]
+@dataclass(frozen=True, slots=True)
+class _MessagesPolicy:
+    handle: str
+    service: str
+    body: re.Pattern[str]
+    max_age: int
 
+
+def _messages_policy(job: Mapping[str, object]) -> _MessagesPolicy:
+    source = job.get("source")
+    if not isinstance(source, Mapping) or set(source) != _MESSAGES_SOURCE_KEYS:
+        raise _WorkerError("bad_job")
+    handle = source.get("handle")
+    service = source.get("service")
+    body_pattern = source.get("body_regex")
+    max_age = source.get("max_age_seconds")
+    if (
+        not _opaque(handle, _MESSAGES_HANDLE_LIMIT)
+        or not isinstance(handle, str)
+        or handle.strip() != handle
+        or not isinstance(service, str)
+        or service not in _MESSAGES_SERVICES
+        or not _opaque(body_pattern, 512)
+        or isinstance(max_age, bool)
+        or not isinstance(max_age, int)
+        or not 0 < max_age <= _MAX_AGE_SECONDS_CAP
+    ):
+        raise _WorkerError("bad_job")
+    if _QUANTIFIED_GROUP.search(str(body_pattern)) or _BACKREFERENCE.search(str(body_pattern)):
+        raise _WorkerError("bad_job")
+    try:
+        body = re.compile(str(body_pattern))
+    except re.error as exc:
+        raise _WorkerError("bad_job") from exc
+    if set(body.groupindex) != {"code"} or body.groups != 1:
+        raise _WorkerError("bad_job")
+    return _MessagesPolicy(handle=handle, service=service, body=body, max_age=max_age)
+
+
+@dataclass(frozen=True, slots=True)
+class _MessagesArchiveObject:
+    kind: str
+    text: str | None = None
+
+
+class _MessagesArchiveError(Exception):
+    pass
+
+
+class _MessagesTypedStream:
+    """Bounded reader for the one legacy NSAttributedString envelope Messages writes."""
+
+    _INTEGER_2 = 0x81
+    _INTEGER_4 = 0x82
+    _FLOAT = 0x83
+    _NEW = 0x84
+    _NIL = 0x85
+    _END = 0x86
+    _FIRST_REF = -110
+    _ATTRIBUTED_CLASSES = frozenset({"NSAttributedString", "NSMutableAttributedString"})
+    _STRING_CLASSES = frozenset({"NSString", "NSMutableString"})
+    _OPAQUE_CLASSES = frozenset(
+        {"NSDictionary", "NSMutableDictionary", "NSData", "NSMutableData", "NSNumber", "NSValue", "NSObject"}
+    )
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._cursor = 0
+        self._order = "big"
+        self._strings: list[bytes] = []
+        self._objects: list[str | _MessagesArchiveObject | None] = []
+        self._values = 0
+
+    def text(self) -> str:
+        self._read_header()
+        encoding, values = self._read_typed_values(0)
+        if encoding != "@" or len(values) != 1:
+            raise _MessagesArchiveError
+        root = values[0]
+        if not isinstance(root, _MessagesArchiveObject) or root.kind != "attributed" or root.text is None:
+            raise _MessagesArchiveError
+        if self._cursor != len(self._data):
+            raise _MessagesArchiveError
+        return root.text
+
+    def _read_header(self) -> None:
+        if self._read_integer(False) != 4 or self._read_integer(False) != 11:
+            raise _MessagesArchiveError
+        signature = self._read_exact(11)
+        if signature == b"typedstream":
+            self._order = "big"
+        elif signature == b"streamtyped":
+            self._order = "little"
+        else:
+            raise _MessagesArchiveError
+        version = self._read_integer(False)
+        if not 0 < version <= 10_000:
+            raise _MessagesArchiveError
+
+    def _read_exact(self, size: int) -> bytes:
+        if size < 0 or size > len(self._data) - self._cursor:
+            raise _MessagesArchiveError
+        stop = self._cursor + size
+        value = self._data[self._cursor:stop]
+        self._cursor = stop
+        return value
+
+    def _read_head(self) -> int:
+        return self._read_exact(1)[0]
+
+    @staticmethod
+    def _signed(value: int) -> int:
+        return value - 256 if value >= 128 else value
+
+    def _read_integer(self, signed: bool) -> int:
+        return self._read_integer_head(signed, self._read_head())
+
+    def _read_integer_head(self, signed: bool, head: int) -> int:
+        signed_head = self._signed(head)
+        if not -128 <= signed_head <= -111:
+            return signed_head if signed else head
+        if head == self._INTEGER_2:
+            return int.from_bytes(self._read_exact(2), self._order, signed=signed)
+        if head == self._INTEGER_4:
+            return int.from_bytes(self._read_exact(4), self._order, signed=signed)
+        raise _MessagesArchiveError
+
+    def _append_string(self, value: bytes) -> None:
+        if len(self._strings) >= _MESSAGES_ARCHIVE_OBJECT_LIMIT:
+            raise _MessagesArchiveError
+        self._strings.append(value)
+
+    def _append_object(self, value: str | _MessagesArchiveObject | None) -> int:
+        if len(self._objects) >= _MESSAGES_ARCHIVE_OBJECT_LIMIT:
+            raise _MessagesArchiveError
+        self._objects.append(value)
+        return len(self._objects) - 1
+
+    def _reference(self, table: list[object], value: int) -> object:
+        index = value - self._FIRST_REF
+        if value < self._FIRST_REF or not 0 <= index < len(table):
+            raise _MessagesArchiveError
+        item = table[index]
+        if item is None:
+            raise _MessagesArchiveError
+        return item
+
+    def _read_unshared_string(self) -> bytes | None:
+        head = self._read_head()
+        if head == self._NIL:
+            return None
+        size = self._read_integer_head(False, head)
+        if size < 0 or size > _MESSAGES_ATTRIBUTED_BODY_BYTES:
+            raise _MessagesArchiveError
+        return self._read_exact(size)
+
+    def _read_shared_string(self) -> bytes | None:
+        head = self._read_head()
+        if head == self._NIL:
+            return None
+        if head == self._NEW:
+            value = self._read_unshared_string()
+            if value is None:
+                raise _MessagesArchiveError
+            self._append_string(value)
+            return value
+        reference = self._read_integer_head(True, head)
+        value = self._reference(self._strings, reference)
+        if not isinstance(value, bytes):
+            raise _MessagesArchiveError
+        return value
+
+    def _read_class(self, depth: int) -> str:
+        if depth > _MESSAGES_ARCHIVE_DEPTH_LIMIT:
+            raise _MessagesArchiveError
+        head = self._read_head()
+        classes: list[str] = []
+        while head == self._NEW:
+            raw_name = self._read_shared_string()
+            if raw_name is None or len(raw_name) > _MESSAGES_ARCHIVE_TYPE_LIMIT:
+                raise _MessagesArchiveError
+            try:
+                name = raw_name.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise _MessagesArchiveError from exc
+            self._read_integer(True)
+            classes.append(name)
+            if len(classes) > _MESSAGES_ARCHIVE_DEPTH_LIMIT:
+                raise _MessagesArchiveError
+            head = self._read_head()
+        referenced: str | None = None
+        if head != self._NIL:
+            value = self._reference(self._objects, self._read_integer_head(True, head))
+            if not isinstance(value, str):
+                raise _MessagesArchiveError
+            referenced = value
+        for name in classes:
+            self._append_object(name)
+        primary = classes[0] if classes else referenced
+        if primary is None:
+            raise _MessagesArchiveError
+        return primary
+
+    @staticmethod
+    def _split_type_encodings(encoding: str) -> tuple[str, ...]:
+        values: list[str] = []
+        index = 0
+        simple = frozenset("cCsSiIlLQqfd+*%:#@!")
+        while index < len(encoding):
+            start = index
+            token = encoding[index]
+            if token in simple:
+                index += 1
+            elif token in "[{":
+                closing = "]" if token == "[" else "}"
+                depth = 1
+                index += 1
+                while index < len(encoding) and depth:
+                    current = encoding[index]
+                    if current == token:
+                        depth += 1
+                    elif current == closing:
+                        depth -= 1
+                    index += 1
+                if depth:
+                    raise _MessagesArchiveError
+            else:
+                raise _MessagesArchiveError
+            values.append(encoding[start:index])
+            if len(values) > _MESSAGES_ARCHIVE_TYPE_LIMIT:
+                raise _MessagesArchiveError
+        if not values:
+            raise _MessagesArchiveError
+        return tuple(values)
+
+    def _read_typed_values(self, depth: int) -> tuple[str, list[object]]:
+        if depth > _MESSAGES_ARCHIVE_DEPTH_LIMIT:
+            raise _MessagesArchiveError
+        raw_encoding = self._read_shared_string()
+        if raw_encoding is None or not 0 < len(raw_encoding) <= _MESSAGES_ARCHIVE_TYPE_LIMIT:
+            raise _MessagesArchiveError
+        try:
+            encoding = raw_encoding.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise _MessagesArchiveError from exc
+        values = [self._read_value(item, depth + 1) for item in self._split_type_encodings(encoding)]
+        return encoding, values
+
+    def _read_value(self, encoding: str, depth: int) -> object:
+        if depth > _MESSAGES_ARCHIVE_DEPTH_LIMIT:
+            raise _MessagesArchiveError
+        self._values += 1
+        if self._values > _MESSAGES_ARCHIVE_VALUE_LIMIT:
+            raise _MessagesArchiveError
+        if encoding in {"C", "c"}:
+            value = self._read_head()
+            return self._signed(value) if encoding == "c" else value
+        if encoding in {"S", "I", "L", "Q"}:
+            return self._read_integer(False)
+        if encoding in {"s", "i", "l", "q"}:
+            return self._read_integer(True)
+        if encoding in {"f", "d"}:
+            head = self._read_head()
+            if head != self._FLOAT:
+                return self._read_integer_head(True, head)
+            width = 4 if encoding == "f" else 8
+            return self._read_exact(width)
+        if encoding == "+":
+            raw = self._read_unshared_string()
+            if raw is None or len(raw) > _MAX_BODY_CHARS:
+                raise _MessagesArchiveError
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _MessagesArchiveError from exc
+        if encoding == "*":
+            return self._read_cstring()
+        if encoding in {"%", ":"}:
+            raw = self._read_shared_string()
+            if raw is None:
+                return None
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _MessagesArchiveError from exc
+        if encoding == "#":
+            return self._read_class(depth + 1)
+        if encoding == "@":
+            return self._read_object(depth + 1)
+        if encoding == "!":
+            return None
+        if encoding.startswith("["):
+            return self._read_array(encoding, depth + 1)
+        if encoding.startswith("{"):
+            return self._read_struct(encoding, depth + 1)
+        raise _MessagesArchiveError
+
+    def _read_cstring(self) -> str | None:
+        head = self._read_head()
+        if head == self._NIL:
+            return None
+        if head == self._NEW:
+            raw = self._read_shared_string()
+            if raw is None:
+                raise _MessagesArchiveError
+            try:
+                value = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _MessagesArchiveError from exc
+            self._append_object(value)
+            return value
+        value = self._reference(self._objects, self._read_integer_head(True, head))
+        if not isinstance(value, str):
+            raise _MessagesArchiveError
+        return value
+
+    def _read_array(self, encoding: str, depth: int) -> None:
+        inner = encoding[1:-1]
+        split = 0
+        while split < len(inner) and inner[split].isdigit():
+            split += 1
+        if split == 0 or split == len(inner):
+            raise _MessagesArchiveError
+        count = int(inner[:split])
+        element = inner[split:]
+        if count > _MESSAGES_ARCHIVE_VALUE_LIMIT:
+            raise _MessagesArchiveError
+        if element in {"c", "C"}:
+            self._read_exact(count)
+            return
+        for _ in range(count):
+            self._read_value(element, depth + 1)
+
+    def _read_struct(self, encoding: str, depth: int) -> None:
+        inner = encoding[1:-1]
+        fields = inner.split("=", 1)[-1]
+        for item in self._split_type_encodings(fields):
+            self._read_value(item, depth + 1)
+
+    def _read_object(self, depth: int) -> _MessagesArchiveObject | None:
+        if depth > _MESSAGES_ARCHIVE_DEPTH_LIMIT:
+            raise _MessagesArchiveError
+        head = self._read_head()
+        if head == self._NIL:
+            return None
+        if head != self._NEW:
+            value = self._reference(self._objects, self._read_integer_head(True, head))
+            if not isinstance(value, _MessagesArchiveObject):
+                raise _MessagesArchiveError
+            return value
+        index = self._append_object(None)
+        class_name = self._read_class(depth + 1)
+        if class_name in self._STRING_CLASSES:
+            value = self._read_string_object(depth + 1)
+        elif class_name in self._ATTRIBUTED_CLASSES:
+            value = self._read_attributed_object(depth + 1)
+        elif class_name in self._OPAQUE_CLASSES:
+            self._skip_object_body(depth + 1)
+            value = _MessagesArchiveObject("opaque")
+        else:
+            raise _MessagesArchiveError
+        if self._read_head() != self._END:
+            raise _MessagesArchiveError
+        self._objects[index] = value
+        return value
+
+    def _read_string_object(self, depth: int) -> _MessagesArchiveObject:
+        encoding, values = self._read_typed_values(depth + 1)
+        if encoding != "+" or len(values) != 1 or not isinstance(values[0], str):
+            raise _MessagesArchiveError
+        text = values[0]
+        if not 0 < len(text) <= _MAX_BODY_CHARS:
+            raise _MessagesArchiveError
+        return _MessagesArchiveObject("string", text)
+
+    def _read_attributed_object(self, depth: int) -> _MessagesArchiveObject:
+        encoding, values = self._read_typed_values(depth + 1)
+        if encoding != "@" or len(values) != 1:
+            raise _MessagesArchiveError
+        string = values[0]
+        if not isinstance(string, _MessagesArchiveObject) or string.kind != "string" or string.text is None:
+            raise _MessagesArchiveError
+        units = len(string.text.encode("utf-16-le")) // 2
+        offset = 0
+        references: set[int] = set()
+        while offset < units:
+            encoding, values = self._read_typed_values(depth + 1)
+            if encoding not in {"is", "iI"} or len(values) != 2 or not all(isinstance(value, int) for value in values):
+                raise _MessagesArchiveError
+            reference, length = values
+            if reference < 0 or length <= 0 or length > units - offset:
+                raise _MessagesArchiveError
+            if reference not in references:
+                if len(references) >= _MESSAGES_ARCHIVE_OBJECT_LIMIT:
+                    raise _MessagesArchiveError
+                attribute_encoding, attributes = self._read_typed_values(depth + 1)
+                if attribute_encoding != "@" or len(attributes) != 1:
+                    raise _MessagesArchiveError
+                attribute = attributes[0]
+                if attribute is not None and (
+                    not isinstance(attribute, _MessagesArchiveObject) or attribute.kind != "opaque"
+                ):
+                    raise _MessagesArchiveError
+                references.add(reference)
+            offset += length
+        return _MessagesArchiveObject("attributed", string.text)
+
+    def _skip_object_body(self, depth: int) -> None:
+        while self._cursor < len(self._data) and self._data[self._cursor] != self._END:
+            self._read_typed_values(depth + 1)
+        if self._cursor >= len(self._data):
+            raise _MessagesArchiveError
+
+
+def _bounded_binary_plist(blob: bytes) -> bool:
+    if len(blob) < 40 or not blob.startswith(b"bplist00"):
+        return False
+    trailer = blob[-32:]
+    offset_size = trailer[6]
+    reference_size = trailer[7]
+    object_count = int.from_bytes(trailer[8:16], "big")
+    top_object = int.from_bytes(trailer[16:24], "big")
+    offset_table = int.from_bytes(trailer[24:32], "big")
+    before_trailer = len(blob) - 32
+    return (
+        1 <= offset_size <= 8
+        and 1 <= reference_size <= 8
+        and 1 <= object_count <= _MESSAGES_ARCHIVE_OBJECT_LIMIT
+        and 0 <= top_object < object_count
+        and 8 <= offset_table < before_trailer
+        and object_count <= (before_trailer - offset_table) // offset_size
+    )
+
+
+def _keyed_attributed_text(blob: bytes) -> str | None:
+    if not _bounded_binary_plist(blob):
+        return None
+    try:
+        archive = plistlib.loads(blob)
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(archive, dict)
+        or set(archive) != {"$archiver", "$version", "$objects", "$top"}
+        or archive.get("$archiver") != "NSKeyedArchiver"
+        or archive.get("$version") != 100_000
+    ):
+        return None
+    objects = archive.get("$objects")
+    top = archive.get("$top")
+    if (
+        not isinstance(objects, list)
+        or not 1 <= len(objects) <= _MESSAGES_ARCHIVE_OBJECT_LIMIT
+        or not isinstance(top, dict)
+        or set(top) != {"root"}
+    ):
+        return None
+
+    def object_for(value: object) -> object | None:
+        if not isinstance(value, plistlib.UID):
+            return None
+        index = value.data
+        if not isinstance(index, int) or not 0 <= index < len(objects):
+            return None
+        return objects[index]
+
+    root = object_for(top.get("root"))
+    if not isinstance(root, dict) or not {"$class", "NS.string"} <= set(root) or len(root) > 8:
+        return None
+    class_info = object_for(root.get("$class"))
+    if not isinstance(class_info, dict) or class_info.get("$classname") not in {
+        "NSAttributedString", "NSMutableAttributedString"
+    }:
+        return None
+    classes = class_info.get("$classes")
+    if not isinstance(classes, list) or not 1 <= len(classes) <= _MESSAGES_ARCHIVE_DEPTH_LIMIT:
+        return None
+    text = object_for(root.get("NS.string"))
+    if not isinstance(text, str) or not 0 < len(text) <= _MAX_BODY_CHARS:
+        return None
+    return text
+
+
+def _messages_attributed_text(value: object) -> str | None:
+    if not isinstance(value, bytes) or not 0 < len(value) <= _MESSAGES_ATTRIBUTED_BODY_BYTES:
+        return None
+    if value.startswith(b"bplist00"):
+        return _keyed_attributed_text(value)
+    if value.startswith((b"\x04\x0btypedstream", b"\x04\x0bstreamtyped")):
+        try:
+            return _MessagesTypedStream(value).text()
+        except _MessagesArchiveError:
+            return None
+    return None
+
+
+_MESSAGES_ROW_IDS_QUERY = """
+SELECT message.ROWID, message.date
+FROM message
+JOIN handle ON handle.ROWID = message.handle_id
+WHERE handle.id COLLATE BINARY = ? COLLATE BINARY
+  AND message.is_from_me = 0
+  AND message.service COLLATE BINARY = ? COLLATE BINARY
+  AND (handle.service IS NULL OR handle.service COLLATE BINARY = ? COLLATE BINARY)
+  AND message.date >= ?
+  AND message.date <= ?
+ORDER BY message.date DESC, message.ROWID DESC
+LIMIT ?
+"""
+_MESSAGES_BODY_QUERY = """
+SELECT text, CASE WHEN text IS NULL THEN attributedBody ELSE NULL END
+FROM message
+WHERE ROWID = ?
+"""
+
+
+def _messages_snapshot(
+    policy: _MessagesPolicy,
+    *,
+    now: float | None,
+    database: Path,
+) -> list[tuple[int, object, object]]:
+    if now is None:
+        now_ns = time.time_ns() - _COREDATA_EPOCH_NS
+    else:
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise _WorkerError("messages_unavailable")
+        try:
+            now_ns = int(float(now) * 1_000_000_000) - _COREDATA_EPOCH_NS
+        except (OverflowError, ValueError):
+            raise _WorkerError("messages_unavailable") from None
+    lower = now_ns - policy.max_age * 1_000_000_000
+    upper = now_ns + int(_CLOCK_SKEW_S * 1_000_000_000)
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(
+            database.as_uri() + "?mode=ro",
+            uri=True,
+            timeout=_MESSAGES_DB_TIMEOUT_S,
+            isolation_level=None,
+        )
+        connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MESSAGES_ATTRIBUTED_BODY_BYTES)
+        connection.execute("PRAGMA temp_store = MEMORY")
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute(f"PRAGMA busy_timeout = {int(_MESSAGES_DB_TIMEOUT_S * 1000)}")
+        connection.execute("BEGIN")
+        deadline = time.monotonic() + _MESSAGES_DB_TIMEOUT_S
+
+        def expired() -> int:
+            return int(time.monotonic() >= deadline)
+
+        connection.set_progress_handler(expired, _MESSAGES_PROGRESS_OPCODES)
+        identities = connection.execute(
+            _MESSAGES_ROW_IDS_QUERY,
+            (
+                policy.handle,
+                policy.service,
+                policy.service,
+                lower,
+                upper,
+                _MESSAGES_CANDIDATE_LIMIT + 1,
+            ),
+        ).fetchall()
+        if len(identities) > _MESSAGES_CANDIDATE_LIMIT:
+            raise _WorkerError("messages_unavailable")
+        rows: list[tuple[int, object, object]] = []
+        previous_date: int | None = None
+        for identity in identities:
+            if not isinstance(identity, tuple) or len(identity) != 2:
+                raise _WorkerError("messages_unavailable")
+            rowid, stamp = identity
+            if type(rowid) is not int or type(stamp) is not int:
+                raise _WorkerError("messages_unavailable")
+            if previous_date is not None and stamp > previous_date:
+                raise _WorkerError("messages_unavailable")
+            previous_date = stamp
+            body_rows = connection.execute(_MESSAGES_BODY_QUERY, (rowid,)).fetchall()
+            if len(body_rows) != 1 or not isinstance(body_rows[0], tuple) or len(body_rows[0]) != 2:
+                raise _WorkerError("messages_unavailable")
+            text, attributed = body_rows[0]
+            rows.append((stamp, text, attributed))
+        return rows
+    except (OSError, OverflowError, ValueError, sqlite3.Error):
+        raise _WorkerError("messages_unavailable") from None
+    finally:
+        if connection is not None:
+            try:
+                connection.set_progress_handler(None, 0)
+                connection.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            connection.close()
+
+
+def _messages_row_text(text: object, attributed: object) -> str:
+    if text is None:
+        decoded = _messages_attributed_text(attributed)
+        if decoded is None:
+            raise _WorkerError("messages_unavailable")
+        return decoded
+    if not isinstance(text, str) or not 0 < len(text) <= _MAX_BODY_CHARS:
+        raise _WorkerError("messages_unavailable")
+    return text
+
+
+def _messages_candidate_code(text: str, policy: _MessagesPolicy) -> str | None:
+    found: set[str] = set()
+    try:
+        with _bounded(_REGEX_TIMEOUT_S):
+            for match in policy.body.finditer(text):
+                code = match.group("code")
+                if not isinstance(code, str) or _CODE.fullmatch(code) is None:
+                    raise _WorkerError("messages_unavailable")
+                found.add(code)
+                if len(found) > 1:
+                    raise _WorkerError("messages_unavailable")
+    except _Expired:
+        raise _WorkerError("messages_unavailable") from None
+    return next(iter(found), None)
+
+
+def _messages_code_for(
+    policy: _MessagesPolicy,
+    *,
+    now: float | None = None,
+    database: Path = _MESSAGES_DB,
+) -> str:
+    rows = _messages_snapshot(policy, now=now, database=database)
+    newest: int | None = None
+    codes: set[str] = set()
+    for stamp, raw_text, attributed in rows:
+        text = _messages_row_text(raw_text, attributed)
+        code = _messages_candidate_code(text, policy)
+        if code is None:
+            continue
+        if newest is None:
+            newest = stamp
+        if stamp != newest:
+            break
+        codes.add(code)
+        if len(codes) > 1:
+            raise _WorkerError("messages_unavailable")
+    if newest is None or len(codes) != 1:
+        raise _WorkerError("messages_unavailable")
+    return next(iter(codes))
+
+
+def _run_messages(policy: _MessagesPolicy, now: float | None) -> str:
+    return _messages_code_for(policy, now=now)
+
+
+_MessagesRunner = Callable[[_MessagesPolicy, float | None], str]
+_MESSAGES: _MessagesRunner = _run_messages
 
 # --- browser sink: an ego-browser task space the caller already owns,
 # entered but never created and never closed, and one trusted CDP
@@ -916,12 +1807,14 @@ _SCRIPT_BUDGET_MS = 30000
 _BROWSER_SCRIPT = Template(
     r"""'use strict';
 (async () => {
-  const SPACE = $space;
+  const TARGET = $target;
+  const ASSIGNMENTS = $assignments;
   const ORIGINS = $origins;
-  const FIELDS = $fields;
   const TYPES = $types;
   const FIFO = $fifo;
-  const STAGE = $stage;
+  const ALIVE_FIFO = $alive;
+  const RESULT = $result;
+  const OPERATION_ID = $operation_id;
   const STEP_MS = $step_ms;
   const ARM_MS = $arm_ms;
   const BUDGET_MS = $budget_ms;
@@ -951,13 +1844,29 @@ _BROWSER_SCRIPT = Template(
   // worker refuses any token that is not already one of its own
   // compiled-in stages, so this channel cannot be widened from the page
   // side even in principle.
-  const report = (stage) => {
-    try { if (fs) fs.writeFileSync(STAGE, stage); } catch { /* unnamed, then */ }
+  let acted = 'no';
+  const report = (state, stage = null) => {
+    const payload = { version: 1, operation_id: OPERATION_ID, state, acted };
+    if (state === 'failed') payload.stage = stage;
+    try { if (fs) fs.writeFileSync(RESULT, JSON.stringify(payload)); } catch { /* unnamed, then */ }
   };
   class Refusal extends Error {
     constructor (stage) { super('refused'); this.stage = stage; }
   }
   const fail = (stage) => { throw new Refusal(stage); };
+  let aliveFd = null;
+  const aliveByte = Buffer.alloc(1);
+  const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+  try { aliveFd = fs.openSync(ALIVE_FIFO, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } catch {}
+  const workerAlive = () => {
+    if (!fs || aliveFd === null) return false;
+    try { return fs.readSync(aliveFd, aliveByte, 0, 1, null) !== 0; }
+    catch (error) { return !!error && (error.code === 'EAGAIN' || error.code === 'EWOULDBLOCK'); }
+  };
+  const finish = (code) => {
+    try { if (fs && aliveFd !== null) fs.closeSync(aliveFd); } catch {}
+    process.exit(code);
+  };
 
   // Every await in this script goes through here. Two jobs: give the
   // step a wall-clock ceiling, and give whatever it throws the name of
@@ -969,7 +1878,10 @@ _BROWSER_SCRIPT = Template(
     let timer = null;
     const running = (async () => {
       try {
-        return await work();
+        if (!workerAlive()) throw new Refusal('sink_failed');
+        const result = await work();
+        if (!workerAlive()) throw new Refusal('sink_failed');
+        return result;
       } catch (error) {
         throw error instanceof Refusal ? error : new Refusal(stage);
       }
@@ -999,45 +1911,31 @@ _BROWSER_SCRIPT = Template(
       cdp: typeof cdp === 'undefined' ? undefined : cdp,
       pageInfo: typeof pageInfo === 'undefined' ? undefined : pageInfo,
       listTabs: typeof listTabs === 'undefined' ? undefined : listTabs,
+      switchTab: typeof switchTab === 'undefined' ? undefined : switchTab,
       listTaskSpaces: typeof listTaskSpaces === 'undefined' ? undefined : listTaskSpaces,
-      useOrCreateTaskSpace: typeof useOrCreateTaskSpace === 'undefined' ? undefined : useOrCreateTaskSpace,
-      completeTaskSpace: typeof completeTaskSpace === 'undefined' ? undefined : completeTaskSpace,
+      switchTaskSpace: typeof switchTaskSpace === 'undefined' ? undefined : switchTaskSpace,
       wait: typeof wait === 'undefined' ? undefined : wait,
     };
-    if (!H.cdp || !H.pageInfo || !H.listTaskSpaces || !H.listTabs) fail('locate_space');
+    if (!H.cdp || !H.pageInfo || !H.listTaskSpaces || !H.listTabs || !H.switchTaskSpace || !H.switchTab) {
+      fail('locate_space');
+    }
     let TK = typeof T === 'undefined' ? null : T;
-    if (!TK || typeof TK.session !== 'function') {
+    if (!TK || typeof TK.attachTarget !== 'function') {
       const mod = await step('locate_space', STEP_MS, () => import($toolkit));
       const init = mod && mod.default && mod.default.init;
       if (typeof init !== 'function') fail('locate_space');
       TK = init(H);
     }
-    if (!TK || typeof TK.session !== 'function') fail('locate_space');
-
-    // The caller's space must already exist, exactly once, and still be
-    // the agent's own. A missing name would make T.session CREATE one, a
-    // duplicate name makes "the" space meaningless, and a user-owned or
-    // agentDelegatedToUser space is a session a human is driving right
-    // now -- typing a password into any of those is not the fill that
-    // was asked for.
-    const spaces = await step('locate_space', STEP_MS, () => H.listTaskSpaces());
-    if (!Array.isArray(spaces)) fail('locate_space');
-    const matches = spaces.filter((s) => s && s.name === SPACE);
-    if (matches.length !== 1) fail('locate_space');
-    const wanted = matches[0];
-    if (wanted.ownership !== 'agent' || !Number.isInteger(wanted.id)) fail('locate_space');
-
-    // Enter through the toolkit's ownership-checked path, then prove the
-    // numeric id did not move: T.session creates on a miss and resolves
-    // same-name races by adopting the lowest agent-owned id, so an id
-    // that is not the one just vetted means this is a different space.
-    // Refused either way, and never completed or handed off -- the space
-    // is the caller's, and its 30-minute lease expiring is ego-reap's
-    // business, not this process's.
-    const handle = await step('locate_space', STEP_MS, () => TK.session(SPACE));
-    if (!handle || handle.id !== wanted.id) fail('locate_space');
-    const tabs = await step('locate_space', STEP_MS, () => handle.tabs());
-    if (!Array.isArray(tabs) || tabs.length === 0) fail('locate_space');
+    if (!TK || typeof TK.attachTarget !== 'function') fail('locate_space');
+    const attached = await step('locate_space', STEP_MS, () => TK.attachTarget({
+      spaceId: TARGET.space_id,
+      spaceName: TARGET.space_name,
+      tabId: TARGET.tab_id,
+    }));
+    if (!attached || attached.attached !== true || attached.spaceId !== TARGET.space_id ||
+        attached.spaceName !== TARGET.space_name || attached.tabId !== TARGET.tab_id) {
+      fail('locate_space');
+    }
 
     // One pageInfo, for the one thing only pageInfo reports: whether a
     // native dialog is holding this renderer. Page script does not run
@@ -1081,18 +1979,21 @@ _BROWSER_SCRIPT = Template(
     const doc = await step('locate_field', STEP_MS, () => H.cdp('DOM.getDocument', { depth: 1 }));
     const rootId = doc && doc.root && doc.root.nodeId;
     if (!rootId) fail('locate_field');
+    if (!Array.isArray(ASSIGNMENTS) || !Array.isArray(TYPES) || ASSIGNMENTS.length !== TYPES.length) {
+      fail('locate_field');
+    }
     const targets = [];
-    for (const selector of FIELDS) {
+    for (let index = 0; index < ASSIGNMENTS.length; index += 1) {
+      const selector = ASSIGNMENTS[index].selector;
       const hits = await step('locate_field', STEP_MS,
         () => H.cdp('DOM.querySelectorAll', { nodeId: rootId, selector }));
       if (!hits || !Array.isArray(hits.nodeIds) || hits.nodeIds.length !== 1) fail('locate_field');
       const resolved = await step('locate_field', STEP_MS,
         () => H.cdp('DOM.resolveNode', { nodeId: hits.nodeIds[0] }));
       const objectId = resolved && resolved.object && resolved.object.objectId;
-      if (!objectId) fail('locate_field');
-      targets.push(objectId);
+      if (!objectId || !Array.isArray(TYPES[index])) fail('locate_field');
+      targets.push({ objectId, types: TYPES[index], selector });
     }
-
     // One declaration, run against one object at a time, answering with
     // one small integer: 0 it is the field this entry was written for,
     // 1 it is not, 2 it is a field only a human can satisfy. It must be
@@ -1103,24 +2004,31 @@ _BROWSER_SCRIPT = Template(
     // Armed, the field is additionally focused and cleared and has to end
     // up that way; unarmed, only the shape is judged, because focus can
     // only ever belong to one field and every field is armed in its turn.
-    const CHECK = 'function (types, arm) {' +
+    const CHECK = 'function (types, selector, arm) {' +
       'const el = this;' +
       'if (!el || el.nodeType !== 1 || el.tagName !== "INPUT" || !el.isConnected) return 1;' +
+      'if (document.querySelectorAll(selector).length !== 1 || document.querySelector(selector) !== el) return 1;' +
       'if (el.disabled || el.readOnly) return 1;' +
       'const type = (el.getAttribute("type") || "text").toLowerCase();' +
       'if (!types.includes(type)) return 1;' +
       'const box = el.getBoundingClientRect();' +
       'if (box.width <= 0 || box.height <= 0) return 1;' +
       'const style = getComputedStyle(el);' +
-      'if (style.visibility === "hidden" || style.display === "none") return 1;' +
-      'if (Number(style.opacity) === 0) return 1;' +
-      // A "webauthn" token in autocomplete is the page asking the browser
-      // for conditional passkey mediation on this very field. Whatever is
-      // typed there, the ceremony that follows is a platform-authenticator
-      // sheet -- Touch ID, a security key -- that only the human at this
-      // Mac can answer, and that this harness deliberately cannot drive.
-      // Refusing here is free; typing first would spend the whole
-      // deadline and still log nobody in.
+      'let visible = style.visibility !== "hidden" && style.display !== "none" && Number(style.opacity) !== 0;' +
+      'if (typeof el.checkVisibility === "function") {' +
+        'try { visible = el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true, contentVisibilityAuto: true }); } catch { visible = false; }' +
+      '}' +
+      'if (!visible) return 1;' +
+      'const left = Math.max(0, box.left); const top = Math.max(0, box.top);' +
+      'const right = Math.min(window.innerWidth, box.right); const bottom = Math.min(window.innerHeight, box.bottom);' +
+      'if (right <= left || bottom <= top) return 1;' +
+      'const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);' +
+      'let composed = hit === el || el.contains(hit);' +
+      'for (let current = el; !composed; ) {' +
+        'const root = current.getRootNode(); if (!(root instanceof ShadowRoot)) break;' +
+        'current = root.host; composed = current === hit;' +
+      '}' +
+      'if (!composed) return 1;' +
       'const hint = (el.getAttribute("autocomplete") || "").toLowerCase();' +
       'if (hint.trim().split(/\\s+/).indexOf("webauthn") >= 0) return 2;' +
       'if (!arm) return 0;' +
@@ -1128,18 +2036,18 @@ _BROWSER_SCRIPT = Template(
       'if (el.value !== "") { el.value = ""; el.dispatchEvent(new Event("input", { bubbles: true })); }' +
       'return document.activeElement === el && el.value === "" ? 0 : 1;' +
     '}';
-    const check = async (objectId, arm) => {
+    const check = async (target, arm) => {
       const done = await step('focus', STEP_MS, () => H.cdp('Runtime.callFunctionOn', {
-        objectId,
+        objectId: target.objectId,
         functionDeclaration: CHECK,
-        arguments: [{ value: TYPES }, { value: arm }],
+        arguments: [{ value: target.types }, { value: target.selector }, { value: arm }],
         returnByValue: true,
       }));
       if (!done || done.exceptionDetails || !done.result) return 1;
       return done.result.value === 0 || done.result.value === 2 ? done.result.value : 1;
     };
-    for (const objectId of targets) {
-      const verdict = await check(objectId, false);
+    for (const target of targets) {
+      const verdict = await check(target, false);
       if (verdict === 2) fail('handoff_passkey');
       if (verdict !== 0) fail('locate_field');
     }
@@ -1173,10 +2081,39 @@ _BROWSER_SCRIPT = Template(
     // reader would find nothing to open. A handoff that carried nothing
     // is the sink's own failure, not a stage of the fill, so it is thrown
     // unnamed on purpose.
-    if (!fs) throw new Error('no handoff');
-    const secret = fs.readFileSync(FIFO, 'utf8');
+    if (!fs || !workerAlive()) throw new Refusal('sink_failed');
+    const handoffFd = fs.openSync(FIFO, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const chunks = [];
+    const chunk = Buffer.alloc(4096);
+    let total = 0;
+    try {
+      while (workerAlive()) {
+        try {
+          const count = fs.readSync(handoffFd, chunk, 0, chunk.length, null);
+          if (count > 0) {
+            total += count;
+            if (total > 65536) throw new Error('oversized handoff');
+            chunks.push(Buffer.from(chunk.subarray(0, count)));
+          } else if (total > 0) {
+            break;
+          }
+        } catch (error) {
+          if (!error || (error.code !== 'EAGAIN' && error.code !== 'EWOULDBLOCK')) throw error;
+        }
+        Atomics.wait(sleepCell, 0, 0, 10);
+      }
+    } finally {
+      fs.closeSync(handoffFd);
+    }
+    if (!workerAlive() || total === 0) throw new Refusal('sink_failed');
+    const rawValues = Buffer.concat(chunks, total).toString('utf8');
     try { fs.unlinkSync(FIFO); } catch { /* the worker's own cleanup won the race */ }
-    if (!secret) throw new Error('empty handoff');
+    let values = null;
+    try { values = JSON.parse(rawValues); } catch { throw new Error('bad handoff'); }
+    if (!Array.isArray(values) || values.length !== targets.length ||
+        values.some((value) => typeof value !== 'string' || value.length === 0)) {
+      throw new Error('bad handoff');
+    }
 
     // That read is the one wait whose length is somebody else's: a Gmail
     // code takes as long as the mailbox takes. The budget for the work
@@ -1209,109 +2146,129 @@ _BROWSER_SCRIPT = Template(
     const LANDED = 'function (expected) {'
       + 'return this.isConnected && document.activeElement === this && this.value === expected;'
     + '}';
-    for (const objectId of targets) {
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index];
+      const value = values[index];
       if (await docKey('origin') !== opened) fail('origin');
-      const verdict = await check(objectId, true);
+      const verdict = await check(target, true);
       if (verdict === 2) fail('handoff_passkey');
       if (verdict !== 0) fail('focus');
-      await step('type_verify', STEP_MS, () => H.cdp('Input.insertText', { text: secret }));
+      acted = 'yes';
+      await step('type_verify', STEP_MS, () => H.cdp('Input.insertText', { text: value }));
       const landed = await step('type_verify', STEP_MS, () => H.cdp('Runtime.callFunctionOn', {
-        objectId,
+        objectId: target.objectId,
         functionDeclaration: LANDED,
-        arguments: [{ value: secret }],
+        arguments: [{ value }],
         returnByValue: true,
       }));
       if (!landed || landed.exceptionDetails || !landed.result || landed.result.value !== true) fail('type_verify');
     }
     if (await docKey('origin') !== opened) fail('origin');
-    process.exit(0);
+    report('filled');
+    finish(0);
   } catch (error) {
-    if (error instanceof Refusal) report(error.stage);
-    process.exit(1);
+    report('failed', error instanceof Refusal ? error.stage : 'sink_failed');
+    finish(1);
   }
 })();
 """
 )
 
 
-def _browser_script(job: Mapping[str, object], fifo: str, stage: str) -> str:
-    """The whole browser side of one fill, as one script for one child.
-
-    Dispatch only: `_validate_job` has already confirmed
-    ``kind``/``space``/``origins``/``fields``.
-    """
+def _browser_script(job: Mapping[str, object], fifo: str, result: str, alive: str) -> str:
+    assignments = job["assignments"]
+    if not isinstance(assignments, list):
+        raise _WorkerError("bad_job")
+    types = [
+        list(_INPUT_TYPES[str(assignment["role"])])
+        for assignment in assignments
+        if isinstance(assignment, Mapping)
+    ]
     return _BROWSER_SCRIPT.substitute(
-        space=json.dumps(job["space"]),
-        origins=json.dumps(list(job["origins"])),
-        fields=json.dumps(list(job["fields"])),
-        types=json.dumps(list(_INPUT_TYPES[str(job["kind"])])),
+        target=json.dumps(job["target"]),
+        assignments=json.dumps(assignments),
+        origins=json.dumps(job["origins"]),
+        types=json.dumps(types),
         toolkit=json.dumps(_EGO_TOOLKIT_PATH.as_uri()),
         fifo=json.dumps(fifo),
-        stage=json.dumps(stage),
+        alive=json.dumps(alive),
+        result=json.dumps(result),
+        operation_id=json.dumps(job["operation_id"]),
         step_ms=_STEP_DEADLINE_MS,
         arm_ms=_ARM_DEADLINE_MS,
         budget_ms=_SCRIPT_BUDGET_MS,
     )
-
-
 @dataclass(slots=True)
 class _Handoff:
-    """The writing half of one FIFO, and whatever went wrong in it.
+    """Coordinate one FIFO without resolving policy work on a writer thread.
 
-    The value is resolved *inside* the thread, once a reader is on the
-    other end, so nothing computes a one-time code for a fill the
-    browser side is going to refuse -- and nothing computes one seconds
-    before it is typed. `failure` is how a resolver's own refusal
-    (a mailbox that does not match, a code that never arrived) reaches
-    the main thread, which would otherwise see only an empty handoff and
-    report the sink.
+    Direct callers keep the old thread-local mode for simple transport
+    tests. The production sink sets defer_resolution so the writer thread
+    only opens the FIFO; the worker's main thread performs Gmail matching
+    and therefore owns the signal-based regex deadline.
     """
 
     resolve: _Resolver
+    defer_resolution: bool = False
     failure: _WorkerError | None = None
+    ready: threading.Event = field(default_factory=threading.Event)
+    provided: threading.Event = field(default_factory=threading.Event)
+    handle: int | None = None
+    payload: bytes | None = None
+    aborted: bool = False
 
     def __call__(self, fifo: str) -> None:
-        """Write the value into `fifo` once, then close it.
-
-        Opening a FIFO for writing blocks until a reader opens the other
-        end, so this cannot run ahead of the child: by the time the write
-        happens, the process on the other side is the Node reader that was
-        just spawned. The value is far smaller than ``PIPE_BUF``, so the
-        write is atomic and cannot block once that reader exists, and
-        closing is what gives the reader its EOF.
-        """
+        """Open the FIFO and write one value, or wait for main-thread data."""
         try:
             handle = os.open(fifo, os.O_WRONLY)
         except OSError:
             return
+        self.handle = handle
         try:
-            try:
-                payload = self.resolve().encode()
-            except _WorkerError as exc:
-                self.failure = exc
-                return
-            except Exception:  # noqa: BLE001 - a resolver may only ever fail as a stage
-                self.failure = _WorkerError("sink_failed")
-                return
+            if self.defer_resolution:
+                self.ready.set()
+                self.provided.wait()
+                payload = self.payload
+                if self.aborted or payload is None:
+                    return
+            else:
+                try:
+                    payload = json.dumps(self.resolve(), separators=(",", ":")).encode()
+                except _WorkerError as exc:
+                    self.failure = exc
+                    return
+                except Exception:  # noqa: BLE001 - fixed stage boundary
+                    self.failure = _WorkerError("sink_failed")
+                    return
             while payload:
                 payload = payload[os.write(handle, payload) :]
         except OSError:
             pass
         finally:
-            os.close(handle)
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+            self.handle = None
+
+    def provide(self, value: list[str] | None) -> None:
+        """Release a deferred writer with values or an intentional EOF."""
+        if value is not None:
+            self.payload = json.dumps(value, separators=(",", ":")).encode()
+        self.provided.set()
+
+    def abort(self) -> None:
+        """Wake a deferred writer without letting it write a value."""
+        self.aborted = True
+        self.provided.set()
 
 
-def _release(fifo: str, writer: threading.Thread) -> None:
-    """Unblock and reap a handoff whose reader never came.
-
-    If the child died, was refused, or never got as far as reading, the
-    writer thread is still blocked in `os.open` waiting for a reader that
-    will never arrive. Opening the read end here is what releases it; the
-    bytes it then writes go into a pipe this function immediately closes,
-    so they are discarded unread rather than left in a live thread.
-    """
+def _release(fifo: str, writer: threading.Thread, handoff: _Handoff | None = None) -> None:
+    """Unblock and reap a handoff whose reader never came."""
+    if handoff is not None:
+        handoff.abort()
     unblock = -1
-    if writer.is_alive():
+    if writer.is_alive() and (handoff is None or handoff.handle is None):
         try:
             unblock = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
         except OSError:
@@ -1324,34 +2281,35 @@ def _release(fifo: str, writer: threading.Thread) -> None:
     except OSError:
         pass
 
+_ActiveProcess = subprocess.Popen[bytes] | subprocess.Popen[str]
+_ACTIVE_EGO_PROCESS: _ActiveProcess | None = None
+_ACTIVE_GWS_PROCESS: _ActiveProcess | None = None
+_PROVIDER_STAGES = frozenset(
+    {
+        "bad_job", "not_authorized", "secret_missing", "bad_totp_secret", "unbounded_match",
+        "gmail_unavailable", "messages_unavailable", "sink_unavailable",
+    }
+)
 
-def _read_stage(path: str) -> str | None:
-    """The stage the browser child named, if it named one this side knows.
 
-    The whole redaction argument for this channel lives in these three
-    lines: whatever the file holds is compared against `_SINK_STAGES`,
-    and anything else -- a longer token, a page's text, a Node stack
-    trace, an empty file, no file at all -- becomes `None`. The child can
-    therefore only ever select one of this module's own compiled-in
-    keywords, never contribute a string of its own.
-    """
+@contextmanager
+def _defer_termination() -> Iterator[None]:
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
     try:
-        with open(path, "rb") as stream:
-            token = stream.read(_MAX_STAGE_BYTES + 1).decode("ascii", errors="replace")
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def _kill_process_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
     except OSError:
-        return None
-    return token if token in _SINK_STAGES else None
+        pass
 
 
 def _kill_child(process: subprocess.Popen[str]) -> None:
-    """SIGKILL a wedged browser child, then reap it.
-
-    The child only, never a group: this process shares the broker's
-    session, and the broker's ``killpg`` is the one thing entitled to
-    take the whole tree down. Signalling that group from inside it would
-    make this process a second owner of a tree it is itself part of.
-    """
-    process.kill()
+    _kill_process_group(process.pid)
     if process.stdin is not None and not process.stdin.closed:
         try:
             process.stdin.close()
@@ -1360,61 +2318,65 @@ def _kill_child(process: subprocess.Popen[str]) -> None:
     try:
         process.wait(timeout=_REAP_TIMEOUT_S)
     except subprocess.TimeoutExpired:
+        return
+
+
+def _kill_and_reap_active(process: _ActiveProcess) -> None:
+    _kill_process_group(process.pid)
+    try:
+        process.wait()
+    except OSError:
         pass
 
 
+def _terminate_worker(_signum: int, _frame: object) -> None:
+    for process in (_ACTIVE_GWS_PROCESS, _ACTIVE_EGO_PROCESS):
+        if process is not None:
+            _kill_and_reap_active(process)
+    os._exit(143)
+
 @dataclass(frozen=True, slots=True)
 class _EgoBrowser:
-    """The ``ego-browser`` CLI, as one callable collaborator.
-
-    Hands one value to one child across a one-use FIFO. ego's ``nodejs``
-    runtime does not inherit custom environment variables from the
-    process that invokes it, so the environment is not a channel that
-    exists here at all. The FIFO is: the script is handed nothing but its
-    path, the bytes never reach a regular file, and the private 0700
-    directory holding it -- named by `tempfile.mkdtemp`, so unguessable
-    and unshared -- is gone before the call returns either way.
-
-    Alongside it, in the same private directory, one 0600 file the child
-    may write one keyword into: ego collapses every nonzero script exit
-    to 1, so a browser-side refusal has no other way to say *which* stage
-    refused, and a fill that fails without saying where is a fill nobody
-    can act on. `_read_stage` is what keeps that channel to a keyword.
-    """
-
     binary: Path = _EGO_BROWSER_BIN
     timeout: float = _BROWSER_TIMEOUT_S
 
     def __call__(self, make_script: Callable[[str, str], str], resolve: _Resolver) -> None:
         directory = tempfile.mkdtemp(prefix="macos-harness-cred-")
         fifo = os.path.join(directory, _FIFO_NAME)
-        stage_path = os.path.join(directory, _STAGE_NAME)
-        handoff = _Handoff(resolve)
+        alive = os.path.join(directory, _ALIVE_NAME)
+        alive_handle = -1
+        def cancel_alive() -> None:
+            nonlocal alive_handle
+            if alive_handle >= 0:
+                os.close(alive_handle)
+                alive_handle = -1
+        handoff = _Handoff(resolve, defer_resolution=True)
+        writer = threading.Thread(target=handoff, args=(fifo,), daemon=True)
         try:
             os.mkfifo(fifo, 0o600)
-            os.close(os.open(stage_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600))
-            writer = threading.Thread(target=handoff, args=(fifo,), daemon=True)
+            os.mkfifo(alive, 0o600)
+            alive_handle = os.open(
+                alive,
+                os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
             writer.start()
             spawn_error: _WorkerError | None = None
             try:
-                self._spawn(make_script(fifo, stage_path), stage_path)
+                self._spawn(make_script(fifo, alive), handoff, cancel_alive)
             except _WorkerError as exc:
                 spawn_error = exc
             finally:
-                _release(fifo, writer)
-            # A resolver that refused is the real reason the child had
-            # nothing to read, and it names its own stage; the sink can
-            # only report that the handoff was empty. So the resolver's
-            # account wins whenever there is one.
+                _release(fifo, writer, handoff)
             if handoff.failure is not None:
                 raise handoff.failure
             if spawn_error is not None:
                 raise spawn_error
         except OSError as exc:
-            raise _WorkerError("sink_failed") from exc
+            raise _WorkerError("sink_unavailable") from exc
         finally:
+            cancel_alive()
             try:
-                os.unlink(stage_path)
+                os.unlink(alive)
             except OSError:
                 pass
             try:
@@ -1422,44 +2384,61 @@ class _EgoBrowser:
             except OSError:
                 pass
 
-    def _spawn(self, script: str, stage_path: str) -> None:
-        """Run one script in one ego-browser child, deaf and mute.
-
-        ``stdout``/``stderr`` go to ``/dev/null`` at the OS level rather
-        than into a pipe, so there is no buffer in *this* process for the
-        child's output -- an ego log line, a page's console noise, a Node
-        stack trace quoting the value it was inserting -- to land in.
-
-        No session of its own: the broker put this worker in one, and
-        that single group is what the broker SIGKILLs. A nested group
-        here would be a second owner of the same tree. The ceiling below
-        is this process finishing first, not a second owner -- it kills
-        the child it started and refuses the fill.
-
-        A child that exited nonzero is asked which stage refused. A child
-        this process had to kill is not: it never reached its own catch,
-        so whatever is in that file belongs to no completed stage.
-        """
+    def _spawn(self, script: str, handoff: _Handoff, cancel_alive: Callable[[], None]) -> None:
+        global _ACTIVE_EGO_PROCESS
+        _trusted_executable(self.binary, stage="sink_unavailable")
         try:
-            process = subprocess.Popen(
-                [str(self.binary), "nodejs"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
+            with _defer_termination():
+                process = subprocess.Popen(
+                    [str(self.binary), "nodejs"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=_child_env(),
+                    start_new_session=True,
+                )
+                _ACTIVE_EGO_PROCESS = process
         except OSError as exc:
-            raise _WorkerError("sink_failed") from exc
+            raise _WorkerError("sink_unavailable") from exc
         try:
-            process.communicate(input=script, timeout=self.timeout)
-        except subprocess.TimeoutExpired:
+            if process.stdin is None:
+                cancel_alive()
+                _kill_child(process)
+                raise _WorkerError("sink_unavailable")
+            process.stdin.write(script)
+            process.stdin.close()
+            deadline = time.monotonic() + self.timeout
+            handed_off = False
+            while process.poll() is None:
+                if not handed_off and handoff.ready.wait(0.01):
+                    try:
+                        value = handoff.resolve()
+                    except _WorkerError as exc:
+                        handoff.failure = exc
+                        handoff.provide(None)
+                    except Exception:  # noqa: BLE001 - redaction boundary for injected providers
+                        handoff.failure = _WorkerError("sink_failed")
+                        handoff.provide(None)
+                    else:
+                        handoff.provide(value)
+                    handed_off = True
+                    deadline = time.monotonic() + self.timeout
+                elif time.monotonic() >= deadline:
+                    cancel_alive()
+                    _kill_child(process)
+                    raise _WorkerError("timeout_stage") from None
+                else:
+                    time.sleep(0.005)
+            if process.returncode != 0:
+                raise _WorkerError("browser_reported")
+        except BrokenPipeError:
+            cancel_alive()
             _kill_child(process)
-            raise _WorkerError("timeout_stage") from None
-        if process.returncode != 0:
-            raise _WorkerError(_read_stage(stage_path) or "sink_failed")
+            raise _WorkerError("sink_failed") from None
+        finally:
+            _ACTIVE_EGO_PROCESS = None
 
-
-# --- orchestration -------------------------------------------------------
 
 _GWS: _GwsRunner = _Gws()
 _FILL: _FillRunner = _EgoBrowser()
@@ -1469,71 +2448,158 @@ def execute(
     job: Mapping[str, object],
     *,
     run_gws: _GwsRunner = _GWS,
+    run_messages: _MessagesRunner = _MESSAGES,
     run_ego_browser: _FillRunner = _FILL,
     now: float | None = None,
 ) -> None:
-    """Fill `job`'s provider value into `job`'s fields.
-
-    The value is handed over as a *resolver*, not a string, and that is
-    the point rather than a style choice. `_hand_off` calls it at the
-    moment the browser child opens the FIFO, which is the moment every
-    preflight check has already passed -- so a TOTP code is generated
-    against the clock it will be typed under rather than against the one
-    the fill started under, and a fill that was going to be refused
-    never reads a mailbox or spends a code at all. A six-digit TOTP is
-    valid for a 30-second step; a browser preflight that took four
-    seconds used to eat an eighth of that window for nothing.
-
-    Raises `_WorkerError` on any failure; returns normally only once the
-    browser child reported every configured field actually holds it.
-    """
     kind = _validate_job(job)
-    if kind == "password":
-        # Popped now, and nothing deferred: a stored password does not go
-        # stale, and taking it here means an entry nobody enrolled is
-        # refused before a browser child is ever spawned.
-        stored = _take_secret(job.get("secret_env"))
-        resolve: _Resolver = lambda: stored  # noqa: E731
-    elif kind == "totp":
-        # The seed is taken now -- popping it before any child is spawned
-        # is what keeps it out of an inherited environment -- and only the
-        # code is computed late.
-        seed = _take_secret(job.get("secret_env"))
-        resolve = lambda: _totp_code(seed, now=now)  # noqa: E731
-    else:
-        # The authorization marker is likewise popped now, so the read
-        # itself is already authorized by the time it is deferred.
-        _authorize_gmail(job)
-        policy = _gmail_policy(job)
-        resolve = lambda: _gmail_code_for(policy, run_gws=run_gws, now=now)  # noqa: E731
-    run_ego_browser(lambda fifo, stage: _browser_script(job, fifo, stage), resolve)
+    policy = _gmail_policy(job) if kind == "gmail_login_otp" else None
+    messages_policy = _messages_policy(job) if kind == "messages_login_otp" else None
+    assignments = job.get("assignments")
+    if not isinstance(assignments, list):
+        raise _WorkerError("bad_job")
+
+    def resolve() -> list[str]:
+        bundle = _take_bundle(job)
+        if kind == "totp":
+            seed = bundle.get("seed")
+            if not isinstance(seed, str):
+                raise _WorkerError("not_authorized")
+            values = {"totp": _totp_code(seed, now=now)}
+        elif kind == "gmail_login_otp":
+            if policy is None:
+                raise _WorkerError("bad_job")
+            try:
+                if isinstance(run_gws, _Gws) and run_gws.binary in _GWS_PROFILE_BINS.values():
+                    with _pinned_gws_environment() as environment:
+                        selected = run_gws.with_environment(environment)
+                        code = _gmail_code_for(policy, run_gws=selected, now=now)
+                else:
+                    code = _gmail_code_for(policy, run_gws=run_gws, now=now)
+            except _WorkerError:
+                raise _WorkerError("gmail_unavailable") from None
+            values = {"login_otp": code}
+        elif kind == "messages_login_otp":
+            if messages_policy is None:
+                raise _WorkerError("bad_job")
+            try:
+                code = run_messages(messages_policy, now)
+            except Exception:  # noqa: BLE001 - redaction boundary for the local message source
+                raise _WorkerError("messages_unavailable") from None
+            values = {"login_otp": code}
+        elif kind == "password":
+            password = bundle.get("password")
+            if not isinstance(password, str):
+                raise _WorkerError("not_authorized")
+            values = {"current_password": password}
+        else:
+            username = bundle.get("username")
+            password = bundle.get("password")
+            if not isinstance(username, str) or not isinstance(password, str):
+                raise _WorkerError("not_authorized")
+            values = {"username": username, "current_password": password}
+        result: list[str] = []
+        for assignment in assignments:
+            if not isinstance(assignment, Mapping):
+                raise _WorkerError("bad_job")
+            role = assignment.get("role")
+            value = values.get(str(role))
+            if value is None:
+                raise _WorkerError("bad_job")
+            result.append(value)
+        return result
+
+    result_path = job.get("result_path")
+    if not isinstance(result_path, str):
+        raise _WorkerError("bad_job")
+    run_ego_browser(lambda fifo, alive: _browser_script(job, fifo, result_path, alive), resolve)
+
+
+def _validate_enrollment_request(raw: str) -> None:
+    try:
+        request = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise _WorkerError("bad_job") from exc
+    keys = {"version", "kind", "policy_digest", "policy_revision", "secret_version", "secret_env"}
+    if not isinstance(request, dict) or set(request) != keys or not _is_exact_version(request.get("version"), 1):
+        raise _WorkerError("bad_job")
+    kind = request.get("kind")
+    digest = request.get("policy_digest")
+    policy_revision = request.get("policy_revision")
+    secret_version = request.get("secret_version")
+    secret_env = request.get("secret_env")
+    if not isinstance(kind, str) or kind not in _KIND_ROLES or not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None:
+        raise _WorkerError("bad_job")
+    if not isinstance(secret_env, str) or _SECRET_ENV.fullmatch(secret_env) is None:
+        raise _WorkerError("bad_job")
+    for revision in (policy_revision, secret_version):
+        if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= _MAX_REVISION:
+            raise _WorkerError("bad_job")
+    raw_bundle = os.environ.pop(secret_env, None)
+    if not raw_bundle:
+        raise _WorkerError("not_authorized")
+    try:
+        bundle = json.loads(raw_bundle)
+    except json.JSONDecodeError as exc:
+        raise _WorkerError("not_authorized") from exc
+    if not isinstance(bundle, dict) or set(bundle) != {
+        "version", "policy_digest", "policy_revision", "secret_version", "values"
+    } or not _is_exact_version(bundle.get("version"), _VAULT_BUNDLE_VERSION):
+        raise _WorkerError("not_authorized")
+    old_digest = bundle.get("policy_digest")
+    old_policy = bundle.get("policy_revision")
+    old_secret = bundle.get("secret_version")
+    values = bundle.get("values")
+    if not isinstance(old_digest, str) or _DIGEST.fullmatch(old_digest) is None:
+        raise _WorkerError("not_authorized")
+    for revision in (old_policy, old_secret):
+        if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= _MAX_REVISION:
+            raise _WorkerError("not_authorized")
+    if not isinstance(values, dict) or not _is_exact_version(values.get("version"), _VALUES_VERSION):
+        raise _WorkerError("not_authorized")
+    allowed_value_keys = (
+        {"version", "password"},
+        {"version", "seed"},
+        {"version", "username", "password"},
+        {"version"},
+    )
+    if set(values) not in allowed_value_keys or any(
+        not isinstance(value, str) or not value
+        for key, value in values.items()
+        if key != "version"
+    ):
+        raise _WorkerError("not_authorized")
+    if (policy_revision, secret_version) <= (old_policy, old_secret):
+        raise _WorkerError("not_authorized")
 
 
 def main(*, run_gws: _GwsRunner = _GWS, run_ego_browser: _FillRunner = _FILL) -> int:
-    """Read one job from stdin, attempt the fill, report only an exit
-    code and, in the file the broker named, which stage refused.
-    Deliberately prints nothing on either stream in any outcome -- the
-    broker discards both anyway, but nothing this process might have seen
-    should depend on that.
-
-    A stage is a keyword out of `_STAGES`, so an operator learns where a
-    fill stopped without this process having to print one word about what
-    it saw there. Anything unclassified -- an exception this module never
-    raises on purpose -- names no stage, and the broker reports the
-    failure unnamed rather than guessing.
-    """
+    signal.signal(signal.SIGTERM, _terminate_worker)
     job: dict[str, object] | None = None
     try:
         job = _parse_job(_read_job())
         execute(job, run_gws=run_gws, run_ego_browser=run_ego_browser)
     except _WorkerError as exc:
         stage = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
-        _report_stage(job, stage)
+        if stage in _PROVIDER_STAGES:
+            _report_result(job, state="failed", acted="no", stage=stage)
         return _EXIT_FAILED
-    except Exception:  # noqa: BLE001 - the process boundary: report exit code only, never a message
+    except Exception:  # noqa: BLE001 - process boundary emits no exception text
+        return _EXIT_FAILED
+    return _EXIT_OK
+
+
+def enrollment_guard_main() -> int:
+    try:
+        _validate_enrollment_request(_read_job())
+    except (OSError, _WorkerError):
         return _EXIT_FAILED
     return _EXIT_OK
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--validate-enrollment"]:
+        sys.exit(enrollment_guard_main())
+    if sys.argv[1:]:
+        sys.exit(_EXIT_FAILED)
     sys.exit(main())

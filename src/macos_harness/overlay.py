@@ -8,8 +8,18 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, TextIO
+from collections.abc import Callable
+from typing import (
+    Literal,
+    NotRequired,
+    Protocol,
+    Self,
+    TextIO,
+    TypeAlias,
+    TypedDict,
+)
 
+from ._types import JSONObject, JSONValue
 from .pointer import (
     POINTER_HEIGHT,
     POINTER_HOTSPOT,
@@ -18,10 +28,44 @@ from .pointer import (
 )
 
 
+class _PositionCommand(TypedDict):
+    cmd: Literal["move", "show"]
+    x: float
+    y: float
+    duration: NotRequired[float]
+
+
+class _SimpleCommand(TypedDict):
+    cmd: Literal["hide", "click", "quit"]
+
+
+_OverlayCommand: TypeAlias = _PositionCommand | _SimpleCommand
+
+
+class _MainThreadController(Protocol):
+    def performSelectorOnMainThread_withObject_waitUntilDone_(
+        self, selector: str, value: object, wait: bool
+    ) -> object: ...
+
+
+class _WindowOrigin(Protocol):
+    x: float
+    y: float
+
+
+class _AnimationTimer(Protocol):
+    def invalidate(self) -> None: ...
+
+
 class LivePointerOverlay:
     """Send pointer updates to a disposable AppKit helper process."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        spawn: Callable[..., subprocess.Popen[str]] = subprocess.Popen,
+    ) -> None:
+        self._spawn = spawn
         self._process: subprocess.Popen[str] | None = None
         self._visible = True
         atexit.register(self.close)
@@ -72,7 +116,7 @@ class LivePointerOverlay:
                 pass
 
     def _start(self) -> subprocess.Popen[str]:
-        process = subprocess.Popen(
+        process = self._spawn(
             [sys.executable, "-m", "macos_harness.overlay", "--helper"],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
@@ -83,7 +127,7 @@ class LivePointerOverlay:
         self._process = process
         return process
 
-    def _send(self, payload: dict[str, Any], *, start: bool = True) -> None:
+    def _send(self, payload: _OverlayCommand, *, start: bool = True) -> None:
         process = self._process
         if process is None or process.poll() is not None:
             if not start:
@@ -105,10 +149,10 @@ class LivePointerOverlay:
             retry.stdin.flush()
 
 
-def _read_commands(stream: TextIO, controller: Any) -> None:
+def _read_commands(stream: TextIO, controller: _MainThreadController) -> None:
     for line in stream:
         try:
-            command = json.loads(line)
+            command: JSONValue = json.loads(line)
         except (json.JSONDecodeError, TypeError):
             continue
         controller.performSelectorOnMainThread_withObject_waitUntilDone_(
@@ -130,7 +174,7 @@ def _run_helper() -> None:  # pragma: no cover - exercised by the live smoke tes
         def isOpaque(self) -> bool:
             return False
 
-        def drawRect_(self, rect: Any) -> None:
+        def drawRect_(self, rect: object) -> None:
             bounds = self.bounds()
             AppKit.NSColor.clearColor().set()
             AppKit.NSRectFill(bounds)
@@ -163,12 +207,14 @@ def _run_helper() -> None:  # pragma: no cover - exercised by the live smoke tes
             path.setLineWidth_(0.65)
             path.stroke()
 
-        def endPress_(self, sender: Any) -> None:
+        def endPress_(self, sender: object) -> None:
             self.pressed = False
             self.setNeedsDisplay_(True)
 
     class OverlayController(AppKit.NSObject):
-        def init(self) -> Any:
+        animation_timer: _AnimationTimer | None
+
+        def init(self) -> Self | None:
             controller = objc.super(OverlayController, self).init()
             if controller is None:
                 return None
@@ -209,7 +255,7 @@ def _run_helper() -> None:  # pragma: no cover - exercised by the live smoke tes
 
         @staticmethod
         @objc.python_method
-        def _origin(x: float, y: float) -> Any | None:
+        def _origin(x: float, y: float) -> _WindowOrigin | None:
             for screen in AppKit.NSScreen.screens():
                 display_id = int(screen.deviceDescription()["NSScreenNumber"])
                 cg_bounds = Quartz.CGDisplayBounds(display_id)
@@ -237,7 +283,7 @@ def _run_helper() -> None:  # pragma: no cover - exercised by the live smoke tes
                 self.animation_timer.invalidate()
                 self.animation_timer = None
 
-        def tick_(self, timer: Any) -> None:
+        def tick_(self, timer: object) -> None:
             elapsed = time.monotonic() - self.animation_started
             progress = min(1.0, elapsed / self.animation_duration)
             eased = 1.0 - (1.0 - progress) ** 3
@@ -253,7 +299,7 @@ def _run_helper() -> None:  # pragma: no cover - exercised by the live smoke tes
                 self._stop_animation()
 
         @objc.python_method
-        def _place(self, command: dict[str, Any], *, animate: bool) -> None:
+        def _place(self, command: _PositionCommand, *, animate: bool) -> None:
             origin = self._origin(float(command["x"]), float(command["y"]))
             if origin is None:
                 self._stop_animation()
@@ -277,10 +323,12 @@ def _run_helper() -> None:  # pragma: no cover - exercised by the live smoke tes
             self.panel.orderFrontRegardless()
             self.shown = True
 
-        def handleCommand_(self, command: dict[str, Any]) -> None:
+        def handleCommand_(self, command: JSONObject) -> None:
             action = command.get("cmd")
             if action in {"move", "show"}:
-                self._place(command, animate=action == "move")
+                self._place(  # type: ignore[arg-type]
+                    command, animate=action == "move"
+                )
             elif action == "hide":
                 self._stop_animation()
                 self.panel.orderOut_(None)

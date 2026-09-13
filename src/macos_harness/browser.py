@@ -8,25 +8,31 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from types import ModuleType
-from typing import Any
 
 
-def _approve_chrome_prompt(stop: threading.Event, timeout: float) -> None:
+def _approve_chrome_prompt(
+    stop: threading.Event,
+    timeout: float,
+    *,
+    application_services: ModuleType | None = None,
+) -> None:
     """Press Chrome's exact remote-debugging Allow button through system-wide AX."""
-    if platform.system() != "Darwin":
-        return
-    try:
-        import ApplicationServices as AS
-    except ImportError:  # pragma: no cover - macOS dependency failure
-        return
+    if application_services is None:
+        if platform.system() != "Darwin":
+            return
+        try:
+            import ApplicationServices as application_services
+        except ImportError:  # pragma: no cover - macOS dependency failure
+            return
 
     deadline = time.monotonic() + timeout
     while not stop.is_set() and time.monotonic() < deadline:
-        root = AS.AXUIElementCreateSystemWide()
+        root = application_services.AXUIElementCreateSystemWide()
         pressed = False
-        windows = AS.CGWindowListCopyWindowInfo(
-            AS.kCGWindowListOptionOnScreenOnly, AS.kCGNullWindowID
+        windows = application_services.CGWindowListCopyWindowInfo(
+            application_services.kCGWindowListOptionOnScreenOnly, application_services.kCGNullWindowID
         )
         for window in windows:
             if window.get("kCGWindowOwnerName") != "Google Chrome":
@@ -45,13 +51,13 @@ def _approve_chrome_prompt(stop: threading.Event, timeout: float) -> None:
                 for x in range(int(left + width - 16), int(left), -16)
             )
             for x, y in points:
-                error, element = AS.AXUIElementCopyElementAtPosition(root, x, y, None)
+                error, element = application_services.AXUIElementCopyElementAtPosition(root, x, y, None)
                 if error != 0 or element is None:
                     continue
-                role_error, role = AS.AXUIElementCopyAttributeValue(
+                role_error, role = application_services.AXUIElementCopyAttributeValue(
                     element, "AXRole", None
                 )
-                description_error, description = AS.AXUIElementCopyAttributeValue(
+                description_error, description = application_services.AXUIElementCopyAttributeValue(
                     element, "AXDescription", None
                 )
                 if (
@@ -60,7 +66,7 @@ def _approve_chrome_prompt(stop: threading.Event, timeout: float) -> None:
                     and str(role) == "AXButton"
                     and str(description) == "Allow"
                 ):
-                    AS.AXUIElementPerformAction(element, "AXPress")
+                    application_services.AXUIElementPerformAction(element, "AXPress")
                     pressed = True
                     break
             if pressed:
@@ -152,7 +158,7 @@ class BrowserHarness:
         self._helpers = helpers
         return self
 
-    def __getattr__(self, name: str) -> Any:
+    def __getattr__(self, name: str) -> Callable[..., object]:
         if name.startswith("_"):
             raise AttributeError(name)
         self.connect()

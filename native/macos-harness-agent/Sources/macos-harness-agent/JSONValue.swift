@@ -108,27 +108,23 @@ extension JSONValue {
     return array[index]
   }
 
-  /// The nearest plain Foundation representation of this value (`NSNull`,
-  /// `Bool`, `Double`, `String`, `[Any]`, `[String: Any]`), for handing to
-  /// Foundation JSON APIs or as a starting point for bridging toward an AX
-  /// setter that expects a plain value. One-directional by design: the
-  /// reverse conversion (`Any` -> `JSONValue`) is ambiguous for
-  /// `NSNumber`-boxed booleans, so callers producing a `JSONValue` from an
-  /// AX-derived `Any` should construct the matching case directly instead.
-  var foundationValue: Any {
+  /// The Core Foundation representation accepted by `AXUIElementSetAttributeValue`. This is a
+  /// one-way conversion at the Accessibility boundary; AX reads are narrowed directly into
+  /// `JSONValue` because `NSNumber` alone cannot distinguish a number from a boxed boolean.
+  var accessibilityValue: CFTypeRef {
     switch self {
     case .null:
-      return NSNull()
+      return kCFNull
     case .bool(let value):
-      return value
+      return NSNumber(value: value)
     case .number(let value):
-      return value
+      return NSNumber(value: value)
     case .string(let value):
-      return value
+      return value as CFString
     case .array(let value):
-      return value.map { $0.foundationValue }
+      return value.map(\.accessibilityValue) as CFArray
     case .object(let value):
-      return value.mapValues { $0.foundationValue }
+      return value.mapValues(\.accessibilityValue) as CFDictionary
     }
   }
 }

@@ -3,6 +3,73 @@
 All notable changes to macOS Harness are documented here. This project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Credential policy now uses manifest version 2, worker job version 3, exact
+  Ego space and tab identity, ordered typed steps, positive policy and secret
+  revisions, and one stable versioned vault bundle per ref.
+- `login_bundle` stores one username and password revision. The caller fills one
+  selected step, then owns submit and authentication proof.
+- Fill receipts use a broker-owned operation ID, `acted = no | yes | unknown`,
+  and a keyed opaque `bundle_revision` token that later steps must present. An
+  unknown result is not safe to replay.
+- Password, TOTP, and Gmail code entries accept one to four same-role field
+  assignments in one step.
+- The native agent embeds package version `0.5.0`, exposes it through `--version`
+  and `ping`, and ships as an ad-hoc-signed universal2 binary verified across
+  both slices.
+
+### Added
+- `messages_login_otp` adds an empty-bundle login-code provider for bounded,
+  policy-bound Messages rows. It supports text-null attributed-body decoding through
+  strict keyed and legacy typedstream envelopes.
+- `credential bind-browser --staged` binds a username-first imported login
+  after proving its visible first field, then publishes the standard two-step
+  login bundle. `--canonical-www` writes only the exact live `www` origin
+  with its effective port preserved.
+- `credential bind-browser --rebind` replaces a bound imported entry's
+  source-owned active policy after current browser proof, without changing its
+  catalog metadata or unrelated manifest refs.
+- `credential bind-browser --match-username-env` disambiguates imported
+  entries that share an origin by comparing the private source username against
+  a namespaced mem-secret value after exact browser proof.
+
+- `credential migration-plan` converts trusted manifest-v1 policy to version 2
+  without changing policy, vault, provider, or browser state.
+- `credential revoke` records a host-local monotonic revision floor before it
+  deletes the stable encrypted record. Replayed vault history remains refused,
+  and reenrollment requires a higher revision pair.
+- Ego `T.attachTarget({spaceId,spaceName,tabId})` selects and proves an existing
+  agent-owned task space and exact tab without creating or claiming either.
+- `T.verify`, `T.confirm`, and `T.assertAuthenticated` reject non-string probes
+  before page access or action.
+
+### Removed
+
+- Clipboard enrollment, `credential enroll-observed`, Gmail recovery windows,
+  recovery-code filling, name-only `--space`, and the public
+  `CredentialPolicyProposal` path.
+
+### Security
+- `messages_login_otp` opens the fixed Messages database only after exact browser
+  preflight, uses a bounded read-only snapshot, and returns one named regex capture
+  from an exact incoming handle and service policy. Database and archive failures
+  expose only `credential.fill_failed/messages_unavailable`.
+- Imported Apple binding registers its source-reader and vault-writer groups
+  under the worker's termination handler and gives them one shared deadline, so
+  a failed or cancelled bind cannot publish an active bundle later.
+
+- Secret resolution now occurs after browser preflight. Child environments omit
+  credential variables. Enrollment, revoke, and fill pin `sops` and `age` with
+  private hard links;
+  the worker pins the native GWS payload the same way. GWS output is capped at 1
+  MiB. Gmail failures expose no mailbox-matching stage. Lifecycle timeout and
+  interruption kill complete helper groups. Post-spawn fill failures become
+  `acted = unknown`. Worker termination kills and reaps nested GWS and Ego
+  leaders, while a private liveness FIFO stops remote Ego work.
+
 ## [0.5.0] - 2026-08-22
 
 ### Added
@@ -10,8 +77,9 @@ follows [Semantic Versioning](https://semver.org/).
 - A failed credential fill now says *where* it stopped.
   `credential.fill_failed` gained a stage suffix from a closed set --
   `/bad_job`, `/not_authorized`, `/secret_missing`, `/otp_fetch`,
-  `/sink`, `/locate_space`, `/origin`, `/locate_field`, `/focus`,
-  `/type_verify`, `/timeout_stage`, `/dialog_blocked` -- plus
+  `/gmail_authentication`, `/gmail_mailbox`, `/gmail_sender`, `/gmail_subject`,
+  `/gmail_age`, `/gmail_body`, `/sink`, `/locate_space`, `/origin`, `/locate_field`,
+  `/focus`, `/type_verify`, `/timeout_stage`, `/dialog_blocked` -- plus
   `credential.handoff_required/passkey` and
   `credential.unsupported_sink`. A stage name is a keyword chosen at
   author time, never a selector, origin, field value, or provider
@@ -20,16 +88,23 @@ follows [Semantic Versioning](https://semver.org/).
   because `mem-secret`, sops, or the shell can exit nonzero before the
   worker runs at all. An unnamed failure stays plain
   `credential.fill_failed`, which is what it is.
-- One entry may declare more than one field:
-  `field = ["#new", "#confirm"]`. The policy digest covers the whole
-  ordered list, so one enrollment authorizes exactly that set in exactly
-  that order, and one `fill-browser` call fills them in order inside one
-  bounded window on one document proven not to have changed between
-  them. A one-field entry keeps the digest it had before lists existed,
-  so no live credential needs re-enrolling, and `field = "x"` and
-  `field = ["x"]` agree. One value into several fields is the whole
-  feature: a form asking for two *different* secrets is two refs, each
-  authorized on its own.
+- `credential enroll-observed` validates nonsecret Gmail policy observations
+  and returns a proposal-only JSON object with `state = "policy_proposed"`,
+  `credential_ref`, normalized TOML, and `dry_run`. The command accepts a
+  bounded 16 KiB byte or text stream, refuses an existing ref, and never edits
+  the manifest or vault; `--dry-run` has the same behavior. The public
+  `CredentialPolicyProposal.to_json()` exposes the same state, ref, and TOML
+  fields, with no authorization marker or policy hash. Write the returned
+  stanza into the fixed manifest before running `credential enroll <ref>`.
+- One entry may declare up to four fields:
+  `field = ["#new", "#confirm"]`. Enrollment binds the whole ordered list, so
+  one enrollment authorizes exactly that set in exactly that order, and one
+  `fill-browser` call fills them in order inside one bounded window on one
+  document proven not to have changed between them. A one-field entry keeps
+  the binding it had before lists existed, so no live credential needs
+  re-enrolling, and `field = "x"` and `field = ["x"]` agree. One value into
+  several fields is the whole feature: a form asking for two *different*
+  secrets is two refs, each authorized on its own.
 - `credential fill-native <ref> --app <app>` and
   `CredentialBroker.fill_native` refuse, always, with
   `credential.unsupported_sink` and a message naming the two paths that
@@ -113,35 +188,32 @@ follows [Semantic Versioning](https://semver.org/).
   error, log, or return value.
 - `enroll <gmail-ref>` reads nothing at all: no prompt, no stdin, no
   clipboard -- `--clipboard` on a `gmail_otp` ref fails before anything is
-  spawned, with `credential.enroll_not_authored`. An emailed
-  code is read live and never stored, so that one command stores only the
-  nonsecret authorization for that exact policy. A Gmail fill then runs
-  under mem-secret with that authorization in its environment and compares
-  it against the digest of the policy it was handed before it opens the
-  mailbox, so editing the manifest alone cannot repoint a live code at a
-  different mailbox, sender, pattern, origin, or field -- the rebound
-  policy has no authorization until someone enrolls it again.
+  spawned, with `credential.enroll_not_authored`. An emailed code is read
+  live and never stored, so enrollment records only a nonsecret internal
+  authorization marker for that exact policy. The marker is not returned or
+  included in a proposal. A Gmail fill verifies that internal authorization
+  before it opens the mailbox, so editing the manifest alone cannot repoint a
+  live code at a different mailbox, sender, pattern, origin, or field -- the
+  rebound policy has no authorization until someone enrolls it again.
 - Credentials are declared once in
   `~/.config/macos-harness/credentials.toml` (`version = 1`,
   `[credentials.<ref>]`, `kind = "password" | "totp" | "gmail_otp"`,
-  `origins`, `field`); each kind's key set is closed, so an unknown or
-  misspelled key is rejected rather than half-honored. That path is fixed
-  and is the only policy any command reads. It is also checked for privacy
-  before it is parsed (regular non-symlink file, this uid, mode exactly
+  `origins`, and `field` as one selector or an ordered list of up to four);
+  Each kind has a closed key set, so an unknown or misspelled key is rejected
+  rather than half-honored. That path is fixed and is the only policy any
+  command reads. It is also checked for privacy before it is parsed
+  (regular non-symlink file, this uid, mode exactly
   0600, in a directory owned by the same uid and not group- or
   world-writable) and otherwise refused with
   `credential.manifest_untrusted`.
-- One policy digest owns one ref: a SHA-256 over the entry's canonical
-  full policy -- ref, `kind`, sorted `origins`, `field`, and, for
-  `gmail_otp`, its `mailbox`, `sender`, `subject_regex`, `body_regex`, and
-  `max_age_seconds`. A password or TOTP secret is stored under a vault
-  name derived from that whole digest and a Gmail authorization is derived
-  from the same digest, so one enrollment authorizes exactly one source
-  and one destination and no manifest can name, borrow, or rebind
-  another's. Changing any of those fields derives a digest with nothing
-  enrolled behind it, so the fill fails instead of sending an old secret to
-  a new origin or field, or reading a code from an unauthorized mailbox --
-  re-enroll after any edit. Only reordering `origins` is free.
+- One internal policy binding owns one ref: it covers the entry's full
+  policy -- ref, `kind`, sorted `origins`, the ordered `field` selectors,
+  and, for `gmail_otp`, its mailbox, sender, patterns, profile, and age
+  bounds. A password or TOTP secret is stored under a name derived from that
+  policy, while Gmail enrollment stores only a nonsecret authorization marker.
+  The marker stays internal and never appears in proposals, receipts, errors,
+  logs, or return values. Changing any bound field leaves the edited policy
+  unauthorized until it is enrolled again; only reordering `origins` is free.
 - The manifest, `mem-secret` (at its pinned absolute path
   `~/.local/bin/mem-secret`, never resolved through `PATH`), and the
   browser toolkit are all located from the account's own home directory in

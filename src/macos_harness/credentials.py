@@ -1,110 +1,48 @@
-"""Nonsecret credential policy and the broker that fills from it.
+"""Versioned credential policy and the broker that launches one isolated fill.
 
-Two objects live here, and neither one ever holds a secret value.
+This module never reads a credential value. It validates the fixed owner-only
+manifest, binds each ref to a policy digest and one stable per-ref vault name,
+and sends a closed job-v3 object to the isolated worker through stdin.
 
-`CredentialManifest` parses one fixed policy file,
-`<home>/.config/macos-harness/credentials.toml`, where `<home>` is this
-uid's own entry in the password database rather than `HOME` -- an
-inherited or edited `HOME` would otherwise move both the policy this
-process trusts and the vault binary it launches. That file holds strictly
-validated, entirely nonsecret rules saying *where* a value comes from --
-a password or TOTP seed the shared mem-secret vault holds, or the shape
-of a Gmail message carrying a one-time code -- and never the value
-itself. There is no path parameter anywhere in this module, so no caller
-can point the harness at a manifest of its own, and the fixed one is read
-only when it is a regular, non-symlink, mode-0600 file owned by this uid
-inside a directory no one else can write. Every entry is validated
-eagerly, so a malformed manifest fails once, at the boundary, instead of
-half-way through a login.
+Manifest version 2 supports password, TOTP, login-bundle, and routine Gmail or
+Messages login-code entries. Policy and secret revisions are positive and part of the
+digest. Enrollment replaces one closed vault bundle under an owner-only lock.
+A later step in a multi-step login must present the opaque bundle-revision token
+returned by the first step.
 
-Every entry has one identity: the SHA-256 digest of its whole canonical
-policy -- ref, kind, sorted origins, the ordered field selectors, and,
-for a Gmail entry, its mailbox, sender, patterns, and age bound. Both
-vault names this module can ask mem-secret for are derived from that
-digest, so a manifest edit alone rebinds nothing: change any source or
-any destination and the entry names a different vault key, which stays
-empty until a human runs `credential enroll` for the edited policy.
+A browser target is the exact existing Ego space ID, opaque corroborating name,
+and tab ID. The broker does not create, claim, lease, hand off, rename, or close
+browser state. It creates one private result file, launches mem-secret and the
+worker under a reconstructed environment, and reports only a fixed error code,
+operation ID, and `acted = no | yes | unknown` for fill attempts.
 
-An entry may declare more than one field, because a confirmation or
-reset form asks for the same new value twice. The digest covers that
-whole ordered list, so one enrollment authorizes exactly that set in
-exactly that order and nothing else, and one `fill_browser` call fills
-them all inside one bounded window on one proven document. A one-field
-entry keeps the digest it had before lists existed, so this costs no
-re-enrollment.
-
-For a password or TOTP seed that derived name is the secret's own vault
-key. A Gmail entry stores no secret -- its value exists only in an email
-that already arrived -- so its derived name holds a nonsecret
-*authorization marker*: the policy digest itself, written by `credential
-enroll` and injected back into the worker, which refuses to read a single
-message unless the injected marker matches the digest in its job. Editing
-the manifest to aim a live Gmail code at another origin, field, or
-mailbox therefore fails in the worker instead of being filled.
-
-`CredentialBroker.fill_browser` turns one request into exactly one
-short-lived worker subprocess and nothing else. Every kind runs as
-`mem-secret run <DERIVED NAME> -- <python> -I <worker script>`, so what
-mem-secret injects -- a secret for a vault entry, an authorization marker
-for a Gmail one -- reaches only that child's environment: this process
-never reads it, never stores it, and has no code path that could. Every
-element of that command is an absolute, resolved path, and the
-interpreter runs isolated (`-I`), so neither `PATH`, `PYTHONPATH`, nor
-the working directory can decide what executes inside the process that
-just received it.
-
-The nonsecret job -- one compact JSON object of already-validated policy
-plus the caller's taskspace -- goes to the child on stdin, so no policy
-value, and certainly no secret, is ever visible in `argv`; the only
-manifest-derived string in `argv` is the derived environment variable
-*name* mem-secret needs in order to scope its injection.
-
-The broker bounds a fill by kind, since a vault fill waits on no provider
-and a Gmail fill waits for mail, and it owns the whole tree it started:
-on timeout the worker's session is killed as a group, so nothing that was
-handed an injected value outlives its deadline.
-
-The worker's stdout and stderr are attached to `/dev/null`, so provider
-prose (a browser error, an email body, a mem-secret diagnostic) cannot be
-read back into this process even by accident. What reaches this process
-instead is the worker's exit status, and the closed `_EXIT_CODES` table
-turns it into one of the fixed codes in `_Code` -- including which
-*stage* refused, since a stage name is a closed-set author-time constant
-rather than anything the run observed. What a caller gets back is fixed
-vocabulary and nothing else: a five-field `CredentialReceipt`, or a
-`CredentialError` whose message comes from the table in this module. No
-manifest entry body, secret, one-time code, email body, provider output,
-taskspace name, or caller-supplied prose ever reaches a return value, an
-exception, `argv`, or this process's own stdout or stderr.
-
-The browser is the only sink. `fill_native` exists to refuse in that
-same fixed vocabulary -- `credential.unsupported_sink`, naming the
-system AutoFill sheet and a human handoff -- because a native text field
-offers none of the checks the browser path is built on.
-
-None of this defends against a hostile process running as this same user:
-such a process can already invoke `mem-secret` and `gws` itself, which is
-the authorization the user granted when they installed them. What it does
-defend is policy drift -- a mistaken or injected edit pointing an
-enrolled credential at a new origin, field, or mailbox without a human
-authorizing that new policy under a new key.
+Runtime accepts only manifest v2. The separate migration planner reads trusted
+v1 policy and returns v2 TOML without changing the manifest, vault, provider, or
+browser. Removing a manifest entry does not delete its stable vault record;
+call the explicit revoke command before removing a ref.
 """
 
 from __future__ import annotations
 
 import errno
+import fcntl
 import hashlib
+import hmac
 import json
 import os
 import pwd
 import re
+import secrets
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
-from collections.abc import Mapping
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -119,7 +57,9 @@ __all__ = [
     "CredentialEnrollment",
     "CredentialError",
     "CredentialManifest",
+    "CredentialMigrationPlan",
     "CredentialReceipt",
+    "CredentialTarget",
 ]
 
 #: This account's home directory, straight from the password database.
@@ -131,6 +71,11 @@ _HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 #: The only manifest this release reads. Nothing takes a path argument,
 #: so this is the whole answer to "which policy is in force".
 DEFAULT_CREDENTIAL_MANIFEST = _HOME / ".config" / "macos-harness" / "credentials.toml"
+_STATE_PATH = _HOME / ".config" / "macos-harness" / "credential-state.json"
+_STATE_LOCK_PATH = _HOME / ".config" / "macos-harness" / "credential-state.lock"
+_STATE_VERSION = 1
+_STATE_MAX_BYTES = 64 * 1024
+_STATE_MAX_REFS = 4096
 
 #: The manifest is opened without following a final symlink, and without
 #: blocking on a fifo standing in for it -- `_require_trusted` then
@@ -139,16 +84,14 @@ _MANIFEST_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _MANIFEST_MODE = 0o600
 _FOREIGN_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
-#: The only manifest `version` this release accepts. A newer manifest is
-#: rejected rather than partially understood.
-_MANIFEST_VERSION = 1
-
-#: The `version` stamped into every job handed to the worker, so the pair
-#: can disagree in a later release without either side guessing. Bumped
-#: to 2 when the job's single `field` became an ordered `fields` list: a
-#: worker that still expects 1 refuses rather than filling the first
-#: selector and silently skipping the rest.
-_JOB_VERSION = 2
+#: Runtime policy, worker job, target, result, and vault formats are strict.
+#: Older policy is inspectable only through the migration planner.
+_MANIFEST_VERSION = 2
+_JOB_VERSION = 3
+_TARGET_VERSION = 1
+_RESULT_VERSION = 1
+_VAULT_BUNDLE_VERSION = 1
+_VALUES_VERSION = 1
 
 #: Both halves of the fill command are absolute and resolved, and the
 #: interpreter is isolated (`-I` implies `-E` and `-s`, and keeps the
@@ -156,6 +99,7 @@ _JOB_VERSION = 2
 #: value into that child, no caller-controlled `PATH`, `PYTHONPATH`, or
 #: working directory gets a say in what runs there.
 _MEM_SECRET = str(_HOME / ".local" / "bin" / "mem-secret")
+_BREW_BIN_DIRECTORIES = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
 _WORKER = (
     sys.executable,
     "-I",
@@ -198,133 +142,122 @@ _WORKER = (
 _CHILD_ENV: Mapping[str, str] = MappingProxyType(
     {
         "HOME": str(_HOME),
-        "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
         "LANG": "en_US.UTF-8",
     }
 )
-
-#: Every vault name is derived from policy, never authored: 128 bits of
-#: the entry's policy digest, far past collision reach and unforgeable
-#: from a manifest edit alone. The two families cannot collide, because a
-#: secret name continues with a hex digit where an authorization name
-#: continues with `AUTH_`.
+#: One stable per-ref vault name. The encrypted record itself binds policy,
+#: revisions, kind, and values, so a reverted manifest cannot recover an old key.
 _ENV_PREFIX = "MACOS_HARNESS_CRED_"
-_AUTH_ENV_PREFIX = "MACOS_HARNESS_CRED_AUTH_"
 _ENV_DIGEST_LENGTH = 32
 
-#: A backstop per kind, not the worker's own deadline: the worker bounds
-#: each of its own steps well under these. A vault fill waits on no
-#: provider at all; a Gmail fill waits for a message to show up. Blowing
-#: either bound is a `credential.timeout`, and the whole worker session
-#: is SIGKILLed as one process group -- see `_run_worker`.
 _VAULT_TIMEOUT_SECONDS = 45.0
 _GMAIL_TIMEOUT_SECONDS = 120.0
-
-#: How long to wait for a SIGKILLed worker session to be reaped.
+_MESSAGES_TIMEOUT_SECONDS = _GMAIL_TIMEOUT_SECONDS
 _REAP_TIMEOUT_SECONDS = 2.0
+_TERMINATION_GRACE_SECONDS = 0.5
 
 _MAX_SELECTOR = 256
-
-#: How many fields one entry may declare. A confirmation or reset form
-#: asks for the same new value twice, occasionally three times; past that
-#: this is not one credential going into one form, and a caller wanting
-#: more is asking for a second entry and a second authorization.
-_MAX_FIELDS = 4
+_MAX_STEPS = 2
+_MAX_ASSIGNMENTS = 4
+_MAX_SPACE_NAME = 128
+_MAX_TAB_ID = 128
 _MAX_ORIGIN = 255
 _MAX_EMAIL = 254
+_MAX_HANDLE = 254
 _MAX_PATTERN = 512
 _MIN_MAX_AGE_SECONDS = 1
 _MAX_MAX_AGE_SECONDS = 3600
+_MAX_REVISION = 2_147_483_647
 
+_MAX_JS_SAFE_INTEGER = 9_007_199_254_740_991
 _REF_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-_SPACE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_VAULT_ENV_NAME = re.compile(r"MACOS_HARNESS_CRED_[0-9A-F]{32}")
+_POLICY_DIGEST = re.compile(r"[0-9a-f]{64}")
 _EMAIL_ADDRESS = re.compile(
     r"[A-Za-z0-9._%+-]{1,64}@[a-z0-9][a-z0-9.-]{0,251}\.[a-z]{2,24}"
 )
-
-# An *exact* origin, in the RFC 6454 serialization a browser reports:
-# `https://` plus a lowercase host plus an optional port. The shape alone
-# rules out every ambiguity worth rejecting -- a wildcard host, userinfo,
-# a path/query/fragment (including a bare trailing slash), a non-HTTPS
-# scheme, and mixed case that would let two spellings of one origin
-# disagree.
 _ORIGIN = re.compile(
     r"https://"
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
     r"(?::(?P<port>[0-9]{1,5}))?"
 )
-
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-
-# A conservative screen over caller-authored regexes. It proves nothing
-# about matching cost -- only the worker's own wall-clock bound does that
-# -- but the shapes it refuses have no place in an OTP pattern anyway.
-# Every catastrophic-backtracking shape worth naming is one group,
-# quantified, whose body can match the same text more than one way -- an
-# inner `*`/`+`/`?`, or an alternation -- so one pattern catches `(a+)+`,
-# `(a?)*`, `(?:a|a)*`, and `(?:a|b){2,}` alike. A backreference makes
-# matching cost unpredictable for no benefit. Everything that survives is
-# additionally bounded in length and constrained to an exact
-# capture-group shape (see `_require_pattern`).
+def _is_exact_version(value: object, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+_OPERATION_ID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
 _QUANTIFIED_GROUP = re.compile(r"\([^()]*[*+?|][^()]*\)\s*[*+{]")
 _BACKREFERENCE = re.compile(r"\\[1-9]|\(\?P=")
 
 _DOCUMENT_KEYS = frozenset({"version", "credentials"})
-_COMMON_KEYS = frozenset({"kind", "origins", "field"})
-
-#: The keys each kind adds to `_COMMON_KEYS`. A vault-backed entry adds
-#: none: its one remaining input, the vault name, is derived rather than
-#: declared, so `kind`, `origins`, and `field` are the whole entry.
+_COMMON_KEYS = frozenset(
+    {"kind", "policy_revision", "secret_version", "origins", "steps"}
+)
+_STEP_KEYS = frozenset({"assignments"})
+_ASSIGNMENT_KEYS = frozenset({"role", "selector"})
 _KIND_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "password": frozenset(),
         "totp": frozenset(),
-        "gmail_otp": frozenset(
-            {"mailbox", "sender", "subject_regex", "body_regex", "max_age_seconds"}
+        "login_bundle": frozenset(),
+        "gmail_login_otp": frozenset(
+            {
+                "mailbox",
+                "sender",
+                "subject_regex",
+                "body_regex",
+                "max_age_seconds",
+                "profile",
+            }
+        ),
+        "messages_login_otp": frozenset(
+            {"handle", "service", "body_regex", "max_age_seconds"}
         ),
     }
 )
 
-_Kind = Literal["password", "totp", "gmail_otp"]
-_Provider = Literal["mem-secret", "gmail"]
-_PROVIDERS = frozenset({"mem-secret", "gmail"})
-
-#: Every value shape a worker job may carry. Deliberately narrow: a job
-#: is validated policy plus one target, never an arbitrary payload.
-_JobValue = str | int | list[str]
+_Kind = Literal[
+    "password", "totp", "login_bundle", "gmail_login_otp", "messages_login_otp"
+]
+_Role = Literal["username", "current_password", "totp", "login_otp"]
+_Provider = Literal["mem-secret", "gmail", "messages"]
+_GwsProfile = Literal["personal", "ucdavis"]
+_MessagesService = Literal["SMS", "iMessage"]
+_GWS_PROFILES = frozenset({"personal", "ucdavis"})
+_MESSAGES_SERVICES = frozenset({"SMS", "iMessage"})
+_PROVIDERS = frozenset({"mem-secret", "gmail", "messages"})
+_KIND_ROLE: Mapping[_Kind, frozenset[_Role]] = MappingProxyType(
+    {
+        "password": frozenset({"current_password"}),
+        "totp": frozenset({"totp"}),
+        "login_bundle": frozenset({"username", "current_password"}),
+        "gmail_login_otp": frozenset({"login_otp"}),
+        "messages_login_otp": frozenset({"login_otp"}),
+    }
+)
 
 
 class _Code(StrEnum):
-    """The closed set of failure codes this module can report.
-
-    A code is the whole machine contract of a failure; the matching
-    message in `_MESSAGES` is fixed prose that never interpolates
-    anything. Nothing outside this module can add a code, so nothing
-    outside this module can put text into a `CredentialError`.
-
-    The `credential.fill_failed/<stage>` family names *which worker stage
-    refused*, and nothing else. A stage name is a member of a closed set
-    decided at author time -- never a selector, an origin, a field value,
-    a provider message, or any other runtime string -- so naming the
-    stage cannot widen what a failure discloses. `credential.fill_failed`
-    without a stage remains what an older worker, a signal, or an
-    unclassified refusal reports.
-    """
-
     MANIFEST_MISSING = "credential.manifest_missing"
     MANIFEST_UNTRUSTED = "credential.manifest_untrusted"
     MANIFEST_UNREADABLE = "credential.manifest_unreadable"
     MANIFEST_INVALID = "credential.manifest_invalid"
+    MIGRATION_REQUIRED = "credential.migration_required"
     REF_INVALID = "credential.ref_invalid"
     REF_UNKNOWN = "credential.ref_unknown"
     TARGET_INVALID = "credential.target_invalid"
+    REVISION_CHANGED = "credential.revision_changed"
     WORKER_UNAVAILABLE = "credential.worker_unavailable"
     FILL_FAILED = "credential.fill_failed"
     FILL_BAD_JOB = "credential.fill_failed/bad_job"
     FILL_NOT_AUTHORIZED = "credential.fill_failed/not_authorized"
     FILL_SECRET_MISSING = "credential.fill_failed/secret_missing"
     FILL_OTP_FETCH = "credential.fill_failed/otp_fetch"
+    FILL_GMAIL_UNAVAILABLE = "credential.fill_failed/gmail_unavailable"
+    FILL_MESSAGES_UNAVAILABLE = "credential.fill_failed/messages_unavailable"
     FILL_SINK = "credential.fill_failed/sink"
     FILL_LOCATE_SPACE = "credential.fill_failed/locate_space"
     FILL_ORIGIN = "credential.fill_failed/origin"
@@ -334,6 +267,13 @@ class _Code(StrEnum):
     FILL_TIMEOUT_STAGE = "credential.fill_failed/timeout_stage"
     FILL_DIALOG_BLOCKED = "credential.fill_failed/dialog_blocked"
     HANDOFF_PASSKEY = "credential.handoff_required/passkey"
+    APPLE_IMPORT_INVALID = "credential.apple_import_invalid"
+    APPLE_IMPORT_EXISTS = "credential.apple_import_exists"
+    APPLE_IMPORT_FAILED = "credential.apple_import_failed"
+    APPLE_CATALOG_INVALID = "credential.apple_catalog_invalid"
+    APPLE_CATALOG_UNTRUSTED = "credential.apple_catalog_untrusted"
+    APPLE_BIND_FAILED = "credential.apple_bind_failed"
+    APPLE_UNBINDABLE = "credential.apple_unbindable"
     UNSUPPORTED_SINK = "credential.unsupported_sink"
     TIMEOUT = "credential.timeout"
     UNAVAILABLE = "credential.unavailable"
@@ -345,62 +285,55 @@ _MESSAGES: Mapping[str, str] = MappingProxyType(
         _Code.MANIFEST_UNTRUSTED: "The credential manifest is not private to this user",
         _Code.MANIFEST_UNREADABLE: "The credential manifest cannot be read",
         _Code.MANIFEST_INVALID: "The credential manifest is not valid",
+        _Code.MIGRATION_REQUIRED: "Credential manifest version 1 requires credential migration-plan and re-enrollment",
         _Code.REF_INVALID: "The credential ref is malformed",
         _Code.REF_UNKNOWN: "No credential is configured for that ref",
         _Code.TARGET_INVALID: "The fill target is malformed",
+        _Code.REVISION_CHANGED: "The credential bundle revision changed between login steps",
         _Code.WORKER_UNAVAILABLE: "The credential worker could not be started",
         _Code.FILL_FAILED: "The credential fill did not complete",
         _Code.FILL_BAD_JOB: "The credential fill did not complete: the worker refused the job",
-        _Code.FILL_NOT_AUTHORIZED: "The credential fill did not complete: this policy is not enrolled",
-        _Code.FILL_SECRET_MISSING: "The credential fill did not complete: the vault holds no value for this policy",
+        _Code.FILL_NOT_AUTHORIZED: "The credential fill did not complete: this policy revision is not enrolled",
+        _Code.FILL_SECRET_MISSING: "The credential fill did not complete: the vault holds no current value",
         _Code.FILL_OTP_FETCH: "The credential fill did not complete: no one-time code could be obtained",
+        _Code.FILL_GMAIL_UNAVAILABLE: "The credential fill did not complete: the approved Gmail login-code source was unavailable",
+        _Code.FILL_MESSAGES_UNAVAILABLE: "The credential fill did not complete: the approved Messages login-code source was unavailable",
         _Code.FILL_SINK: "The credential fill did not complete: the browser sink could not be run",
-        _Code.FILL_LOCATE_SPACE: "The credential fill did not complete: the named browser taskspace was refused",
+        _Code.FILL_LOCATE_SPACE: "The credential fill did not complete: the exact browser target was refused",
         _Code.FILL_ORIGIN: "The credential fill did not complete: the page is not an allowed origin",
         _Code.FILL_LOCATE_FIELD: "The credential fill did not complete: a configured field was not found exactly once",
         _Code.FILL_FOCUS: "The credential fill did not complete: a configured field could not be focused and cleared",
         _Code.FILL_TYPE_VERIFY: "The credential fill did not complete: the field did not hold what was typed",
         _Code.FILL_TIMEOUT_STAGE: "The credential fill did not complete: one browser stage exceeded its bound",
-        _Code.FILL_DIALOG_BLOCKED: (
-            "The credential fill did not complete: a dialog is blocking the page and a human must answer it"
-        ),
-        _Code.HANDOFF_PASSKEY: (
-            "That field expects a passkey or platform authenticator, which only the human at this Mac can satisfy"
-        ),
+        _Code.FILL_DIALOG_BLOCKED: "The credential fill did not complete: a dialog is blocking the page and a human must answer it",
+        _Code.HANDOFF_PASSKEY: "That field expects a passkey or platform authenticator, which only the human at this Mac can satisfy",
+        _Code.APPLE_IMPORT_INVALID: "The Apple Passwords export is not valid for import",
+        _Code.APPLE_IMPORT_EXISTS: "A different Apple Passwords import is already present",
+        _Code.APPLE_IMPORT_FAILED: "The Apple Passwords import could not be stored",
+        _Code.APPLE_CATALOG_INVALID: "The Apple Passwords import catalog is not valid",
+        _Code.APPLE_CATALOG_UNTRUSTED: "The Apple Passwords import catalog is not private to this user",
+        _Code.APPLE_BIND_FAILED: "The Apple Passwords credential could not be bound",
+        _Code.APPLE_UNBINDABLE: "This Apple Passwords entry cannot be bound to a browser form",
         _Code.UNSUPPORTED_SINK: (
-            "This harness fills credentials into browser fields only. For a native app, use the system AutoFill "
-            "sheet yourself, or hand the step to the human"
+            "macOS Harness does not fill credentials. Use Aside Apple Passwords for web "
+            "pages, system AutoFill for native apps, or hand presence-gated steps to the human"
         ),
         _Code.TIMEOUT: "The credential fill exceeded its time bound",
         _Code.UNAVAILABLE: "The credential broker is unavailable",
     }
 )
 
-#: Which worker stage a fill stopped in. The worker owns the other side
-#: of this table (`_credential_worker._STAGES`) and the two are checked
-#: against each other by test, not at runtime: coupling the broker's
-#: import graph to the isolated worker script to share sixteen keywords
-#: would cost more than it proves.
-#:
-#: A stage arrives in a file this module creates and names in the job,
-#: never in the worker's exit status. The status would be ambiguous: the
-#: direct child is `mem-secret`, and mem-secret, sops, or the shell can
-#: exit nonzero *before* the worker runs at all, so any number the worker
-#: might choose could also be somebody else's failure. A token only the
-#: worker writes cannot be confused that way -- and an absent or empty
-#: file is exactly the "something upstream failed" case, reported as
-#: `credential.fill_failed` with no stage, which is what it is.
 _STAGE_CODES: Mapping[str, _Code] = MappingProxyType(
     {
         "bad_job": _Code.FILL_BAD_JOB,
         "not_authorized": _Code.FILL_NOT_AUTHORIZED,
-        "mailbox_mismatch": _Code.FILL_NOT_AUTHORIZED,
         "secret_missing": _Code.FILL_SECRET_MISSING,
         "bad_totp_secret": _Code.FILL_OTP_FETCH,
-        "gws_failed": _Code.FILL_OTP_FETCH,
-        "otp_not_found": _Code.FILL_OTP_FETCH,
         "unbounded_match": _Code.FILL_OTP_FETCH,
+        "gmail_unavailable": _Code.FILL_GMAIL_UNAVAILABLE,
+        "messages_unavailable": _Code.FILL_MESSAGES_UNAVAILABLE,
         "sink_failed": _Code.FILL_SINK,
+        "sink_unavailable": _Code.FILL_SINK,
         "locate_space": _Code.FILL_LOCATE_SPACE,
         "origin": _Code.FILL_ORIGIN,
         "locate_field": _Code.FILL_LOCATE_FIELD,
@@ -411,95 +344,402 @@ _STAGE_CODES: Mapping[str, _Code] = MappingProxyType(
         "handoff_passkey": _Code.HANDOFF_PASSKEY,
     }
 )
-
-#: The one entry in the private directory each fill gets: a 0600 file the
-#: worker may write one of the keywords above into. Bounded because the
-#: only legitimate contents are one short token, and read back through
-#: `_read_stage`, which accepts nothing else.
-_STAGE_NAME = "stage"
-_MAX_STAGE_BYTES = 64
+_RESULT_NAME = "result"
+_MAX_RESULT_BYTES = 512
+_Acted = Literal["no", "yes", "unknown"]
 
 
 class CredentialError(MacOSError):
-    """A credential failure reduced to one fixed code and one fixed message.
+    """A redacted failure with retry-safety state for one fill attempt."""
 
-    Deliberately narrower than the `MacOSError` it extends: the only
-    constructor argument is a code, the message is looked up from this
-    module's closed table, and `details` is always empty. There is no
-    parameter through which a secret, a provider's output, a manifest
-    entry body, or a caller's own string could reach `str(exc)` or
-    `exc.to_json()`.
-
-    A code that is not in the table -- which can only happen if a caller
-    outside this module constructs one -- normalizes to
-    `credential.unavailable` rather than being echoed back, so even a
-    misuse cannot smuggle text through `.code`.
-    """
-
-    def __init__(self, code: str = _Code.UNAVAILABLE) -> None:
-        fixed = (
-            code
-            if isinstance(code, str) and code in _MESSAGES
-            else _Code.UNAVAILABLE.value
-        )
+    def __init__(
+        self,
+        code: str = _Code.UNAVAILABLE,
+        *,
+        operation_id: str | None = None,
+        acted: _Acted = "unknown",
+    ) -> None:
+        fixed = code if isinstance(code, str) and code in _MESSAGES else _Code.UNAVAILABLE.value
+        if operation_id is not None and _OPERATION_ID.fullmatch(operation_id) is None:
+            operation_id = None
+        if acted not in {"no", "yes", "unknown"}:
+            acted = "unknown"
+        self.operation_id = operation_id
+        self.acted: _Acted = acted
         super().__init__(_MESSAGES[fixed], code=fixed)
+
+    def to_json(self) -> dict[str, str]:
+        payload = {"state": "failed", "error": self.code}
+        if self.operation_id is not None:
+            payload["operation_id"] = self.operation_id
+            payload["acted"] = self.acted
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class _StateSnapshot:
+    token_key: bytes
+    revocations: dict[str, tuple[int, int]]
+
+
+class _CredentialStateProtocol(Protocol):
+    def authorization(
+        self,
+        ref: str,
+        policy_digest: str,
+        policy_revision: int,
+        secret_version: int,
+    ) -> str: ...
+
+    def require_enrollable(self, ref: str, policy_revision: int, secret_version: int) -> None: ...
+
+    def revoke(self, ref: str, policy_revision: int, secret_version: int) -> None: ...
+
+
+class _CredentialState:
+    """Local authority for revocation floors and opaque receipt tokens."""
+
+    __slots__ = ("_new_key", "_thread_lock", "lock_path", "path")
+
+    def __init__(
+        self,
+        path: Path = _STATE_PATH,
+        lock_path: Path = _STATE_LOCK_PATH,
+        *,
+        _new_key: Callable[[int], bytes] = secrets.token_bytes,
+    ) -> None:
+        self.path = path
+        self.lock_path = lock_path
+        self._new_key = _new_key
+        self._thread_lock = threading.Lock()
+
+    def authorization(
+        self,
+        ref: str,
+        policy_digest: str,
+        policy_revision: int,
+        secret_version: int,
+    ) -> str:
+        with self._locked():
+            snapshot, exists = self._read()
+            self._require_newer(snapshot, ref, policy_revision, secret_version)
+            if not exists:
+                self._write(snapshot)
+            material = b"credential-bundle-revision-v2\0" + bytes.fromhex(policy_digest)
+            return hmac.new(snapshot.token_key, material, hashlib.sha256).hexdigest()
+
+    def require_enrollable(self, ref: str, policy_revision: int, secret_version: int) -> None:
+        with self._locked():
+            snapshot, _ = self._read()
+            self._require_newer(snapshot, ref, policy_revision, secret_version)
+
+    def revoke(self, ref: str, policy_revision: int, secret_version: int) -> None:
+        pair = (policy_revision, secret_version)
+        with self._locked():
+            snapshot, exists = self._read()
+            current = snapshot.revocations.get(ref)
+            if exists and current is not None and current >= pair:
+                return
+            snapshot.revocations[ref] = pair if current is None else max(current, pair)
+            self._write(snapshot)
+
+    @staticmethod
+    def _require_newer(
+        snapshot: _StateSnapshot,
+        ref: str,
+        policy_revision: int,
+        secret_version: int,
+    ) -> None:
+        floor = snapshot.revocations.get(ref)
+        if floor is not None and (policy_revision, secret_version) <= floor:
+            raise CredentialError(_Code.FILL_NOT_AUTHORIZED)
+
+    def _trusted_parent(self) -> None:
+        try:
+            info = self.path.parent.stat()
+        except OSError:
+            raise CredentialError(_Code.UNAVAILABLE) from None
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) & _FOREIGN_WRITE
+        ):
+            raise CredentialError(_Code.UNAVAILABLE)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        self._trusted_parent()
+        with self._thread_lock:
+            handle: int | None = None
+            try:
+                handle = os.open(
+                    self.lock_path,
+                    os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    0o600,
+                )
+                info = os.fstat(handle)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                ):
+                    raise OSError("untrusted credential state lock")
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except BaseException as exc:
+                if handle is not None:
+                    os.close(handle)
+                if isinstance(exc, OSError):
+                    raise CredentialError(_Code.UNAVAILABLE) from None
+                raise
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+                finally:
+                    os.close(handle)
+
+    def _read(self) -> tuple[_StateSnapshot, bool]:
+        try:
+            handle = os.open(
+                self.path,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            )
+        except FileNotFoundError:
+            return _StateSnapshot(self._new_key(32), {}), False
+        except OSError:
+            raise CredentialError(_Code.UNAVAILABLE) from None
+        try:
+            info = os.fstat(handle)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise CredentialError(_Code.UNAVAILABLE)
+            with os.fdopen(handle, "rb", closefd=False) as stream:
+                raw = stream.read(_STATE_MAX_BYTES + 1)
+        finally:
+            os.close(handle)
+        if len(raw) > _STATE_MAX_BYTES:
+            raise CredentialError(_Code.UNAVAILABLE)
+        try:
+            payload = json.loads(raw.decode("ascii"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise CredentialError(_Code.UNAVAILABLE) from None
+        if not isinstance(payload, dict) or set(payload) != {"version", "token_key", "revocations"}:
+            raise CredentialError(_Code.UNAVAILABLE)
+        if not _is_exact_version(payload.get("version"), _STATE_VERSION):
+            raise CredentialError(_Code.UNAVAILABLE)
+        token_key = payload.get("token_key")
+        revocations = payload.get("revocations")
+        if (
+            not isinstance(token_key, str)
+            or _POLICY_DIGEST.fullmatch(token_key) is None
+            or not isinstance(revocations, dict)
+            or len(revocations) > _STATE_MAX_REFS
+        ):
+            raise CredentialError(_Code.UNAVAILABLE)
+        parsed: dict[str, tuple[int, int]] = {}
+        for ref, raw_pair in revocations.items():
+            if (
+                not isinstance(ref, str)
+                or _REF_NAME.fullmatch(ref) is None
+                or not isinstance(raw_pair, list)
+                or len(raw_pair) != 2
+                or any(isinstance(item, bool) or not isinstance(item, int) for item in raw_pair)
+                or any(not 1 <= item <= _MAX_REVISION for item in raw_pair)
+            ):
+                raise CredentialError(_Code.UNAVAILABLE)
+            parsed[ref] = (raw_pair[0], raw_pair[1])
+        return _StateSnapshot(bytes.fromhex(token_key), parsed), True
+
+    def _write(self, snapshot: _StateSnapshot) -> None:
+        payload = json.dumps(
+            {
+                "version": _STATE_VERSION,
+                "token_key": snapshot.token_key.hex(),
+                "revocations": {
+                    ref: list(pair) for ref, pair in sorted(snapshot.revocations.items())
+                },
+            },
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("ascii")
+        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        handle: int | None = None
+        try:
+            handle = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+            )
+            view = memoryview(payload)
+            while view:
+                written = os.write(handle, view)
+                view = view[written:]
+            os.fsync(handle)
+            os.close(handle)
+            handle = None
+            os.replace(temporary, self.path)
+            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except BaseException as exc:
+            if handle is not None:
+                os.close(handle)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            if isinstance(exc, OSError):
+                raise CredentialError(_Code.UNAVAILABLE) from None
+            raise
+
+
+_STATE = _CredentialState()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CredentialTarget:
+    """One exact existing Ego task space and browser tab."""
+
+    space_id: int
+    space_name: str
+    tab_id: str
+    version: Literal[1] = field(default=1, init=False)
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.space_id, bool)
+            or not isinstance(self.space_id, int)
+            or not 1 <= self.space_id <= _MAX_JS_SAFE_INTEGER
+        ):
+            raise CredentialError(_Code.TARGET_INVALID)
+        _require_opaque(self.space_name, limit=_MAX_SPACE_NAME, code=_Code.TARGET_INVALID)
+        _require_opaque(self.tab_id, limit=_MAX_TAB_ID, code=_Code.TARGET_INVALID)
+    def to_json(self) -> dict[str, str | int]:
+        return {
+            "version": self.version,
+            "space_id": self.space_id,
+            "space_name": self.space_name,
+            "tab_id": self.tab_id,
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CredentialReceipt:
-    """Proof that one configured credential was filled, and nothing more.
+    """Versioned proof that one exact fill attempt requested insertion."""
 
-    Five fields, and only one of them is an argument: `state`, `acted`,
-    and `sink` are constants, `provider` comes from a closed set, and
-    `credential_ref` is the caller's own ref, re-validated here so a
-    receipt cannot carry prose even if some future caller reaches this
-    constructor directly. The receipt says a fill happened -- never what
-    was filled, how long it was, where it came from, or what the provider
-    said on the way.
-    """
-
+    operation_id: str
     credential_ref: str
     provider: _Provider
+    step: int
+    bundle_revision: str
+    schema_version: Literal[1] = field(default=1, init=False)
     sink: Literal["browser"] = field(default="browser", init=False)
     state: Literal["filled"] = field(default="filled", init=False)
-    acted: Literal[True] = field(default=True, init=False)
+    acted: Literal["yes"] = field(default="yes", init=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.credential_ref, str) or not _REF_NAME.fullmatch(
-            self.credential_ref
-        ):
+        if _OPERATION_ID.fullmatch(self.operation_id) is None:
+            raise ValueError("operation_id must be a canonical UUID4")
+        if _REF_NAME.fullmatch(self.credential_ref) is None:
             raise ValueError("credential_ref must be a configured credential ref")
-        if self.provider not in _PROVIDERS:
-            raise ValueError("provider must be a known credential provider")
+        if _POLICY_DIGEST.fullmatch(self.bundle_revision) is None:
+            raise ValueError("bundle_revision must be an opaque SHA-256 token")
+        if (
+            self.provider not in _PROVIDERS
+            or isinstance(self.step, bool)
+            or not isinstance(self.step, int)
+            or self.step <= 0
+        ):
+            raise ValueError("receipt fields are invalid")
 
-    def to_json(self) -> dict[str, str | bool]:
-        """Return the fixed, JSON-safe machine contract."""
+    def to_json(self) -> dict[str, str | int]:
         return {
+            "schema_version": self.schema_version,
+            "operation_id": self.operation_id,
+            "bundle_revision": self.bundle_revision,
             "state": self.state,
+            "acted": self.acted,
             "credential_ref": self.credential_ref,
             "provider": self.provider,
             "sink": self.sink,
-            "acted": self.acted,
+            "step": self.step,
         }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CredentialEnrollment:
-    """What enrolling one ref has to write into the mem-secret vault.
+    """The stable vault record one manifest revision must replace atomically."""
 
-    `env` is the derived, nonsecret vault name to write under. `marker`
-    is the value when *policy*, not the operator, decides it: a Gmail
-    entry's authorization marker is its own policy digest, so enrolling
-    one records a human's authorization rather than storing a secret
-    anybody typed. A `marker` of `None` means the value can only come
-    from the operator, and is the only case in which reading a secret
-    from stdin or the pasteboard means anything.
-    """
-
+    credential_ref: str
+    kind: _Kind
     env: str
-    marker: str | None = None
+    policy_digest: str
+    policy_revision: int
+    secret_version: int
+
+    def __post_init__(self) -> None:
+        if _REF_NAME.fullmatch(self.credential_ref) is None or self.kind not in _KIND_ROLE:
+            raise ValueError("enrollment identity is invalid")
+        if _VAULT_ENV_NAME.fullmatch(self.env) is None or _POLICY_DIGEST.fullmatch(self.policy_digest) is None:
+            raise ValueError("enrollment binding is invalid")
+        for revision in (self.policy_revision, self.secret_version):
+            if isinstance(revision, bool) or not isinstance(revision, int) or not 1 <= revision <= _MAX_REVISION:
+                raise ValueError("enrollment revision is invalid")
+    def payload(self, values: Mapping[str, str]) -> bytearray:
+        expected = {
+            "password": {"password"},
+            "totp": {"seed"},
+            "login_bundle": {"username", "password"},
+            "gmail_login_otp": set(),
+            "messages_login_otp": set(),
+        }[self.kind]
+        if set(values) != expected or any(not isinstance(value, str) or not value for value in values.values()):
+            raise CredentialError(_Code.MANIFEST_INVALID)
+        inner: dict[str, str | int] = {"version": _VALUES_VERSION, **values}
+        outer = {
+            "version": _VAULT_BUNDLE_VERSION,
+            "policy_digest": self.policy_digest,
+            "policy_revision": self.policy_revision,
+            "secret_version": self.secret_version,
+            "values": inner,
+        }
+        return bytearray(json.dumps(outer, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
+def _require_enrollment_not_revoked(
+    enrollment: CredentialEnrollment,
+    *,
+    state: _CredentialStateProtocol = _STATE,
+) -> None:
+    state.require_enrollable(
+        enrollment.credential_ref,
+        enrollment.policy_revision,
+        enrollment.secret_version,
+    )
+
+
+def _record_revocation(
+    enrollment: CredentialEnrollment,
+    *,
+    state: _CredentialStateProtocol = _STATE,
+) -> None:
+    state.revoke(
+        enrollment.credential_ref,
+        enrollment.policy_revision,
+        enrollment.secret_version,
+    )
+
+
+def _require_opaque(value: object, *, limit: int, code: _Code) -> str:
+    if not isinstance(value, str) or not 1 <= len(value) <= limit or _CONTROL.search(value):
+        raise CredentialError(code)
+    return value
 def _require_line(value: object, *, limit: int) -> str:
     """One nonempty, bounded, control-character-free line of text."""
     if not isinstance(value, str) or not 0 < len(value) <= limit:
@@ -535,30 +775,64 @@ def _require_selector(value: object) -> str:
     return selector
 
 
-def _require_selectors(value: object) -> tuple[str, ...]:
-    """The ordered fields one entry's value is authorized to reach.
+@dataclass(frozen=True, slots=True)
+class _Assignment:
+    role: _Role
+    selector: str
 
-    A bare string is one field, exactly as before. A list is a form that
-    asks for the same value more than once -- a new password and its
-    confirmation -- filled in the order written, inside one bounded
-    window, on one proven document. Duplicates are refused: two entries
-    naming one element is a manifest typo, and the worker requires each
-    selector to match exactly once anyway.
+    def to_json(self) -> dict[str, str]:
+        return {"role": self.role, "selector": self.selector}
 
-    Order is part of the policy, so it is preserved rather than sorted:
-    the digest covers the whole list, and a reordered list is a different
-    policy that has to be enrolled on its own.
-    """
-    if isinstance(value, str):
-        return (_require_selector(value),)
-    if not isinstance(value, list) or not 1 <= len(value) <= _MAX_FIELDS:
+
+@dataclass(frozen=True, slots=True)
+class _Step:
+    assignments: tuple[_Assignment, ...]
+
+    def to_json(self) -> list[dict[str, str]]:
+        return [assignment.to_json() for assignment in self.assignments]
+
+
+def _require_role(value: object) -> _Role:
+    if isinstance(value, str) and value in {"username", "current_password", "totp", "login_otp"}:
+        return value  # type: ignore[return-value]
+    raise CredentialError(_Code.MANIFEST_INVALID)
+
+
+def _parse_steps(kind: _Kind, value: object) -> tuple[_Step, ...]:
+    if not isinstance(value, list) or not 1 <= len(value) <= _MAX_STEPS:
         raise CredentialError(_Code.MANIFEST_INVALID)
-    selectors = tuple(_require_selector(item) for item in value)
+    steps: list[_Step] = []
+    all_assignments: list[_Assignment] = []
+    for raw_step in value:
+        if not isinstance(raw_step, dict) or set(raw_step) != _STEP_KEYS:
+            raise CredentialError(_Code.MANIFEST_INVALID)
+        raw_assignments = raw_step.get("assignments")
+        if not isinstance(raw_assignments, list) or not 1 <= len(raw_assignments) <= _MAX_ASSIGNMENTS:
+            raise CredentialError(_Code.MANIFEST_INVALID)
+        assignments: list[_Assignment] = []
+        for raw in raw_assignments:
+            if not isinstance(raw, dict) or set(raw) != _ASSIGNMENT_KEYS:
+                raise CredentialError(_Code.MANIFEST_INVALID)
+            assignment = _Assignment(
+                role=_require_role(raw.get("role")),
+                selector=_require_selector(raw.get("selector")),
+            )
+            assignments.append(assignment)
+            all_assignments.append(assignment)
+        steps.append(_Step(tuple(assignments)))
+    roles = [assignment.role for assignment in all_assignments]
+    selectors = [assignment.selector for assignment in all_assignments]
     if len(set(selectors)) != len(selectors):
         raise CredentialError(_Code.MANIFEST_INVALID)
-    return selectors
-
-
+    if kind == "login_bundle":
+        if frozenset(roles) != _KIND_ROLE[kind] or len(roles) != 2:
+            raise CredentialError(_Code.MANIFEST_INVALID)
+    elif kind == "messages_login_otp":
+        if len(steps) != 1 or roles != ["login_otp"]:
+            raise CredentialError(_Code.MANIFEST_INVALID)
+    elif len(steps) != 1 or not roles or frozenset(roles) != _KIND_ROLE[kind]:
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    return tuple(steps)
 def _require_origin(value: object) -> str:
     origin = _require_trimmed(value, limit=_MAX_ORIGIN)
     matched = _ORIGIN.fullmatch(origin)
@@ -567,8 +841,6 @@ def _require_origin(value: object) -> str:
     port = matched.group("port")
     if port is not None:
         number = int(port)
-        # 443 is HTTPS's default, so `https://host:443` and
-        # `https://host` are the same origin spelled two ways.
         if not 0 < number <= 65535 or number == 443:
             raise CredentialError(_Code.MANIFEST_INVALID)
     return origin
@@ -588,6 +860,14 @@ def _require_email(value: object) -> str:
     if _EMAIL_ADDRESS.fullmatch(address) is None:
         raise CredentialError(_Code.MANIFEST_INVALID)
     return address
+def _require_messages_handle(value: object) -> str:
+    return _require_trimmed(value, limit=_MAX_HANDLE)
+
+
+def _require_messages_service(value: object) -> _MessagesService:
+    if not isinstance(value, str) or value not in _MESSAGES_SERVICES:
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    return value  # type: ignore[return-value]
 
 
 def _require_pattern(value: object, *, code_group: bool) -> str:
@@ -622,61 +902,45 @@ def _require_ref(value: object) -> str:
     return value
 
 
-def _require_space(value: object) -> str:
-    if not isinstance(value, str) or _SPACE_NAME.fullmatch(value) is None:
-        raise CredentialError(_Code.TARGET_INVALID)
+def _require_kind(value: object) -> _Kind:
+    if isinstance(value, str) and value in {
+        "password", "totp", "login_bundle", "gmail_login_otp", "messages_login_otp"
+    }:
+        return value  # type: ignore[return-value]
+    raise CredentialError(_Code.MANIFEST_INVALID)
+
+
+def _require_revision(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_REVISION:
+        raise CredentialError(_Code.MANIFEST_INVALID)
     return value
 
 
-def _require_kind(value: object) -> _Kind:
-    """The one kind this entry declares, as a closed literal."""
-    if value == "password":
-        return "password"
-    if value == "totp":
-        return "totp"
-    if value == "gmail_otp":
-        return "gmail_otp"
-    raise CredentialError(_Code.MANIFEST_INVALID)
+def _require_profile(value: object) -> _GwsProfile:
+    if not isinstance(value, str) or value not in _GWS_PROFILES:
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    return value  # type: ignore[return-value]
 
 
 def _policy_digest(
     *,
     ref: str,
     kind: _Kind,
+    policy_revision: int,
+    secret_version: int,
     origins: tuple[str, ...],
-    field_selectors: tuple[str, ...],
-    source: Mapping[str, _JobValue],
+    steps: tuple[_Step, ...],
+    source: Mapping[str, object],
 ) -> str:
-    """This entry's identity: a digest over its whole canonical policy.
-
-    Everything the entry declares is an input -- where the value comes
-    from *and* where it is allowed to go -- so no manifest edit can
-    rebind a vault name to a policy nobody authorized: touch the ref, the
-    kind, the origins, any field, the *order* of the fields, or any Gmail
-    source field, and the entry names a key that has never been enrolled.
-    Origins are sorted, so tidying a list is free, and the entry-wide
-    keys are written last, so a source can never shadow one.
-
-    A one-field entry is canonicalized under `field` and a multi-field
-    entry under `fields`, which is not cosmetic: it keeps every digest
-    already enrolled against the single-field release byte-identical, so
-    adding this feature does not silently re-derive a live credential's
-    vault name into one nobody has enrolled. `field = "x"` and
-    `field = ["x"]` are the same policy and hash the same, because they
-    authorize the same fill.
-    """
-    target: dict[str, _JobValue] = (
-        {"field": field_selectors[0]}
-        if len(field_selectors) == 1
-        else {"fields": list(field_selectors)}
-    )
     policy = json.dumps(
         {
-            **source,
             "ref": ref,
             "kind": kind,
+            "policy_revision": policy_revision,
+            "secret_version": secret_version,
             "origins": sorted(origins),
-            **target,
+            "steps": [step.to_json() for step in steps],
+            "source": dict(source),
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -685,63 +949,25 @@ def _policy_digest(
     return hashlib.sha256(policy.encode("utf-8")).hexdigest()
 
 
-def _vault_env(digest: str) -> str:
-    """The vault name a secret enrolled for this policy is stored under."""
+def _vault_env(ref: str) -> str:
+    digest = hashlib.sha256(ref.encode("ascii")).hexdigest()
     return _ENV_PREFIX + digest[:_ENV_DIGEST_LENGTH].upper()
 
 
-def _auth_env(digest: str) -> str:
-    """The vault name this policy's authorization marker is stored under."""
-    return _AUTH_ENV_PREFIX + digest[:_ENV_DIGEST_LENGTH].upper()
-
-
 class _Source(Protocol):
-    """The kind-specific half of a manifest entry.
-
-    Polymorphic on purpose: the broker asks a source what policy the
-    worker needs, which vault name mem-secret must scope, and what an
-    enrollment writes -- so no code path downstream of parsing ever
-    dispatches on `kind` again. A source derives names from its entry's
-    policy digest rather than storing it, which is what lets that digest
-    be computed over `source_policy()` in the first place.
-    """
-
     provider: ClassVar[_Provider]
     timeout_seconds: ClassVar[float]
 
-    def source_policy(self) -> dict[str, _JobValue]: ...
-
-    def env_names(self, digest: str) -> tuple[str, ...]: ...
-
-    def job_auth(self, digest: str) -> dict[str, _JobValue]: ...
-
-    def enrollment(self, digest: str) -> CredentialEnrollment: ...
+    def source_policy(self) -> dict[str, object]: ...
 
 
 class _VaultSource:
-    """A password or TOTP seed the shared mem-secret vault already holds.
-
-    Declares nothing, and so is one shared instance: an entry's kind,
-    origins, and field are its whole policy, and the vault key they
-    derive is the only thing this source has to explain.
-    """
-
     __slots__ = ()
-
     provider: ClassVar[_Provider] = "mem-secret"
     timeout_seconds: ClassVar[float] = _VAULT_TIMEOUT_SECONDS
 
-    def source_policy(self) -> dict[str, _JobValue]:
+    def source_policy(self) -> dict[str, object]:
         return {}
-
-    def env_names(self, digest: str) -> tuple[str, ...]:
-        return (_vault_env(digest),)
-
-    def job_auth(self, digest: str) -> dict[str, _JobValue]:
-        return {"secret_env": _vault_env(digest)}
-
-    def enrollment(self, digest: str) -> CredentialEnrollment:
-        return CredentialEnrollment(env=_vault_env(digest))
 
 
 _VAULT_SOURCE = _VaultSource()
@@ -749,61 +975,72 @@ _VAULT_SOURCE = _VaultSource()
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _GmailSource:
-    """A one-time code read live out of a configured Gmail mailbox.
-
-    No secret is ever enrolled for one of these: the value exists only in
-    an email that already arrived. What its derived vault name holds
-    instead is the nonsecret authorization marker -- this entry's own
-    policy digest -- which mem-secret injects and the worker compares
-    against the digest in its job before reading a single message, so a
-    rebound mailbox, origin, or field fails there instead of being
-    filled.
-    """
-
     provider: ClassVar[_Provider] = "gmail"
     timeout_seconds: ClassVar[float] = _GMAIL_TIMEOUT_SECONDS
-
     mailbox: str
     sender: str
     subject_regex: str
     body_regex: str
     max_age_seconds: int
+    profile: _GwsProfile
 
-    def source_policy(self) -> dict[str, _JobValue]:
+    def source_policy(self) -> dict[str, object]:
         return {
             "mailbox": self.mailbox,
             "sender": self.sender,
             "subject_regex": self.subject_regex,
             "body_regex": self.body_regex,
             "max_age_seconds": self.max_age_seconds,
+            "profile": self.profile,
         }
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _MessagesSource:
+    provider: ClassVar[_Provider] = "messages"
+    timeout_seconds: ClassVar[float] = _MESSAGES_TIMEOUT_SECONDS
+    handle: str
+    service: _MessagesService
+    body_regex: str
+    max_age_seconds: int
 
-    def env_names(self, digest: str) -> tuple[str, ...]:
-        return (_auth_env(digest),)
-
-    def job_auth(self, digest: str) -> dict[str, _JobValue]:
-        return {"auth_env": _auth_env(digest), "policy_digest": digest}
-
-    def enrollment(self, digest: str) -> CredentialEnrollment:
-        return CredentialEnrollment(env=_auth_env(digest), marker=digest)
+    def source_policy(self) -> dict[str, object]:
+        return {
+            "handle": self.handle,
+            "service": self.service,
+            "body_regex": self.body_regex,
+            "max_age_seconds": self.max_age_seconds,
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _Entry:
-    """One fully validated, entirely nonsecret manifest entry.
-
-    `policy_digest` is this entry's identity, computed once over
-    everything it declares: every vault name it can reach comes from
-    there, and nothing else does.
-    """
-
+    ref: str
     kind: _Kind
+    policy_revision: int
+    secret_version: int
     origins: tuple[str, ...]
-    field_selectors: tuple[str, ...]
+    steps: tuple[_Step, ...]
     source: _Source
     policy_digest: str
 
+    @property
+    def env(self) -> str:
+        return _vault_env(self.ref)
 
+
+    def step(self, number: int) -> _Step:
+        if isinstance(number, bool) or not isinstance(number, int) or not 1 <= number <= len(self.steps):
+            raise CredentialError(_Code.TARGET_INVALID)
+        return self.steps[number - 1]
+
+    def enrollment(self) -> CredentialEnrollment:
+        return CredentialEnrollment(
+            credential_ref=self.ref,
+            kind=self.kind,
+            env=self.env,
+            policy_digest=self.policy_digest,
+            policy_revision=self.policy_revision,
+            secret_version=self.secret_version,
+        )
 def _parse_gmail(table: Mapping[str, object]) -> _GmailSource:
     max_age = table.get("max_age_seconds")
     if isinstance(max_age, bool) or not isinstance(max_age, int):
@@ -816,51 +1053,73 @@ def _parse_gmail(table: Mapping[str, object]) -> _GmailSource:
         subject_regex=_require_pattern(table.get("subject_regex"), code_group=False),
         body_regex=_require_pattern(table.get("body_regex"), code_group=True),
         max_age_seconds=max_age,
+        profile=_require_profile(table.get("profile")),
+    )
+def _parse_messages(table: Mapping[str, object]) -> _MessagesSource:
+    max_age = table.get("max_age_seconds")
+    if isinstance(max_age, bool) or not isinstance(max_age, int):
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    if not _MIN_MAX_AGE_SECONDS <= max_age <= _MAX_MAX_AGE_SECONDS:
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    return _MessagesSource(
+        handle=_require_messages_handle(table.get("handle")),
+        service=_require_messages_service(table.get("service")),
+        body_regex=_require_pattern(table.get("body_regex"), code_group=True),
+        max_age_seconds=max_age,
     )
 
 
 def _parse_entry(ref: str, table: Mapping[str, object]) -> _Entry:
     kind = _require_kind(table.get("kind"))
-    # Closed key set per kind: an unknown key, or a key that belongs to a
-    # different kind, is a manifest the author did not mean to write.
-    if not set(table) <= (_COMMON_KEYS | _KIND_KEYS[kind]):
+    if set(table) != (_COMMON_KEYS | _KIND_KEYS[kind]):
         raise CredentialError(_Code.MANIFEST_INVALID)
+    policy_revision = _require_revision(table.get("policy_revision"))
+    secret_version = _require_revision(table.get("secret_version"))
     origins = _require_origins(table.get("origins"))
-    selectors = _require_selectors(table.get("field"))
-    # The last time anything in this module looks at `kind`.
-    source: _Source = _parse_gmail(table) if kind == "gmail_otp" else _VAULT_SOURCE
-    return _Entry(
+    steps = _parse_steps(kind, table.get("steps"))
+    if kind == "gmail_login_otp":
+        source: _Source = _parse_gmail(table)
+    elif kind == "messages_login_otp":
+        source = _parse_messages(table)
+    else:
+        source = _VAULT_SOURCE
+    digest = _policy_digest(
+        ref=ref,
         kind=kind,
+        policy_revision=policy_revision,
+        secret_version=secret_version,
         origins=origins,
-        field_selectors=selectors,
+        steps=steps,
+        source=source.source_policy(),
+    )
+    return _Entry(
+        ref=ref,
+        kind=kind,
+        policy_revision=policy_revision,
+        secret_version=secret_version,
+        origins=origins,
+        steps=steps,
         source=source,
-        policy_digest=_policy_digest(
-            ref=ref,
-            kind=kind,
-            origins=origins,
-            field_selectors=selectors,
-            source=source.source_policy(),
-        ),
+        policy_digest=digest,
     )
 
 
 def _parse_document(document: Mapping[str, object]) -> dict[str, _Entry]:
-    if not set(document) <= _DOCUMENT_KEYS or "version" not in document:
+    if set(document) != _DOCUMENT_KEYS:
         raise CredentialError(_Code.MANIFEST_INVALID)
-    version = document["version"]
-    if isinstance(version, bool) or version != _MANIFEST_VERSION:
+    if _is_exact_version(document.get("version"), 1):
+        raise CredentialError(_Code.MIGRATION_REQUIRED)
+    if not _is_exact_version(document.get("version"), _MANIFEST_VERSION):
         raise CredentialError(_Code.MANIFEST_INVALID)
-    credentials = document.get("credentials", {})
+    credentials = document.get("credentials")
     if not isinstance(credentials, dict):
         raise CredentialError(_Code.MANIFEST_INVALID)
     entries: dict[str, _Entry] = {}
     for ref, table in credentials.items():
-        if _REF_NAME.fullmatch(ref) is None or not isinstance(table, dict):
+        if not isinstance(ref, str) or _REF_NAME.fullmatch(ref) is None or not isinstance(table, dict):
             raise CredentialError(_Code.MANIFEST_INVALID)
         entries[ref] = _parse_entry(ref, table)
     return entries
-
-
 def _require_trusted(location: Path, info: os.stat_result) -> None:
     """Refuse a manifest that is not this user's own private file.
 
@@ -940,6 +1199,11 @@ class CredentialManifest:
         return cls._parse(_read_trusted(DEFAULT_CREDENTIAL_MANIFEST))
 
     @classmethod
+    def migration_plan(cls) -> CredentialMigrationPlan:
+        """Inspect trusted manifest v1 and return v2 text without writing anything."""
+        return _migration_plan(_read_trusted(DEFAULT_CREDENTIAL_MANIFEST))
+
+    @classmethod
     def _parse(cls, raw: bytes) -> CredentialManifest:
         """Validate manifest bytes `_read_trusted` has already vouched for."""
         try:
@@ -959,7 +1223,7 @@ class CredentialManifest:
         Raises `CredentialError` for a malformed or unconfigured ref.
         """
         entry = self._require(ref)
-        return entry.source.enrollment(entry.policy_digest)
+        return entry.enrollment()
 
     def _require(self, ref: str) -> _Entry:
         entry = self._entries.get(_require_ref(ref))
@@ -971,11 +1235,124 @@ class CredentialManifest:
         return f"CredentialManifest({len(self._entries)} refs)"
 
 
-class _WorkerRunner(Protocol):
-    """Spawn one worker, feed it `job` on stdin, and return its exit status.
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CredentialMigrationPlan:
+    """A read-only manifest-v1 to manifest-v2 conversion plan."""
 
-    Raises `OSError` when the process cannot be started at all and
-    `subprocess.TimeoutExpired` when it outlives `timeout`; the broker
+    toml: str
+    requires_reenrollment: tuple[str, ...]
+    removed_recovery_automation: tuple[str, ...]
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "state": "migration_planned",
+            "manifest_version": _MANIFEST_VERSION,
+            "toml": self.toml,
+            "requires_reenrollment": list(self.requires_reenrollment),
+            "removed_recovery_automation": list(self.removed_recovery_automation),
+        }
+
+
+def _toml_basic(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _render_v2_entry(ref: str, entry: _Entry) -> list[str]:
+    prefix = f'credentials.{_toml_basic(ref)}'
+    lines = [
+        f"[{prefix}]",
+        f'kind = "{entry.kind}"',
+        f"policy_revision = {entry.policy_revision}",
+        f"secret_version = {entry.secret_version}",
+        "origins = [" + ", ".join(_toml_basic(origin) for origin in entry.origins) + "]",
+    ]
+    for key, value in entry.source.source_policy().items():
+        encoded = _toml_basic(value) if isinstance(value, str) else str(value)
+        lines.append(f"{key} = {encoded}")
+    for step in entry.steps:
+        lines.append("")
+        lines.append(f"[[{prefix}.steps]]")
+        for assignment in step.assignments:
+            lines.append(f"[[{prefix}.steps.assignments]]")
+            lines.append(f'role = "{assignment.role}"')
+            lines.append(f"selector = {_toml_basic(assignment.selector)}")
+    return lines
+
+
+def _migration_plan(raw: bytes) -> CredentialMigrationPlan:
+    try:
+        document = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise CredentialError(_Code.MANIFEST_INVALID) from None
+    if set(document) != _DOCUMENT_KEYS or not _is_exact_version(document.get("version"), 1):
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    tables = document.get("credentials")
+    if not isinstance(tables, dict):
+        raise CredentialError(_Code.MANIFEST_INVALID)
+    entries: dict[str, _Entry] = {}
+    removed: list[str] = []
+    v1_common = frozenset({"kind", "origins", "field"})
+    v1_gmail_required = frozenset(
+        {"mailbox", "sender", "subject_regex", "body_regex", "max_age_seconds"}
+    )
+    v1_gmail_optional = frozenset({"profile", "recovery_window_seconds"})
+    roles = {"password": "current_password", "totp": "totp", "gmail_otp": "login_otp"}
+    for ref, old in tables.items():
+        if not isinstance(ref, str) or _REF_NAME.fullmatch(ref) is None or not isinstance(old, dict):
+            raise CredentialError(_Code.MANIFEST_INVALID)
+        old_kind = old.get("kind")
+        if not isinstance(old_kind, str) or old_kind not in roles:
+            raise CredentialError(_Code.MANIFEST_INVALID)
+        keys = set(old)
+        required = v1_common | (v1_gmail_required if old_kind == "gmail_otp" else frozenset())
+        allowed = required | (v1_gmail_optional if old_kind == "gmail_otp" else frozenset())
+        if not required <= keys or not keys <= allowed:
+            raise CredentialError(_Code.MANIFEST_INVALID)
+        raw_field = old.get("field")
+        match raw_field:
+            case str():
+                fields = [raw_field]
+            case list() if 1 <= len(raw_field) <= _MAX_ASSIGNMENTS:
+                fields = raw_field
+            case _:
+                raise CredentialError(_Code.MANIFEST_INVALID)
+        role = roles[old_kind]
+        new_kind = "gmail_login_otp" if old_kind == "gmail_otp" else old_kind
+        table: dict[str, object] = {
+            "kind": new_kind,
+            "policy_revision": 1,
+            "secret_version": 1,
+            "origins": old.get("origins"),
+            "steps": [
+                {
+                    "assignments": [
+                        {"role": role, "selector": selector}
+                        for selector in fields
+                    ]
+                }
+            ],
+        }
+        if old_kind == "gmail_otp":
+            for key in ("mailbox", "sender", "subject_regex", "body_regex", "max_age_seconds"):
+                table[key] = old.get(key)
+            table["profile"] = old.get("profile", "personal")
+            if "recovery_window_seconds" in old:
+                removed.append(ref)
+        entries[ref] = _parse_entry(ref, table)
+    lines = ["version = 2"]
+    for ref in sorted(entries):
+        lines.append("")
+        lines.extend(_render_v2_entry(ref, entries[ref]))
+    return CredentialMigrationPlan(
+        toml="\n".join(lines) + "\n",
+        requires_reenrollment=tuple(sorted(entries)),
+        removed_recovery_automation=tuple(sorted(removed)),
+    )
+class _WorkerRunner(Protocol):
+    """Spawn one worker, feed it job on stdin, and return its exit status.
+
+    Raises OSError when the process cannot be started at all and
+    subprocess.TimeoutExpired when it outlives timeout; the broker
     maps both, and anything else, to a fixed code.
     """
 
@@ -983,234 +1360,273 @@ class _WorkerRunner(Protocol):
 
 
 class _PolicyLoader(Protocol):
-    """Return the policy in force right now, or raise `CredentialError`."""
+    """Return the policy in force right now, or raise CredentialError."""
 
     def __call__(self) -> CredentialManifest: ...
 
 
-def _kill_session(process: subprocess.Popen[bytes]) -> None:
-    """SIGKILL a wedged worker's whole session, then reap it.
-
-    The session, not just the child: the direct child is always
-    `mem-secret`, and the worker holding the injected value in its
-    environment is *its* child, which may in turn have started `gws` or
-    an ego utility. Killing only the parent would leave those running
-    with that value live, which is exactly what a timeout has to prevent.
-    `_run_worker` spawns with `start_new_session=True`, so this one group
-    id covers every descendant and nothing below sets up a group of its
-    own to escape into.
-    """
+def _trusted_program(path: Path, *, executable: bool) -> Path:
     try:
-        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        resolved = path.resolve(strict=True)
+        info = resolved.stat()
+    except OSError:
+        raise CredentialError(_Code.WORKER_UNAVAILABLE) from None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) & _FOREIGN_WRITE
+        or (executable and not os.access(resolved, os.X_OK))
+    ):
+        raise CredentialError(_Code.WORKER_UNAVAILABLE)
+    return resolved
+
+
+def _trusted_brew_program(
+    name: str,
+    *,
+    directories: tuple[Path, ...] = _BREW_BIN_DIRECTORIES,
+) -> Path:
+    for directory in directories:
+        try:
+            return _trusted_program(directory / name, executable=True)
+        except CredentialError:
+            continue
+    raise CredentialError(_Code.WORKER_UNAVAILABLE)
+
+
+@contextmanager
+def _vault_helper_environment(
+    *,
+    directories: tuple[Path, ...] = _BREW_BIN_DIRECTORIES,
+    required_programs: tuple[tuple[Path, bool], ...] = (
+        (Path(_MEM_SECRET), True),
+        (Path(_WORKER[-1]), False),
+    ),
+) -> Iterator[dict[str, str]]:
+    """Pin admitted vault helpers for one credential process tree."""
+    for path, executable in required_programs:
+        _trusted_program(path, executable=executable)
+    with tempfile.TemporaryDirectory(prefix="macos-harness-vault-bin-") as raw:
+        directory = Path(raw)
+        directory.chmod(0o700)
+        for name in ("sops", "age"):
+            source = _trusted_brew_program(name, directories=directories)
+            destination = directory / name
+            try:
+                os.link(source, destination)
+            except OSError:
+                raise CredentialError(_Code.WORKER_UNAVAILABLE) from None
+            _trusted_program(destination, executable=True)
+        environment = dict(_CHILD_ENV)
+        environment["PATH"] = f"{directory}:/usr/bin:/bin:/usr/sbin:/sbin"
+        yield environment
+
+def _kill_session(process: subprocess.Popen[bytes]) -> None:
+    """Ask the worker to kill its nested Ego session, then kill the outer group."""
+    try:
+        group = os.getpgid(process.pid)
+        os.killpg(group, signal.SIGTERM)
     except OSError:
         process.kill()
-    if process.stdin is not None and not process.stdin.closed:
-        try:
-            process.stdin.close()
-        except OSError:
-            pass
+        group = None
     try:
-        process.wait(timeout=_REAP_TIMEOUT_SECONDS)
+        process.wait(timeout=_TERMINATION_GRACE_SECONDS)
     except subprocess.TimeoutExpired:
         pass
+    if group is not None:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except OSError:
+            if process.poll() is None:
+                process.kill()
+    elif process.poll() is None:
+        process.kill()
+    if process.poll() is None:
+        try:
+            process.wait(timeout=_REAP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
-def _run_worker(command: list[str], *, job: bytes, timeout: float) -> int:
-    """The real runner: one worker, job on stdin, output to `/dev/null`.
+class _WorkerCommunicationError(Exception):
+    """A worker started, but its result channel failed."""
 
-    `stdout`/`stderr` go to `/dev/null` at the OS level rather than into
-    a pipe, so there is no buffer in this process for a secret, a
-    one-time code, an email body, or a provider's prose to land in --
-    not even long enough to be logged by mistake. `stdin` is the one
-    channel, and it carries only the nonsecret job.
 
-    `env` is `_CHILD_ENV` and nothing else: an inherited ``HOME``,
-    ``ENGRAM_ROOT``, ``SOPS_AGE_KEY``, or ``gws`` credential pointer
-    would let whoever set it choose which vault is read and which program
-    receives the value, which is the one thing every other pin in this
-    module exists to prevent.
-    """
+def _communicate_worker(
+    process: subprocess.Popen[bytes],
+    job: bytes,
+    timeout: float,
+) -> None:
+    process.communicate(input=job, timeout=timeout)
+
+
+def _run_process(
+    command: list[str],
+    *,
+    job: bytes,
+    timeout: float,
+    environment: Mapping[str, str],
+    _communicate: Callable[[subprocess.Popen[bytes], bytes, float], None] = _communicate_worker,
+) -> int:
     process = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        env=dict(_CHILD_ENV),
+        env=dict(environment),
         start_new_session=True,
     )
     try:
-        process.communicate(input=job, timeout=timeout)
+        _communicate(process, job, timeout)
     except subprocess.TimeoutExpired:
         _kill_session(process)
+        raise
+    except BaseException as exc:
+        _kill_session(process)
+        if isinstance(exc, OSError):
+            raise _WorkerCommunicationError from exc
         raise
     return process.returncode
 
 
-def _read_stage(path: str) -> _Code | None:
-    """Which stage the worker said refused, if it said one this side knows.
+def _run_worker(command: list[str], *, job: bytes, timeout: float) -> int:
+    if command[:2] != _command_prefix():
+        return _run_process(command, job=job, timeout=timeout, environment=_CHILD_ENV)
+    with _vault_helper_environment() as environment:
+        return _run_process(command, job=job, timeout=timeout, environment=environment)
 
-    The whole argument for this channel is in this function: whatever is
-    in that file is compared against `_STAGE_CODES`, and anything else --
-    a longer token, a path, a provider's prose, an empty file, no file at
-    all -- becomes `None`. So the worker can only ever *select* one of
-    this module's own compiled-in codes, never contribute a string to one.
-    """
+@dataclass(frozen=True, slots=True)
+class _WorkerResult:
+    state: Literal["filled", "failed"]
+    acted: Literal["no", "yes"]
+    stage: str | None
+
+
+def _read_result(path: str, operation_id: str) -> _WorkerResult | None:
     try:
         with open(path, "rb") as stream:
-            token = stream.read(_MAX_STAGE_BYTES + 1).decode("ascii", errors="replace")
-    except OSError:
+            raw = stream.read(_MAX_RESULT_BYTES + 1)
+        if len(raw) > _MAX_RESULT_BYTES:
+            return None
+        payload = json.loads(raw.decode("ascii"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    return _STAGE_CODES.get(token)
+    if not isinstance(payload, dict) or not _is_exact_version(payload.get("version"), _RESULT_VERSION):
+        return None
+    if payload.get("operation_id") != operation_id:
+        return None
+    state = payload.get("state")
+    acted = payload.get("acted")
+    if state == "filled" and set(payload) == {"version", "operation_id", "state", "acted"} and acted == "yes":
+        return _WorkerResult("filled", "yes", None)
+    if state != "failed" or set(payload) != {"version", "operation_id", "state", "acted", "stage"}:
+        return None
+    stage = payload.get("stage")
+    if acted not in {"no", "yes"} or not isinstance(stage, str) or stage not in _STAGE_CODES:
+        return None
+    return _WorkerResult("failed", acted, stage)  # type: ignore[arg-type]
+
+
+def _command_prefix() -> list[str]:
+    return [_MEM_SECRET, "run"]
 
 
 def _command(entry: _Entry) -> list[str]:
-    """The exact argv for one fill.
-
-    Every kind is wrapped in `mem-secret run <name> --`, whose only
-    manifest-derived argument is this entry's own derived vault name --
-    never a value, and never a name belonging to another entry.
-    """
-    names = entry.source.env_names(entry.policy_digest)
-    return [_MEM_SECRET, "run", *names, "--", *_WORKER]
+    return [*_command_prefix(), entry.env, "--", *_WORKER]
 
 
-def _job(entry: _Entry, *, space: str, stage_path: str) -> dict[str, _JobValue]:
-    """The nonsecret job the worker reads on stdin.
-
-    `stage_path` names a file this process just created, in a private
-    directory only it can name, for the worker to write one keyword into.
-    It is policy-free and value-free in both directions: nothing about it
-    tells the worker anything, and nothing it can hold tells this process
-    anything beyond which of its own codes to report.
-    """
-    job: dict[str, _JobValue] = {
+def _job(
+    entry: _Entry,
+    *,
+    target: CredentialTarget,
+    step: int,
+    operation_id: str,
+    result_path: str,
+) -> dict[str, object]:
+    selected = entry.step(step)
+    return {
         "version": _JOB_VERSION,
+        "operation_id": operation_id,
+        "ref": entry.ref,
         "kind": entry.kind,
-        "space": space,
+        "policy_revision": entry.policy_revision,
+        "secret_version": entry.secret_version,
+        "policy_digest": entry.policy_digest,
+        "step": step,
+        "assignments": selected.to_json(),
         "origins": list(entry.origins),
-        "fields": list(entry.field_selectors),
-        "stage_path": stage_path,
+        "target": target.to_json(),
+        "source": entry.source.source_policy(),
+        "secret_env": entry.env,
+        "result_path": result_path,
     }
-    job.update(entry.source.source_policy())
-    job.update(entry.source.job_auth(entry.policy_digest))
-    return job
 
 
 class CredentialBroker:
-    """Fills one configured credential by launching one worker subprocess.
+    """Expose policy checks and typed refusals for unsupported UI sinks."""
 
-    The broker validates policy and the caller's target, then gets out of
-    the way: it never reads a secret, never talks to a browser itself,
-    and never inspects what the worker did beyond that worker's exit
-    status. Every failure -- an untrusted or unreadable manifest, an
-    unknown ref, a malformed target, a missing `mem-secret`, a nonzero
-    exit, a hung child -- surfaces as a `CredentialError` carrying one
-    fixed code.
-
-    Nothing is cached between calls. Policy is loaded and re-validated on
-    every `check` and every `fill_browser`, so a manifest edited or
-    revoked a moment ago governs the next fill instead of a snapshot
-    taken when this object happened to be built.
-
-    The two underscore-prefixed constructor arguments are this repo's own
-    test seams -- the worker runner and the policy loader -- and neither
-    widens what an in-process caller can do. Substituted policy still
-    only names vault keys derived from itself, and a key nobody enrolled
-    is empty; anyone who can pass either argument already decides what
-    this process executes.
-    """
-
-    __slots__ = ("_policy", "_run")
+    __slots__ = ("_policy", "_run", "_state")
 
     def __init__(
         self,
         *,
         _run: _WorkerRunner = _run_worker,
         _policy: _PolicyLoader = CredentialManifest.load,
+        _state: _CredentialStateProtocol = _STATE,
     ) -> None:
         self._run = _run
         self._policy = _policy
+        self._state = _state
 
     def check(self) -> tuple[str, ...]:
-        """Every configured ref, sorted."""
         return self._policy().refs
 
-    def fill_browser(self, ref: str, *, space: str) -> CredentialReceipt:
-        """Fill `ref` into its configured fields in a live ego-browser taskspace.
-
-        One call, one worker, one bounded window: an entry declaring more
-        than one field has them filled in the declared order on one
-        proven document, because the digest that authorized the entry
-        covered that whole ordered list. One value, too -- a form asking
-        for two *different* secrets is two refs, each authorized on its
-        own, never one value repeated.
-
-        A failed fill says which stage it stopped in. The private
-        directory that carries that answer back is created here and gone
-        before this returns, either way.
-        """
-        validated = _require_ref(ref)
-        target = _require_space(space)
-        entry = self._policy()._require(validated)
-        directory = tempfile.mkdtemp(prefix="macos-harness-fill-")
-        stage_path = os.path.join(directory, _STAGE_NAME)
-        try:
-            os.close(os.open(stage_path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600))
-            job = json.dumps(
-                _job(entry, space=target, stage_path=stage_path),
-                separators=(",", ":"),
-                ensure_ascii=False,
-            ).encode("utf-8")
-            if self._invoke(_command(entry), job, entry.source.timeout_seconds) != 0:
-                raise CredentialError(_read_stage(stage_path) or _Code.FILL_FAILED)
-        except OSError:
-            raise CredentialError(_Code.UNAVAILABLE) from None
-        finally:
-            try:
-                os.unlink(stage_path)
-            except OSError:
-                pass
-            try:
-                os.rmdir(directory)
-            except OSError:
-                pass
-        return CredentialReceipt(
-            credential_ref=validated,
-            provider=entry.source.provider,
-        )
-
-    def fill_native(self, ref: str, *, app: str) -> NoReturn:
-        """Refuse, always, and say which two paths do work.
-
-        Typing a provisioned credential into a native app is out of scope
-        by review, not by omission: see SECURITY.md. A native text field
-        offers nothing this harness could check before typing -- no
-        origin, no document identity, no readback that proves *which*
-        process received the keystrokes -- so the browser sink's whole
-        proof chain has no native equivalent.
-
-        This exists so that asking gets a typed answer naming the two
-        sanctioned paths rather than an `AttributeError` and a guess. It
-        never validates its arguments first: a ref typo must not be
-        reported as the reason, because the reason is the sink.
-        """
+    def fill_browser(
+        self,
+        ref: str,
+        *,
+        space_id: int,
+        space_name: str,
+        tab_id: str,
+        step: int,
+        bundle_revision: str | None = None,
+    ) -> NoReturn:
         raise CredentialError(_Code.UNSUPPORTED_SINK)
 
-    def _invoke(self, command: list[str], job: bytes, timeout: float) -> int:
-        """Run the worker, collapsing every possible failure to a fixed code.
+    def fill_native(self, ref: str, *, app: str) -> NoReturn:
+        raise CredentialError(_Code.UNSUPPORTED_SINK)
 
-        The blanket `except Exception` is the point, not sloppiness: this
-        is the redaction boundary, and a runner that raises something
-        unforeseen must not be able to carry its message -- which could
-        quote a command, an environment, or a provider's output -- past
-        here. `from None` keeps the original exception out of the chained
-        traceback for the same reason.
-        """
+    def _invoke(
+        self,
+        command: list[str],
+        job: bytes,
+        timeout: float,
+        operation_id: str,
+    ) -> int:
         try:
             return self._run(command, job=job, timeout=timeout)
         except subprocess.TimeoutExpired:
-            raise CredentialError(_Code.TIMEOUT) from None
+            raise CredentialError(
+                _Code.TIMEOUT,
+                operation_id=operation_id,
+                acted="unknown",
+            ) from None
         except OSError:
-            raise CredentialError(_Code.WORKER_UNAVAILABLE) from None
-        except Exception:  # noqa: BLE001 - the redaction boundary: no message escapes
-            raise CredentialError(_Code.UNAVAILABLE) from None
+            raise CredentialError(
+                _Code.WORKER_UNAVAILABLE,
+                operation_id=operation_id,
+                acted="no",
+            ) from None
+        except CredentialError as exc:
+            raise CredentialError(
+                exc.code,
+                operation_id=operation_id,
+                acted="no",
+            ) from None
+        except Exception:  # noqa: BLE001 - redaction boundary for injected runners
+            raise CredentialError(
+                _Code.UNAVAILABLE,
+                operation_id=operation_id,
+                acted="unknown",
+            ) from None

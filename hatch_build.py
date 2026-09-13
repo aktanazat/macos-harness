@@ -15,8 +15,9 @@ py3-none-any.
 No bundled binary at all leaves the wheel tagged py3-none-any: a wheel that
 does not carry a native binary must never claim native macOS support. But a
 binary that *is* present and fails validation -- wrong build host, wrong
-file type, wrong permissions, the wrong architecture set, a broken
-signature, or an unparseable deployment target -- fails the wheel build
+file type, wrong permissions, the wrong architecture set, a package/native
+version mismatch, or a non-ad-hoc or broken all-architecture signature --
+fails the wheel build
 outright instead of falling back to py3-none-any. Falling back would still
 embed the unverified Mach-O in the wheel via the `artifacts` glob in
 pyproject.toml while the wheel's own tag claims it is pure and
@@ -27,6 +28,7 @@ exists to prevent.
 from __future__ import annotations
 
 import platform
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -35,6 +37,8 @@ from typing import TypedDict
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 _AGENT_RELATIVE_PATH = Path("src/macos_harness/bin/macos-harness-agent")
+_PACKAGE_VERSION_RELATIVE_PATH = Path("src/macos_harness/_version.py")
+_VERSION_PATTERN = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.MULTILINE)
 _REQUIRED_ARCHS = frozenset({"arm64", "x86_64"})
 _REQUIRED_MODE = 0o755
 
@@ -68,6 +72,7 @@ class NativeAgentTagHook(BuildHookInterface):
             return  # no bundled binary: ship the existing pure py3-none-any wheel
 
         macos_version = _validate_bundled_universal2(binary)
+        _validate_bundled_agent_version(binary, _package_version(Path(self.root)))
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-macosx_{macos_version}_universal2"
 
@@ -80,8 +85,8 @@ def _bundled_agent_present(binary: Path) -> bool:
 
 
 def _validate_bundled_universal2(binary: Path) -> str:
-    """Returns "<major>_<minor>" for a genuine, ad-hoc-signed arm64+x86_64
-    Mach-O built at exactly that deployment target. Raises
+    """Returns "<major>_<minor>" for an exact, ad-hoc-signed arm64+x86_64
+    Mach-O whose signature covers both slices. Raises
     BundledAgentValidationError for anything else."""
     if platform.system() != "Darwin":
         raise BundledAgentValidationError(
@@ -105,8 +110,16 @@ def _validate_bundled_universal2(binary: Path) -> str:
             f"{binary} must contain exactly {sorted(_REQUIRED_ARCHS)}, `lipo -archs` reported {got!r}"
         )
 
-    if _run(["codesign", "--verify", "--strict", str(binary)]) is None:
-        raise BundledAgentValidationError(f"{binary} failed `codesign --verify --strict`")
+    if _run(["codesign", "--verify", "--strict", "--all-architectures", str(binary)]) is None:
+        raise BundledAgentValidationError(
+            f"{binary} failed `codesign --verify --strict --all-architectures`"
+        )
+
+    signature_details = _run_combined(
+        ["codesign", "--display", "--verbose=4", str(binary)]
+    )
+    if signature_details is None or "Signature=adhoc" not in signature_details.splitlines():
+        raise BundledAgentValidationError(f"{binary} is not ad-hoc signed")
 
     load_commands = _run(["otool", "-l", str(binary)])
     if load_commands is None:
@@ -148,8 +161,41 @@ def _max_minos_version(load_commands: str, binary: Path) -> str:
     return f"{major}_{minor}"
 
 
+def _package_version(root: Path) -> str:
+    version_file = root / _PACKAGE_VERSION_RELATIVE_PATH
+    match = _VERSION_PATTERN.search(version_file.read_text(encoding="utf-8"))
+    if match is None:
+        raise BundledAgentValidationError(
+            f"no __version__ assignment found in package version source {version_file}"
+        )
+    return match.group(1)
+
+
+def _validate_bundled_agent_version(binary: Path, expected_version: str) -> None:
+    reported = _run([str(binary), "--version"])
+    actual_version = reported.strip() if reported is not None else None
+    if actual_version != expected_version:
+        raise BundledAgentValidationError(
+            f"{binary} reports agent version {actual_version!r}, "
+            f"expected package version {expected_version!r}"
+        )
+
+
 def _run(command: list[str]) -> str | None:
     try:
         return subprocess.run(command, capture_output=True, check=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _run_combined(command: list[str]) -> str | None:
+    try:
+        return subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=True,
+            text=True,
+        ).stdout
     except (OSError, subprocess.CalledProcessError):
         return None

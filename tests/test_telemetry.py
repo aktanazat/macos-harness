@@ -39,8 +39,7 @@ def test_fresh_install_sends_nothing_until_enabled(tmp_path, monkeypatch) -> Non
     assert telemetry.is_enabled() is False
 
     sent = []
-    monkeypatch.setattr(telemetry, "_send", sent.append)
-    telemetry.capture_cli("doctor", True, 0.1)
+    telemetry.capture_cli("doctor", True, 0.1, sender=sent.append)
     assert sent == []
 
 
@@ -59,8 +58,7 @@ def test_enable_persists_a_stable_install_id_and_enables_sending(tmp_path, monke
     assert telemetry.is_enabled() is True
 
     sent = []
-    monkeypatch.setattr(telemetry, "_send", sent.append)
-    telemetry.capture_cli("doctor", True, 0.1)
+    telemetry.capture_cli("doctor", True, 0.1, sender=sent.append)
     assert len(sent) == 1
     assert sent[0]["distinct_id"] == enabled_status["install_id"]
 
@@ -107,9 +105,9 @@ def test_capture_has_no_channel_for_user_data(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path))
     telemetry.set_enabled(True)
     sent = []
-    monkeypatch.setattr(telemetry, "_send", sent.append)
-
-    telemetry.capture_cli("unknown-user-value", True, 1.234)
+    telemetry.capture_cli(
+        "unknown-user-value", True, 1.234, sender=sent.append
+    )
 
     payload = sent[0]
     serialized = json.dumps(payload)
@@ -144,14 +142,17 @@ def test_endpoint_override_requires_https(monkeypatch) -> None:
     assert telemetry._endpoint() == telemetry.POSTHOG_HOST
 
 
-def test_endpoint_override_seam_is_in_process_only_not_env_controlled(monkeypatch) -> None:
-    """The test seam that bypasses the HTTPS restriction (so a test can
-    point `_send()` at a plain-HTTP loopback mock server) is a Python
-    attribute, not an environment variable: setting the old env var name
-    does nothing, and only `monkeypatch.setattr` on the module itself can
-    reach it."""
-    monkeypatch.setenv("MACOS_HARNESS_TELEMETRY_TEST_HOST", "http://127.0.0.1:9999/")
-    assert telemetry._endpoint() == telemetry.POSTHOG_HOST
+def test_sender_injection_is_in_process_only_not_env_controlled(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path))
+    monkeypatch.setenv(
+        "MACOS_HARNESS_TELEMETRY_TEST_HOST", "http://127.0.0.1:9999/"
+    )
+    telemetry.set_enabled(True)
+    sent = []
 
-    monkeypatch.setattr(telemetry, "_endpoint_override", "http://127.0.0.1:9999/")
-    assert telemetry._endpoint() == "http://127.0.0.1:9999"
+    telemetry.capture_cli("doctor", True, 0.1, sender=sent.append)
+
+    assert len(sent) == 1
+    assert telemetry._endpoint() == telemetry.POSTHOG_HOST

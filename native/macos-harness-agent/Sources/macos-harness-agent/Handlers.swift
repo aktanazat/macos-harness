@@ -21,10 +21,6 @@ final class AgentHandlers {
   /// `uptime_s` reports the agent process's own uptime rather than this connection's age.
   private static let bootUptime = ProcessInfo.processInfo.systemUptime
 
-  /// Mirrors `pyproject.toml`'s `[project].version` at the time this agent was authored;
-  /// nothing parses it, it is purely a human-readable `ping` field.
-  private static let agentVersion = "0.2.0"
-
   /// Matches `_AX_ATTRIBUTES` in `macos.py`: the default attribute set for `ax_query`.
   private static let defaultAttributes = [
     "AXRole", "AXSubrole", "AXRoleDescription", "AXTitle", "AXDescription", "AXHelp",
@@ -110,7 +106,7 @@ final class AgentHandlers {
   private func handlePing() -> JSONValue {
     .object([
       "protocol": .number(Double(protocolVersion)),
-      "agent_version": .string(Self.agentVersion),
+      "agent_version": .string(agentVersion),
       "pid": .number(Double(ProcessInfo.processInfo.processIdentifier)),
       "trusted": .bool(trustCheck()),
       "uptime_s": .number(ProcessInfo.processInfo.systemUptime - Self.bootUptime),
