@@ -242,6 +242,13 @@ t = mac.text("iPhone Mirroring")      # a later run
 mac.do.click(element=t[3], app="iPhone Mirroring")
 ```
 
+On iPhone Mirroring, `text` and every input first check that the window
+shows the phone. When it shows the Mac's own screen instead (connecting,
+timed out, iPhone in use) or cannot be read (the Mac locked), they raise
+`window.changed` with reason `phone_not_shown`, the screen's words in
+`says`, and a line beginning "This needs you:". Relay that line; never
+press its buttons.
+
 ## Across runs
 
 `see` keeps a record beside each PNG (`<png>.json`). In a later run,

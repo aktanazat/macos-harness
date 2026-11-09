@@ -40,6 +40,15 @@ follows [Semantic Versioning](https://semver.org/).
   tokens against 1,100 to 1,700 for its screenshot. It needs Screen
   Recording.
 
+- `mac.text` on iPhone Mirroring, and every input to it, first checks that
+  its window shows the phone: the phone's picture carries no accessibility
+  text, and the Mac's own screens in its place (connecting, timed out,
+  iPhone in use) do. Otherwise it refuses with `window.changed`, reason
+  `phone_not_shown`, quoting that screen in `says` and saying in one line
+  what the person must do; an input sends nothing and reports
+  `acted="no"`. A window accessibility cannot read, as with the Mac
+  locked, is refused too. The check takes about 1 ms.
+
 - `MacOS(agent_id=)`, CLI `--agent-id`, and `MACOS_HARNESS_AGENT_ID` give
   each agent a named pointer with a stable color, without moving the
   physical cursor. Named pointers mark Accessibility actions and appear

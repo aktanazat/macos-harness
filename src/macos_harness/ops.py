@@ -480,13 +480,16 @@ def _atomic_press_acted(exc: MacOSError) -> Acted:
 def _sent_nothing(exc: MacOSError) -> bool:
     """Whether a dispatch that raised ``exc`` stopped before any input
     left: keyboard focus moved off its element first, the deadline ran
-    out first, or the person at this Mac never paused their own input.
+    out first, the person at this Mac never paused their own input, or
+    iPhone Mirroring was not showing the phone.
     A `_BlockedEffect` always comes after some input left."""
     if isinstance(exc, _BlockedEffect):
         return False
     reason = exc.details.get("reason")
     if isinstance(exc, FocusChangedError):
         return reason == "focus_moved_before_dispatch"
+    if exc.code == ErrorCode.WINDOW_CHANGED.value:
+        return reason == "phone_not_shown"
     return exc.code == ErrorCode.TIMEOUT.value and reason in {
         "deadline_exhausted_before_dispatch", "person_active",
     }

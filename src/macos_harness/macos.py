@@ -404,6 +404,8 @@ _NOTIFICATION_CENTER = "com.apple.notificationcenterui"
 _NOTIFICATION_SUBROLES = frozenset({"AXNotificationCenterBanner", "AXNotificationCenterAlert"})
 _NOTIFICATION_TEXTS = ("title", "subtitle", "body")
 _NOTIFICATION_BUTTON = "action_button"
+_PHONE_MIRRORING = "com.apple.ScreenContinuity"
+_PHONE_SCREEN_NODES = 40
 _BUTTONS = {
     "left": (AS.kCGMouseButtonLeft if AS else 0),
     "right": (AS.kCGMouseButtonRight if AS else 1),
@@ -2872,11 +2874,14 @@ class MacOS:
         is printed, as in a later run, ``text[3]`` refuses when t3 is not
         the line that look showed, at the same place in the window. ``query``
         shows only the lines that hold it, or else any of its words of
-        three letters or more."""
+        three letters or more. iPhone Mirroring showing one of the Mac's
+        screens instead of the phone (connecting, timed out, iPhone in
+        use) refuses, quoting that screen and saying what you must do."""
         self._ensure_screen_recording()
         if query is not None and not isinstance(query, str):
             raise MacOSError("query must be a string", code=ErrorCode.BAD_REQUEST)
         _, info = self._resolve_app(app)
+        self._require_phone_shown(int(info["pid"]), info["bundle_id"])
         window = self._app_window(info, window_id, 0)
         number = int(window["window_id"])
         # Vision misses small text drawn a pixel per point, as on iPhone
@@ -6281,9 +6286,11 @@ class MacOS:
         An input naming only the app skips the window listing when that
         look was of the app's first window. Without Screen Recording, a
         window, or a capture it keeps what it held, and the input goes out
-        regardless."""
+        regardless. First, an input to iPhone Mirroring not showing the
+        phone is refused (`_require_phone_shown`), with nothing sent."""
         if pid is None:
             return
+        self._require_phone_shown(pid)
         try:
             first_of = None
             picture = None
@@ -6323,6 +6330,56 @@ class MacOS:
                 picture.still = (earlier, picture.capture)
         except MacOSError:
             return
+
+    def _require_phone_shown(self, pid: int, bundle_id: str | None = None) -> None:
+        """Refuse when ``pid`` is iPhone Mirroring and its window shows one
+        of the Mac's own screens (connecting, timed out, iPhone in use)
+        instead of the phone, or cannot be read. The phone's picture
+        carries no accessibility text and each of those screens does, so
+        this costs one accessibility walk of a few nodes. The walk stops
+        at `_PHONE_SCREEN_NODES`: with the Mac locked, the window's
+        contents lead back to the app and its menus without end. Reading
+        that window would pass the Mac's words off as the phone's, and an
+        input would press its buttons or go nowhere."""
+        if bundle_id is None:
+            running = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+            bundle_id = running.bundleIdentifier() if running is not None else None
+        if bundle_id != _PHONE_MIRRORING:
+            return
+        try:
+            pending = self._ax_windows(pid)
+        except MacOSError:
+            pending = []
+        readable = bool(pending)
+        words: list[str] = []
+        walked = 0
+        while pending and readable:
+            walked += 1
+            readable = walked <= _PHONE_SCREEN_NODES
+            values = self._copy_attributes(
+                pending.pop(0), ("AXRole", "AXValue", "AXTitle", "AXDescription", "AXChildren")
+            )
+            if values["AXRole"] in ("AXStaticText", "AXButton"):
+                words.extend(
+                    str(value) for value in (values["AXValue"], values["AXTitle"], values["AXDescription"])
+                    if isinstance(value, str) and value.strip()
+                )
+            pending.extend(values["AXChildren"] or ())
+        if readable and not words:
+            return
+        says = " / ".join(dict.fromkeys(words)) if readable else ""
+        raise MacOSError(
+            (
+                f"This needs you: iPhone Mirroring is not showing your iPhone; it says: {says}. "
+                "Lock your iPhone, keep it near the Mac and clear that window, then tell me."
+                if readable else
+                "This needs you: iPhone Mirroring's window cannot be read; the Mac may be locked "
+                "or the window on another desktop. Unlock the Mac and bring the window here, then "
+                "tell me."
+            ) + " I never unlock the phone or type a passcode",
+            code=ErrorCode.WINDOW_CHANGED,
+            details={"reason": "phone_not_shown", "says": says},
+        )
 
     # --- direct visual and keyboard input -------------------------------
 

@@ -316,3 +316,106 @@ def test_a_line_read_goes_only_to_a_click_given_its_match(
 
     assert (caught.value.code, mac.posted) == (ErrorCode.BAD_REQUEST, [])
     assert "click(element=)" in str(caught.value)
+
+
+# iPhone Mirroring's window, as accessibility read it on macOS 27.0.1.
+_PHONE_SHOWN = {"AXRole": "AXWindow", "AXChildren": [{"AXRole": "AXGroup"}]}
+_TIMED_OUT = {
+    "AXRole": "AXWindow",
+    "AXChildren": [
+        {
+            "AXRole": "AXGroup",
+            "AXChildren": [
+                {"AXRole": "AXImage", "AXDescription": "iPhoneOff"},
+                {"AXRole": "AXStaticText", "AXValue": "Timed Out"},
+                {"AXRole": "AXStaticText", "AXValue": "iPhone Mirroring timed out connecting."},
+                {"AXRole": "AXButton", "AXTitle": "Connect"},
+            ],
+        }
+    ],
+}
+# With the Mac locked, the window's contents lead back to the app.
+_LOOPING: dict[str, object] = {"AXRole": "AXApplication", "AXChildren": []}
+_LOOPING["AXChildren"] = [_LOOPING, {"AXRole": "AXMenuBar"}]
+
+
+class _Mirroring(_Panel):
+    """`_Panel` as iPhone Mirroring, whose window accessibility reads as
+    ``screen``; ``None`` is a window accessibility cannot reach."""
+
+    def __init__(self, home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        super().__init__(home)
+        self.screen: dict[str, object] | None = _PHONE_SHOWN
+        info = {**_INFO, "bundle_id": "com.apple.ScreenContinuity"}
+        monkeypatch.setattr(self, "_resolve_app", lambda query: (object(), info))
+
+        class Running:
+            @staticmethod
+            def runningApplicationWithProcessIdentifier_(pid: int) -> object:
+                return type("App", (), {"bundleIdentifier": lambda self: info["bundle_id"]})()
+
+        monkeypatch.setattr("macos_harness.macos.NSRunningApplication", Running)
+
+    def _ax_windows(self, pid: int) -> list[object]:
+        if self.screen is None:
+            raise MacOSError("Read AXWindows failed", code=ErrorCode.AX_ERROR)
+        return [self.screen]
+
+    @staticmethod
+    def _copy_attributes(element: object, attributes: object, *, checked: bool = False) -> dict:
+        assert isinstance(element, dict)
+        return {name: element.get(name) for name in attributes}
+
+    def _post_click(
+        self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int,
+    ) -> bool:
+        """Pictures the window first, as a real click does."""
+        self._hold_before_input(pid, window.window_id)
+        return super()._post_click(pid, point, window, button=button, clicks=clicks)
+
+
+def test_a_mirroring_window_that_shows_the_phone_reads_as_any_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert '[t2] "Continue"' in str(_Mirroring(tmp_path, monkeypatch).text("Panel"))
+
+
+@pytest.mark.parametrize(
+    ("screen", "says"),
+    [
+        (_TIMED_OUT, "Timed Out / iPhone Mirroring timed out connecting. / Connect"),
+        (None, ""),
+        (_LOOPING, ""),
+    ],
+    ids=["timed-out", "unreachable", "mac-locked"],
+)
+def test_a_mirroring_window_not_showing_the_phone_reads_nothing_and_says_what_to_do(
+    screen: dict[str, object] | None, says: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Mac's own screen would read as the phone's, its Connect
+    button as a line to click."""
+    mac = _Mirroring(tmp_path, monkeypatch)
+    mac.screen = screen
+
+    with pytest.raises(MacOSError) as caught:
+        mac.text("Panel")
+
+    assert (caught.value.code, caught.value.details["reason"], caught.value.details["says"]) == (
+        ErrorCode.WINDOW_CHANGED, "phone_not_shown", says,
+    )
+    assert str(caught.value).startswith("This needs you: ")
+
+
+@pytest.mark.parametrize("click", _CLICKS, ids=["click", "do-click"])
+def test_a_click_on_a_line_read_before_mirroring_dropped_posts_nothing(
+    click: Callable[[_Panel, object], object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mac = _Mirroring(tmp_path, monkeypatch)
+    line = _line(mac, "Continue")
+    mac.screen = _TIMED_OUT
+
+    with pytest.raises(MacOSError) as caught:
+        click(mac, line)
+
+    assert (caught.value.details["reason"], mac.posted) == ("phone_not_shown", [])
+    assert not isinstance(caught.value, OperationError) or caught.value.receipt.acted is Acted.NO
