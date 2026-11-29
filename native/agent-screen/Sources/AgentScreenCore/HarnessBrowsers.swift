@@ -29,9 +29,14 @@ public enum HarnessBrowsers {
   /// "ladybird" when the one daemon of an older harness drives Ladybird, else "safari".
   static func mode(at url: URL) -> String {
     guard let data = try? Data(contentsOf: url),
-          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          object["mode"] as? String == "ladybird" else { return "safari" }
+          let choice = try? JSONDecoder().decode(Choice.self, from: data),
+          choice.mode == "ladybird" else { return "safari" }
     return "ladybird"
+  }
+
+  /// browser.json, as `browser mode` writes it.
+  private struct Choice: Decodable {
+    let mode: String?
   }
 
   public static func places(bundleID: String?, driven: Set<String> = driven()) -> Bool {
