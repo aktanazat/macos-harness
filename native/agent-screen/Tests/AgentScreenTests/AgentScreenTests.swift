@@ -319,19 +319,43 @@ final class FrontmostTests: XCTestCase {
   }
 }
 
-/// The browser harness drives Safari and Ladybird Harness at once; on 11-27 the companion moved
-/// every Ladybird agent window to his screen a second after the harness put it on the Agents
-/// display. Other browsers, his own Ladybird among them, are his.
+/// The browser harness drives Safari and Ladybird Harness, each through a daemon of its own since
+/// 11-29; on 11-27 the companion moved every Ladybird agent window to his screen a second after
+/// the harness put it on the Agents display, and in Ladybird mode under one daemon it left five of
+/// his Safari windows on the Agents display. Other browsers, his own Ladybird among them, are his.
 final class HarnessBrowsersTests: XCTestCase {
-  func testTheHarnessPlacesSafariAndItsLadybirdCopies() {
-    XCTAssertTrue(HarnessBrowsers.places(bundleID: "com.apple.Safari"))
-    XCTAssertTrue(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.Harness"))
-    XCTAssertTrue(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.HarnessTest"))
+  func testWithADaemonForEachBrowserTheHarnessPlacesSafariAndItsLadybirdCopies() {
+    let both: Set<String> = ["safari", "ladybird"]
+    XCTAssertTrue(HarnessBrowsers.places(bundleID: "com.apple.Safari", driven: both))
+    XCTAssertTrue(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.Harness", driven: both))
+    XCTAssertTrue(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.HarnessTest", driven: both))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird", driven: both))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "com.google.Chrome", driven: both))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: nil, driven: both))
   }
 
-  func testOtherBrowsersAreHis() {
-    XCTAssertFalse(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird"))
-    XCTAssertFalse(HarnessBrowsers.places(bundleID: "com.google.Chrome"))
-    XCTAssertFalse(HarnessBrowsers.places(bundleID: nil))
+  func testABrowserNoDaemonDrivesIsHis() {
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "com.apple.Safari", driven: ["ladybird"]))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.Harness", driven: ["safari"]))
+  }
+
+  func testTheDaemonsAreTheLaunchdJobsOrTheOneDaemonsMode() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let jobs = home.appendingPathComponent("Library/LaunchAgents")
+    let data = home.appendingPathComponent(".local/share/browser-harness")
+    try FileManager.default.createDirectory(at: jobs, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let job = { (label: String) in try Data().write(to: jobs.appendingPathComponent("\(label).plist")) }
+    // One daemon, before 11-29: the browser browser.json names, Safari by default.
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["safari"])
+    try job("at.aktan.browser-harness.daemon")
+    try Data(#"{"bundle":"org.ladybird.Ladybird.Harness","mode":"ladybird"}"#.utf8).write(to: data.appendingPathComponent("browser.json"))
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["ladybird"])
+    // A daemon for each browser: both, whatever the default.
+    try job("at.aktan.browser-harness.daemon.ladybird")
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["safari", "ladybird"])
+    try FileManager.default.removeItem(at: jobs.appendingPathComponent("at.aktan.browser-harness.daemon.plist"))
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["ladybird"])
   }
 }
