@@ -1,28 +1,42 @@
 import Foundation
 
-/// The browser the browser harness drives, whose windows on the agents' display are the
-/// harness's to place: Safari, or in Ladybird mode the Ladybird copies its installer makes
-/// (`Ladybird Harness`, and the test copy `Ladybird Harness Test`). The harness's own sweeps
-/// send its windows home and move windows holding only his tabs to his screen, so the companion
-/// leaves them alone. Until 11-27 only Safari was listed, and the companion moved every Ladybird
-/// agent window to his screen about a second after the harness put it on the Agents display.
-/// The browser the harness does not drive is his alone: in Ladybird mode five of his Safari
-/// windows sat on the Agents display, which no harness sweep looks at.
+/// The browsers the browser harness drives, whose windows on the agents' display are the
+/// harness's to place: Safari, and the Ladybird copies its installer makes (`Ladybird Harness`,
+/// and the test copy `Ladybird Harness Test`). The harness's own sweeps send its windows home and
+/// move windows holding only his tabs to his screen, so the companion leaves them alone. Until
+/// 11-27 only Safari was listed, and the companion moved every Ladybird agent window to his screen
+/// about a second after the harness put it on the Agents display. A browser no harness daemon
+/// drives is his alone: in Ladybird mode five of his Safari windows sat on the Agents display,
+/// which no harness sweep looks at.
+///
+/// Since 11-29 the harness runs a daemon for each browser at once, each with its own launchd job;
+/// a Mac whose harness predates that runs one daemon, for the browser `browser mode` chose.
 public enum HarnessBrowsers {
-  /// Where `browser mode` keeps the harness's browser.
-  public static let choice = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".local/share/browser-harness/browser.json")
+  public static let home = FileManager.default.homeDirectoryForCurrentUser
 
-  /// "ladybird" when the harness drives Ladybird, else "safari", its default.
-  public static func mode(at url: URL = choice) -> String {
+  /// The browsers whose harness daemon this Mac runs.
+  public static func driven(home: URL = home) -> Set<String> {
+    let jobs = home.appendingPathComponent("Library/LaunchAgents")
+    let job = { (label: String) in
+      FileManager.default.fileExists(atPath: jobs.appendingPathComponent("\(label).plist").path)
+    }
+    if job("at.aktan.browser-harness.daemon.ladybird") {
+      return job("at.aktan.browser-harness.daemon") ? ["safari", "ladybird"] : ["ladybird"]
+    }
+    return [mode(at: home.appendingPathComponent(".local/share/browser-harness/browser.json"))]
+  }
+
+  /// "ladybird" when the one daemon of an older harness drives Ladybird, else "safari".
+  static func mode(at url: URL) -> String {
     guard let data = try? Data(contentsOf: url),
           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           object["mode"] as? String == "ladybird" else { return "safari" }
     return "ladybird"
   }
 
-  public static func places(bundleID: String?, mode: String = mode()) -> Bool {
+  public static func places(bundleID: String?, driven: Set<String> = driven()) -> Bool {
     guard let bundleID else { return false }
-    return mode == "ladybird" ? bundleID.hasPrefix("org.ladybird.Ladybird.Harness") : bundleID == "com.apple.Safari"
+    if bundleID == "com.apple.Safari" { return driven.contains("safari") }
+    return bundleID.hasPrefix("org.ladybird.Ladybird.Harness") && driven.contains("ladybird")
   }
 }
