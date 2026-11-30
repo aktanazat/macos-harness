@@ -1517,6 +1517,8 @@ class _Host(Protocol):
     ) -> tuple[dict[str, JSONValue], dict[str, JSONValue]]: ...
     def _shortcut_types(self, key: str) -> bool: ...
     def _open_documents(self, pid: int, documents: Sequence[Path], *, timeout: float) -> int: ...
+    def _require_agents_app(self, pid: int, doing: str) -> None: ...
+    def _script_through_door(self, source: str, *, timeout: float) -> None: ...
     def _window_documents(self, pid: int) -> list[str]: ...
     def _general_pasteboard(self) -> pasteboard.Board: ...
 
@@ -2964,6 +2966,8 @@ class Operations:
                     )
                 )
 
+            host._script_through_door(source, timeout=deadline.remaining())
+
             if once is not None:
                 assert fingerprint is not None
                 action = self._ledger.reserve(once, "run", fingerprint)
@@ -3618,7 +3622,8 @@ class Operations:
         took = 0
 
         def prepare(host: _Host, pid: int, deadline: _Deadline) -> None:
-            del host, pid, deadline
+            del deadline
+            host._require_agents_app(pid, "opening files in it")
 
         def dispatch(host: _Host, pid: int, deadline: _Deadline) -> None:
             nonlocal frontmost, took

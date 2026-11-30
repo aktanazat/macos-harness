@@ -25,7 +25,7 @@ After a failed verified burst, switch mode or stop; never repeat keys, clicks or
 
 ## Focus and input
 
-- Input goes to a running app's pid and never activates it. `mac.activate(app)` is the one request; declined both ways means hand off.
+- Input goes to a running app's pid and never activates it. `mac.activate(app)` is the one request; declined both ways means hand off. With an Agents display, activating, `AXFrontmost`, a script's `activate`, and `open_files` refuse an app agent-display did not claim for agents (`not_agents_app`).
 - A background target becoming frontmost raises `FocusChangedError`; never restore focus.
 - Clicks go to the app's frontmost window under the point; a point over none raises `bad_request`.
 - An inactive app drops menu shortcuts (`cmd+a`) and the first click in text views; the result's `target_is_frontmost` and `note` say so. Fix: `mac.activate(app)` first or `mac.do.press`.
@@ -36,7 +36,7 @@ After a failed verified burst, switch mode or stop; never repeat keys, clicks or
 
 - Screenshot coordinates hold only while the window stays put; otherwise `window.changed`: take a fresh `see`.
 - `mac.see()` renders a window even behind others; `on_screen=False` may be stale.
-- `mac.launch(app)` starts without focus and waits for a window (`window=False` for windowless apps); `mac.relaunch(app)` restarts the same bundle.
+- `mac.launch(app)` starts without focus and waits for a window (`window=False` for windowless apps); `mac.relaunch(app)` restarts the same bundle. With an Agents display both start the app through `agent-display launch`, and `mac.script`/`mac.do.run` start a closed app they address the same way first; a shell `open -a` in a script is refused.
 - A running app with no window: `mac.script('tell application id "<bundle id>" to reopen')`.
 - An ambiguous app name raises with ranked pids: pass the pid.
 - The agent pointer never moves the real cursor; `mac.move()` cannot hover.

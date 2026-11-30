@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -124,7 +125,7 @@ class _ScriptedOS(MacOS):
             return self.running
         return None
 
-    def _open_application(self, url: _Url, *, timeout: float) -> _Process:
+    def _open_application(self, url: _Url, *, timeout: float, window: bool = True) -> _Process:
         self.opened.append(str(url.path()))
         self.running = _Process(
             4242, name="TextEdit", path=str(url.path()), exits_after=self.exits_after
@@ -439,3 +440,94 @@ def test_a_name_stays_ambiguous_without_one_windowed_exact_match(query, names, w
         _Workspace(*processes, windowed=windowed).windows(query)
 
     assert caught.value.code == ErrorCode.APP_AMBIGUOUS
+
+
+# On 11-30 the agent screen companion had moved 212 agent windows to the
+# person's monitor: agents started and brought forward apps that nothing
+# marked as theirs. On a Mac that keeps the Agents display, apps start only
+# through `agent-display launch`, which claims them for the agents.
+
+
+@pytest.fixture
+def door(tmp_path, monkeypatch) -> Path:
+    """An Agents display on this test's Mac and an `agent-display` on PATH
+    that writes the arguments it got to ``argv`` and answers pid 4242.
+    Returns that ``argv`` file."""
+    displays = tmp_path / "agent-display" / "displays"
+    displays.mkdir(parents=True)
+    (displays / "Agents.json").write_text("{}")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "agent-display"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$(dirname "$0")/argv"\necho \'{"pid": 4242}\'\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    return bin_dir / "argv"
+
+
+class _DoorOS(_ScriptedOS):
+    """`_ScriptedOS` starting apps the way a real `MacOS` does."""
+
+    _open_application = MacOS._open_application
+
+
+def test_launch_on_a_mac_with_an_agents_display_starts_the_app_through_agent_display(door: Path) -> None:
+    mac = _DoorOS(resolved=_Process(4242, name="TextEdit", path=_TEXTEDIT, exits_after=None))
+
+    result = mac.launch("TextEdit")
+
+    assert door.read_text().split("\n")[:-1] == [
+        "launch", "--app", _TEXTEDIT, "--display", "Agents", "--timeout", "15",
+    ]
+    assert (result["launched"], result["app"]["pid"]) == (True, 4242)
+
+
+def test_activate_refuses_an_app_agent_display_did_not_claim(door: Path) -> None:
+    mac = _ScriptedOS(running=_Process(11, name="TextEdit", path=_TEXTEDIT, exits_after=None))
+
+    with pytest.raises(MacOSError, match="pid 11 is the person's app") as caught:
+        mac.activate("TextEdit")
+
+    assert caught.value.details["reason"] == "not_agents_app"
+
+
+def test_a_script_that_brings_forward_the_persons_app_never_runs(door: Path, monkeypatch) -> None:
+    ran: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: ran.append(command))
+    mac = _ScriptedOS(running=_Process(11, name="TextEdit", path=_TEXTEDIT, exits_after=None))
+
+    with pytest.raises(MacOSError, match="pid 11 is the person's app"):
+        mac.script('tell application "TextEdit" to activate')
+
+    assert ran == []
+
+
+def test_a_script_addressing_a_closed_app_starts_it_through_agent_display_first(
+    door: Path, monkeypatch
+) -> None:
+    real_run = subprocess.run
+    osascript: list[str] = []
+
+    def run(command, **options):
+        if command[0] != "/usr/bin/osascript":
+            return real_run(command, **options)
+        osascript.append(options["input"])
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    mac = _DoorOS(resolved=_Process(4242, name="TextEdit", path=_TEXTEDIT, exits_after=None))
+
+    mac.script('tell application "TextEdit" to make new document')
+
+    assert door.read_text().split("\n")[:3] == ["launch", "--app", _TEXTEDIT]
+    assert osascript == ['tell application "TextEdit" to make new document']
+
+
+def test_a_script_that_starts_an_app_with_shell_open_never_runs(door: Path, monkeypatch) -> None:
+    ran: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: ran.append(command))
+
+    with pytest.raises(MacOSError, match="open -a"):
+        _ScriptedOS().script('do shell script "open -g -a TextEdit"')
+
+    assert ran == []

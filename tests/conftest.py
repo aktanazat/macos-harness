@@ -48,6 +48,13 @@ def own_activity_socket(monkeypatch, tmp_path):
     monkeypatch.setattr(activity_module, "socket_path", lambda: str(tmp_path / "activity.sock"))
 
 
+@pytest.fixture(autouse=True)
+def own_agent_display(monkeypatch, tmp_path):
+    """Tests never start apps through, or read the claims of, an agent
+    display on this Mac; with no Agents display there, the door is off."""
+    monkeypatch.setattr(macos_module, "_AGENT_DISPLAY", tmp_path / "agent-display")
+
+
 _HOLD_INPUT = (
     "import fcntl, os, sys\n"
     "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
