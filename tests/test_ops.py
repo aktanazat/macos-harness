@@ -181,6 +181,12 @@ class FakeHost:
         if self.validation_error is not None:
             raise self.validation_error
 
+    def _require_agents_app(self, pid: int, doing: str) -> None:
+        del pid, doing
+
+    def _script_through_door(self, source: str, *, timeout: float) -> None:
+        del source, timeout
+
     def _validate_button(self, button: str) -> str:
         if button.casefold() not in {"left", "right", "middle"}:
             raise MacOSError(

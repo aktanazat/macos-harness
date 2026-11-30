@@ -5,9 +5,9 @@ import XCTest
 
 final class ClaimsFileTests: XCTestCase {
   /// Lines as agent-display writes them: sets in any order, `-` for none, `quitting` for an
-  /// app the companion is quitting.
+  /// app the companion is quitting. A blank or whitespace-only line is no claim.
   func testParsesAgentDisplayLines() {
-    let text = "812 7 4021,977 1 1 77,12\n913 8 - 0 0 -\n914 9 quitting 1 1 3\n-1 5 9 1 1 -\nnot a claim\n"
+    let text = "812 7 4021,977 1 1 77,12\n913 8 - 0 0 -\n   \n914 9 quitting 1 1 3\n-1 5 9 1 1 -\nnot a claim\n"
     XCTAssertEqual(ClaimsFile.parse(text, startOf: { _ in nil }), [
       Claim(pid: 812, start: 7, state: .active(owners: [977, 4021]), launched: true, wholeApp: true,
             windows: [12, 77]),
@@ -299,23 +299,29 @@ final class PowerTests: XCTestCase {
   }
 }
 
-final class FrontmostTests: XCTestCase {
-  /// The harness brings a claimed app forward in a pause of his typing: his last key is under
-  /// 2 s old, but the agent acted on the app just now, so its windows stay with the agents.
-  func testAnAgentsBringForwardWhileHeTypesIsNotHis() {
-    XCTAssertFalse(Frontmost.isHis(appClaimed: true, sincePerson: 0.5, sinceAgentActed: 0.1))
+/// On 11-30 the guard had moved 212 agent windows to his monitor because their app came forward;
+/// only a display change, or his own click, brings a window to his screen now.
+final class DisplayChangeTests: XCTestCase {
+  private let his = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+  private let agents = CGRect(x: 2560, y: 1440, width: 2560, height: 1440)
+
+  func testAWindowOnHisScreenBeforeTheChangeAndOnAgentsAfterGoesBack() {
+    var change = DisplayChange()
+    change.began(windows: [7: CGRect(x: 100, y: 100, width: 800, height: 600)], his: [his])
+    XCTAssertEqual(change.strays(onAgentDisplays: [7]), [7])
   }
 
-  func testAClaimedAppThatCameForwardByItselfIsNotHis() {
-    XCTAssertFalse(Frontmost.isHis(appClaimed: true, sincePerson: 60, sinceAgentActed: nil))
+  func testAnAgentWindowThatWasOnAgentsBeforeStays() {
+    var change = DisplayChange()
+    change.began(windows: [7: CGRect(x: 100, y: 100, width: 800, height: 600),
+                           9: CGRect(x: agents.minX + 20, y: agents.minY + 40, width: 800, height: 600)],
+                 his: [his])
+    XCTAssertEqual(change.strays(onAgentDisplays: [9]), [])
   }
 
-  func testHeBringsAClaimedAppForward() {
-    XCTAssertTrue(Frontmost.isHis(appClaimed: true, sincePerson: 0.5, sinceAgentActed: 30))
-  }
-
-  func testAnAppNoAgentClaimedIsHis() {
-    XCTAssertTrue(Frontmost.isHis(appClaimed: false, sincePerson: 60, sinceAgentActed: 0.1))
+  /// An app coming forward is no display change: with none begun, no window on Agents moves.
+  func testWithNoDisplayChangeNoWindowMoves() {
+    XCTAssertEqual(DisplayChange().strays(onAgentDisplays: [7, 9]), [])
   }
 }
 

@@ -36,7 +36,6 @@ enum Grabs {
   static func sendBack(_ id: CGWindowID) {
     guard let g = book.release(id) else { return }
     if let ax = axWindow(pid: g.pid, id: g.windowID) {
-      WindowGuard.returningWindow(g.windowID)
       setFrame(ax, g.home)
       log("sent a \(NSRunningApplication(processIdentifier: g.pid)?.localizedName ?? "pid \(g.pid)") window back to the agents' screen")
     }

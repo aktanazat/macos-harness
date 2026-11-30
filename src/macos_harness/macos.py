@@ -15,6 +15,7 @@ import operator
 import os
 import pwd
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -230,7 +231,8 @@ def _load_window_number_reader() -> Callable[[int, object], int] | None:
 _window_number = _load_window_number_reader() if AS else None
 
 
-def _process_start_time(pid: int) -> float:
+def _process_start_us(pid: int) -> int:
+    """When ``pid``'s process started, in microseconds since 1970."""
     if _process_info is None:
         raise MacOSError("Process start identity is unavailable", code=ErrorCode.UNSUPPORTED_OP)
     info = _ProcessBSDInfo()
@@ -243,7 +245,11 @@ def _process_start_time(pid: int) -> float:
                                            details={"pid": pid})
         raise MacOSError("Could not read the process start identity", code=ErrorCode.UNSUPPORTED_OP,
                          details={"pid": pid, "errno": error, "bytes_read": returned})
-    return info.pbi_start_tvsec + info.pbi_start_tvusec / 1_000_000
+    return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+
+
+def _process_start_time(pid: int) -> float:
+    return _process_start_us(pid) / 1_000_000
 
 
 def _ships_electron(executable: Path) -> bool:
@@ -660,8 +666,21 @@ def _menu_shortcut(character: object, modifiers: object) -> str | None:
     return "+".join((*names, character.casefold()))
 
 
-# The app an AppleScript addresses, by name or bundle ID.
-_SCRIPT_TARGET = re.compile(r'\btell application (?:id )?"([^"]+)"', re.IGNORECASE)
+# The apps an AppleScript or JavaScript for Automation source addresses, by
+# name or bundle ID: AppleScript starts each that is not running when the
+# script first sends it an event.
+_SCRIPT_APPS = re.compile(
+    r'\b(?:tell|activate|launch|run|reopen)\s+app(?:lication)?\s+(?:id\s+)?"([^"]+)"'
+    r'|\bApplication\(\s*["\']([^"\']+)["\']\s*\)',
+    re.IGNORECASE,
+)
+# A script command that brings an app forward.
+_SCRIPT_FORWARD = re.compile(
+    r"\bactivate\b|\breopen\b|\bset\s+(?:the\s+)?frontmost\b|\.frontmost\s*=\s*true", re.IGNORECASE
+)
+# A shell `open` that starts an app by name, bundle ID or bundle path, which
+# no door sees.
+_SHELL_OPEN_APP = re.compile(r"""(?<![\w.])open\s+(?:-\w+\s+)*(?:-[ab]\b|'[^']*\.app\b|\\?"[^"\\]*\.app\b|[^\s"';]*\.app\b)""")
 
 
 def _menu_miss(
@@ -802,9 +821,51 @@ def _character_key(character: str) -> tuple[int, int]:
     return _KEYCODES.get(base, 0), flags
 
 
-# The agent screen companion's folder of wake marks. The account's own home,
-# as the companion reads it, whatever HOME says.
-_ACTING = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".agent-display" / "acting"
+# agent-display's folder, and in it the agent screen companion's folder of
+# wake marks. The account's own home, as both read it, whatever HOME says.
+_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+_AGENT_DISPLAY = _HOME / ".agent-display"
+_ACTING = _AGENT_DISPLAY / "acting"
+
+
+def _door() -> bool:
+    """Whether this Mac keeps the agents' screen, agent-display's
+    ``Agents`` display. There agents start apps only through
+    ``agent-display launch``, which starts one in the background with its
+    windows on that screen and claims it for the agent session that asked,
+    and they bring forward or hand files only to apps it claimed: any other
+    app is the person's, on his screen."""
+    return (_AGENT_DISPLAY / "displays" / "Agents.json").is_file()
+
+
+def _claimed_for_agents(pid: int) -> bool:
+    """Whether agent-display's claims file holds ``pid``: one line per app,
+    ``pid start owners launched wholeApp windows``, ``start`` in
+    microseconds, so a later process given the same pid is not taken for it."""
+    try:
+        lines = (_AGENT_DISPLAY / "claims").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        fields = line.split()
+        if len(fields) == 6 and fields[0] == str(pid):
+            try:
+                return int(fields[1]) == _process_start_us(pid)
+            except (MacOSError, ValueError):
+                return False
+    return False
+
+
+def _has_windows(bundle: Path) -> bool:
+    """Whether the app at ``bundle`` is one that opens windows as it starts:
+    neither background-only nor a menu bar app (``LSUIElement``)."""
+    import plistlib
+
+    try:
+        info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+    except (OSError, plistlib.InvalidFileException):
+        return True
+    return not any(info.get(key) in (True, 1, "1", "YES", "true") for key in ("LSUIElement", "LSBackgroundOnly"))
 
 
 def _resume(pid: int, acting: Path = _ACTING) -> None:
@@ -4845,6 +4906,8 @@ class MacOS:
         element = self._element(element_index)
         pid = self._element_pid(element_index)
         if attribute in _FOCUS_ATTRIBUTES:
+            if attribute == "AXFrontmost":
+                self._require_agents_app(pid, "bringing it forward")
             self._yield_to_person(pid, f"setting {attribute}", forward=attribute == "AXFrontmost")
         if isinstance(value, str):
             self._refuse_secret_input(pid, "set")
@@ -7202,6 +7265,7 @@ class MacOS:
         """
         running, info = self._resolve_app(app)
         pid = int(info["pid"])
+        self._require_agents_app(pid, f"bringing {info['name']} forward")
         self._yield_to_person(pid, f"bringing {info['name']} forward", forward=True)
         previous = self._frontmost_app()
         started = time.monotonic()
@@ -7280,7 +7344,7 @@ class MacOS:
         running = self._running_copy(url)
         launched = running is None
         if running is None:
-            running = self._open_application(url, timeout=timeout)
+            running = self._open_application(url, timeout=timeout, window=window)
         info = self._app_info(running)
         while info["pid"] == -1:
             # macOS can list an app before it has a process (Device Hub).
@@ -7441,8 +7505,61 @@ class MacOS:
             )
         return copies[0] if copies else None
 
-    @staticmethod
+    def _require_agents_app(self, pid: int, doing: str) -> None:
+        """Refuse ``doing`` on a Mac that keeps the agents' screen when
+        agent-display neither started nor claimed ``pid`` for agents: the
+        app is the person's, and it would happen on his screen."""
+        if _door() and not _claimed_for_agents(pid):
+            raise MacOSError(
+                f"pid {pid} is the person's app: agent-display neither started nor claimed it "
+                f"for agents, so {doing} would happen on his screen. Nothing was done. "
+                "mac.launch starts a closed app on the Agents display as the agents'; "
+                "his apps take background input only",
+                code=ErrorCode.UNSUPPORTED_OP,
+                details={"pid": pid, "reason": "not_agents_app"},
+            )
+
     def _open_application(
+        self, url: NSURL, *, timeout: float, window: bool = True
+    ) -> NSRunningApplication:
+        """Start the bundle at ``url`` without bringing it forward and return
+        its running process. On a Mac that keeps the agents' screen
+        (`_door`) agent-display starts it, waits up to ``timeout`` for its
+        first window when ``window``, puts its windows on the Agents display
+        and claims it for the agent session above this process; elsewhere
+        (a VM guest, a Mac without agent-display) Launch Services starts it."""
+        if not _door():
+            return self._launch_services(url, timeout=timeout)
+        bundle = str(url.path())
+        executable = shutil.which("agent-display") or str(_HOME / ".local" / "bin" / "agent-display")
+        command = [
+            executable, "launch", "--app", bundle, "--display", "Agents",
+            "--timeout", f"{timeout if window else 0:g}",
+        ]
+        try:
+            done = subprocess.run(command, capture_output=True, text=True, check=False)
+        except OSError as exc:
+            raise MacOSError(
+                f"This Mac keeps the agents' screen, where apps start only through "
+                f"`agent-display launch`, and {executable} could not run: {exc.strerror}",
+                code=ErrorCode.UNSUPPORTED_OP,
+                details={"path": bundle, "agent_display": executable},
+            ) from None
+        try:
+            reply = json.loads(done.stdout)
+        except ValueError:
+            reply = {"error": (done.stderr or done.stdout).strip() or f"it exited {done.returncode}"}
+        if done.returncode != 0 or "error" in reply or not isinstance(reply.get("pid"), int):
+            raise MacOSError(
+                f"agent-display could not start {bundle}: {reply.get('error', reply)}",
+                code=ErrorCode.UNSUPPORTED_OP,
+                details={"path": bundle, "exit_status": done.returncode},
+            )
+        running, _ = self._resolve_app(int(reply["pid"]))
+        return running
+
+    @staticmethod
+    def _launch_services(
         url: NSURL, *, timeout: float, documents: Sequence[Path] = ()
     ) -> NSRunningApplication:
         """Ask Launch Services to start the bundle at ``url``, or hand
@@ -7499,7 +7616,42 @@ class MacOS:
                 code=ErrorCode.UNSUPPORTED_OP,
                 details={"app": info},
             )
-        return int(self._open_application(bundle, timeout=timeout, documents=documents).processIdentifier())
+        return int(self._launch_services(bundle, timeout=timeout, documents=documents).processIdentifier())
+
+    def _script_through_door(self, source: str, *, timeout: float) -> None:
+        """Before ``source`` runs on a Mac that keeps the agents' screen,
+        start each app it addresses that is not running through
+        agent-display (`_open_application`), where AppleScript would start
+        it on the person's screen; refuse a script that brings forward an
+        app agents do not own, or starts an app with a shell ``open``."""
+        if not _door():
+            return
+        if _SHELL_OPEN_APP.search(source):
+            raise MacOSError(
+                "The script starts an app with a shell `open`, outside agent-display's "
+                "door, on the person's screen. Nothing ran. mac.launch(app) starts it on the "
+                "Agents display first",
+                code=ErrorCode.UNSUPPORTED_OP,
+                details={"reason": "shell_open"},
+            )
+        named = (self._application_url(match[1] or match[2]) for match in _SCRIPT_APPS.finditer(source))
+        targets = list({str(url.path()): url for url in named}.values())
+        running = [self._running_copy(url) for url in targets]
+        if _SCRIPT_FORWARD.search(source):
+            if not targets:
+                raise MacOSError(
+                    "The script brings an app forward, but names no app this check can find "
+                    '(tell application "Name" or Application("Name")), so it could be the '
+                    "person's. Nothing ran. Name the app in the script",
+                    code=ErrorCode.UNSUPPORTED_OP,
+                    details={"reason": "unnamed_forward"},
+                )
+            for app in running:
+                if app is not None:
+                    self._require_agents_app(int(app.processIdentifier()), "bringing it forward")
+        for url, app in zip(targets, running, strict=True):
+            if app is None:
+                self._open_application(url, timeout=timeout, window=_has_windows(Path(str(url.path()))))
 
     @staticmethod
     def _general_pasteboard() -> Board:
@@ -8191,6 +8343,7 @@ class MacOS:
         """Run ``source`` with osascript and return what it printed; stop it
         after ``timeout`` seconds, since a script that waits on an app's
         dialog or a permission prompt never returns on its own."""
+        self._script_through_door(source, timeout=timeout)
         self._pictures_acted()
         try:
             result = subprocess.run(
@@ -8202,8 +8355,8 @@ class MacOS:
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            target = _SCRIPT_TARGET.search(source)
-            addressed = f"{target[1]} " if target else "the app it addresses "
+            target = _SCRIPT_APPS.search(source)
+            addressed = f"{target[1] or target[2]} " if target else "the app it addresses "
             raise MacOSError(
                 f"The script did not finish within {timeout:g}s and was stopped. "
                 f"{addressed}may be showing a dialog, or macOS may be asking "
