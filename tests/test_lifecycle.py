@@ -491,14 +491,29 @@ def test_activate_refuses_an_app_agent_display_did_not_claim(door: Path) -> None
     assert caught.value.details["reason"] == "not_agents_app"
 
 
-def test_a_script_that_brings_forward_the_persons_app_never_runs(door: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "source",
+    ['tell application "TextEdit" to activate', 'tell app "TextEdit" to activate', "Application('TextEdit').activate()"],
+)
+def test_a_script_that_brings_forward_the_persons_app_never_runs(door: Path, monkeypatch, source: str) -> None:
     ran: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", lambda command, **_: ran.append(command))
     mac = _ScriptedOS(running=_Process(11, name="TextEdit", path=_TEXTEDIT, exits_after=None))
 
     with pytest.raises(MacOSError, match="pid 11 is the person's app"):
-        mac.script('tell application "TextEdit" to activate')
+        mac.script(source)
 
+    assert ran == []
+
+
+def test_a_script_that_brings_forward_an_app_it_does_not_name_never_runs(door: Path, monkeypatch) -> None:
+    ran: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: ran.append(command))
+
+    with pytest.raises(MacOSError, match="names no app") as caught:
+        _ScriptedOS().script("set target to \"TextEdit\"\ntell application target to activate")
+
+    assert caught.value.details["reason"] == "unnamed_forward"
     assert ran == []
 
 
@@ -523,11 +538,20 @@ def test_a_script_addressing_a_closed_app_starts_it_through_agent_display_first(
     assert osascript == ['tell application "TextEdit" to make new document']
 
 
-def test_a_script_that_starts_an_app_with_shell_open_never_runs(door: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "source",
+    [
+        'do shell script "open -g -a TextEdit"',
+        'do shell script "open -b com.apple.TextEdit"',
+        'do shell script "open /System/Applications/TextEdit.app"',
+        "do shell script \"open -g '/Applications/Some App.app'\"",
+    ],
+)
+def test_a_script_that_starts_an_app_with_shell_open_never_runs(door: Path, monkeypatch, source: str) -> None:
     ran: list[list[str]] = []
     monkeypatch.setattr(subprocess, "run", lambda command, **_: ran.append(command))
 
-    with pytest.raises(MacOSError, match="open -a"):
-        _ScriptedOS().script('do shell script "open -g -a TextEdit"')
+    with pytest.raises(MacOSError, match="shell `open`"):
+        _ScriptedOS().script(source)
 
     assert ran == []

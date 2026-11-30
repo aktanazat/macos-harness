@@ -670,7 +670,7 @@ def _menu_shortcut(character: object, modifiers: object) -> str | None:
 # name or bundle ID: AppleScript starts each that is not running when the
 # script first sends it an event.
 _SCRIPT_APPS = re.compile(
-    r'\b(?:tell|activate|launch|run|reopen)\s+application\s+(?:id\s+)?"([^"]+)"'
+    r'\b(?:tell|activate|launch|run|reopen)\s+app(?:lication)?\s+(?:id\s+)?"([^"]+)"'
     r'|\bApplication\(\s*["\']([^"\']+)["\']\s*\)',
     re.IGNORECASE,
 )
@@ -678,8 +678,9 @@ _SCRIPT_APPS = re.compile(
 _SCRIPT_FORWARD = re.compile(
     r"\bactivate\b|\breopen\b|\bset\s+(?:the\s+)?frontmost\b|\.frontmost\s*=\s*true", re.IGNORECASE
 )
-# A shell `open` that starts an app by name or bundle ID, which no door sees.
-_SHELL_OPEN_APP = re.compile(r"(?<![\w.])open\s+(?:-\w+\s+)*-[ab]\b")
+# A shell `open` that starts an app by name, bundle ID or bundle path, which
+# no door sees.
+_SHELL_OPEN_APP = re.compile(r"""(?<![\w.])open\s+(?:-\w+\s+)*(?:-[ab]\b|'[^']*\.app\b|\\?"[^"\\]*\.app\b|[^\s"';]*\.app\b)""")
 
 
 def _menu_miss(
@@ -7627,7 +7628,7 @@ class MacOS:
             return
         if _SHELL_OPEN_APP.search(source):
             raise MacOSError(
-                "The script starts an app with a shell `open -a`/`open -b`, outside agent-display's "
+                "The script starts an app with a shell `open`, outside agent-display's "
                 "door, on the person's screen. Nothing ran. mac.launch(app) starts it on the "
                 "Agents display first",
                 code=ErrorCode.UNSUPPORTED_OP,
@@ -7637,6 +7638,14 @@ class MacOS:
         targets = list({str(url.path()): url for url in named}.values())
         running = [self._running_copy(url) for url in targets]
         if _SCRIPT_FORWARD.search(source):
+            if not targets:
+                raise MacOSError(
+                    "The script brings an app forward, but names no app this check can find "
+                    '(tell application "Name" or Application("Name")), so it could be the '
+                    "person's. Nothing ran. Name the app in the script",
+                    code=ErrorCode.UNSUPPORTED_OP,
+                    details={"reason": "unnamed_forward"},
+                )
             for app in running:
                 if app is not None:
                     self._require_agents_app(int(app.processIdentifier()), "bringing it forward")
