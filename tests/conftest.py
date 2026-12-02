@@ -25,6 +25,13 @@ def no_secure_input(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def own_harness_home(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """An allowance the owner gave on this Mac would let the refusal tests
+    type into a password manager; each test reads its own folder."""
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "harness-home"))
+
+
+@pytest.fixture(autouse=True)
 def own_agent_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MACOS_HARNESS_AGENT_ID", raising=False)
 

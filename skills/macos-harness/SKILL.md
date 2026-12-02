@@ -5,7 +5,7 @@ description: "Drive native/Electron macOS apps, dialogs, menus, file prompts, cr
 
 # macOS Harness
 
-In OMP use the `mac_*` tools; otherwise Python. Never put secrets in tool arguments: `credentials`.
+In OMP use the `mac_*` tools; otherwise Python. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
 
 One synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE` one line; `run flow.py` a file; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
 

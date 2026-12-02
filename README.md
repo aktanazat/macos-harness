@@ -89,6 +89,9 @@ PY
   before the clipboard or the field is touched. `mac.script` and `mac.do.run`
   run arbitrary AppleScript or JXA and are not covered by this guard: a
   script can still send keystrokes anywhere.
+  `macos-harness allow-secret-input --minutes N` (end it with `--off`) lifts
+  the app-level refusals for N minutes; run it only on the owner's explicit
+  word. Text that would land in another app's password field is still refused.
   Give `fill` an app-level postcondition when the result matters beyond the
   field itself: `equals(title="Check", role="button", attribute="AXEnabled",
   value=True)` checks that the app accepted the input.
