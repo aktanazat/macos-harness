@@ -49,7 +49,7 @@ mac.ax.wait("Distribute App", role="button", app="Xcode", timeout=600)
 - After one verified failure, switch mode or stop; never repeat keys or clicks.
 - Never close or quit what you did not open.
 
-Touch ID, passkey, CAPTCHA, code or sign-in approval: print `mac.handoff(reason="authentication_required", app=...)` and end the turn. `macos-harness doctor` only after a permission or connection error.
+Touch ID, a code read off his card or device, or a sign-in approval only he can give: print `mac.handoff(reason="authentication_required", app=...)` and end the turn. A CAPTCHA, a texted or mailed code (Messages broker, Gmail) or a passkey prompt (take the password way in) is yours to finish first. `macos-harness doctor` only after a permission or connection error.
 
 ## References
 

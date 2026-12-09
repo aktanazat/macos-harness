@@ -24,7 +24,7 @@ Exactly one of `app=`, `all_apps=True`, `apps=` (one selector or an iterable; `a
 
 ## Completeness
 
-Results carry `complete` and `visited`. A limit, failed read or skipped process makes a search incomplete: narrow the scope.
+Results carry `complete` and `visited`. A limit, failed read or skipped process makes a search incomplete: raise `limit`/`max_nodes` or narrow the scope until `complete` is true.
 
 ## Waits and presses
 

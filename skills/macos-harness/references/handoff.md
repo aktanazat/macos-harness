@@ -1,6 +1,6 @@
 # Human handoff
 
-Call `mac.handoff` the moment a task hits Touch ID, a passkey, a CAPTCHA, a verification code, a sign-in approval, a temporary PIN or account recovery; do not wait out a timeout first.
+Call `mac.handoff` the moment a task hits Touch ID, a code read off his card or device, a sign-in approval only he can give, a temporary PIN or account recovery; do not wait out a timeout first. A CAPTCHA, a texted or mailed verification code (Messages broker, Gmail) or a passkey prompt (take the password way in) is yours to finish; hand off only after those paths have failed.
 
 ```python
 from macos_harness import HandoffReason
