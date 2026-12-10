@@ -2,71 +2,40 @@ import AgentScreenCore
 import AppKit
 import ApplicationServices
 
-/// Keeps the user's own windows off agent displays, event-driven.
+/// Keeps the user's own windows off agent displays.
 ///
-/// - The frontmost app is the user's, except an app an agent claimed that came forward without
-///   his input or while an agent was acting on it (`Frontmost.isHis`). When it comes forward,
-///   opens a window, or a window of it changes focus or stops moving on an agent display, that
-///   window moves to the screen he is on.
+/// - Nothing moves a window to his screen because its app came forward or opened, focused or
+///   moved a window: from those signals "he switched to the app" and "the app jumped forward by
+///   itself" look the same. Windows come to his screen only when he asks (`bring-back`, the menu,
+///   a grab from the peek) and after a display change (`DisplayChange`).
 /// - When displays change (lid closed, monitor unplugged, wake, the agent display's host
-///   restarting), macOS moves windows from a lost screen to a remaining one. Afterwards every
-///   window on an agent display that no agent owns moves to his screen; when the Agents display
-///   came back under a new id (its host restarted), claimed windows macOS left on his screens go
-///   back to it.
+///   restarting), macOS moves windows from a lost screen to a remaining one. As the change begins
+///   the companion notes the windows on his screens; afterwards those macOS left on an agent
+///   display go back to his screen. When the Agents display came back under a new id (its host
+///   restarted), claimed windows macOS left on his screens go back to it.
 /// - Agent displays sit diagonally off the bottom-right corner of his screens, touching them at
 ///   one point only, so his mouse cannot cross over.
-/// - Agents own exactly the windows claimed by agent-display `launch`/`move`, and Safari's,
-///   whose placement is the Safari helper's. Its sweeps, which run only while agent windows are
-///   open, send its windows home and move windows holding only his tabs to his screen; after a
-///   display change the companion touches `~/.agent-display/displays-changed`, and a helper that
-///   watches it then runs that stray check even with no agent windows open.
+/// - Agents own exactly the windows claimed by agent-display `launch`/`move`, and those of the
+///   browsers the browser harness drives (`HarnessBrowsers`), whose placement is the harness's.
+///   Its sweeps, which run only while agent windows are open, send its windows home and move
+///   windows holding only his tabs to his screen; after a display change the companion touches
+///   `~/.agent-display/displays-changed`, and a helper that watches it then runs that stray
+///   check even with no agent windows open.
 /// - When every agent session that started an app has ended, the app is quit.
 enum WindowGuard {
-  private static let agentOwnedBundles: Set<String> = ["com.apple.Safari"]
-  private static var observer: AXObserver?
-  private static var observedPid: pid_t = 0
-  private static var pendingMoves: [(window: AXUIElement, work: DispatchWorkItem)] = []
-  /// Windows the companion just put back on the agents' screen, which the guard must not take
-  /// for his while he is still in their app.
-  private static var returning: [CGWindowID: Date] = [:]
-  /// When an agent last reported acting on each app (harness activity datagrams).
-  private static var agentActedAt: [pid_t: Date] = [:]
-
-  static func agentActed(on pid: pid_t) {
-    let now = Date()
-    agentActedAt = agentActedAt.filter { now.timeIntervalSince($0.value) < Frontmost.agentWindow }
-    agentActedAt[pid] = now
-  }
-
   static func start() {
-    NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
-    ) { _ in frontmostChanged() }
     CGDisplayRegisterReconfigurationCallback({ _, flags, _ in
       WindowGuard.displaysChanging(flags)
     }, nil)
     keepAgentDisplaysCornered()
     settledAgents = agentsDisplay()
-    frontmostChanged()
     let sweep = Timer(timeInterval: 30, repeats: true) { _ in quitAppsOfEndedAgents() }
     sweep.tolerance = 5
     RunLoop.main.add(sweep, forMode: .common)
   }
 
   static func ownedByAgents(_ app: NSRunningApplication, window: CGWindowID?) -> Bool {
-    agentOwnedBundles.contains(app.bundleIdentifier ?? "") || Claims.owns(app.processIdentifier, window: window)
-  }
-
-  /// The companion is putting `id` back on the agents' screen.
-  static func returningWindow(_ id: CGWindowID) {
-    let now = Date()
-    returning = returning.filter { now.timeIntervalSince($0.value) < 3 }
-    returning[id] = now
-  }
-
-  private static func isReturning(_ id: CGWindowID?) -> Bool {
-    guard let id, let at = returning[id] else { return false }
-    return Date().timeIntervalSince(at) < 3
+    HarnessBrowsers.places(bundleID: app.bundleIdentifier) || Claims.owns(app.processIdentifier, window: window)
   }
 
   /// Moves every window of the user's apps off agent displays. Returns how many moved.
@@ -114,98 +83,27 @@ enum WindowGuard {
     log("quit \(app.localizedName ?? "pid \(c.pid)"): the agents that opened it have finished")
   }
 
-  // MARK: frontmost app
-
-  private static func frontmostChanged() {
-    guard let app = NSWorkspace.shared.frontmostApplication else { return }
-    observe(app.processIdentifier, attempt: 0)
-    rescueFocused()
-  }
-
-  /// A launching app often refuses notifications until it finishes starting, so retry.
-  private static func observe(_ pid: pid_t, attempt: Int) {
-    guard pid != observedPid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-    if let old = observer {
-      CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .defaultMode)
-    }
-    observer = nil
-    observedPid = 0
-    pendingMoves.forEach { $0.work.cancel() }
-    pendingMoves = []
-    var obs: AXObserver?
-    let callback: AXObserverCallback = { _, element, name, _ in WindowGuard.windowEvent(name as String, element) }
-    let app = axApp(pid)
-    let names = [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
-                 kAXWindowCreatedNotification, kAXWindowMovedNotification]
-    guard AXObserverCreate(pid, callback, &obs) == .success, let obs,
-          names.allSatisfy({ AXObserverAddNotification(obs, app, $0 as CFString, nil) == .success }) else {
-      if attempt < 20 {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { observe(pid, attempt: attempt + 1) }
-      }
-      return
-    }
-    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
-    observer = obs
-    observedPid = pid
-    rescueFocused()
-  }
-
-  private static func windowEvent(_ name: String, _ element: AXUIElement) {
-    switch name {
-    case kAXWindowCreatedNotification:
-      rescue(element)
-    case kAXWindowMovedNotification:
-      // A drag fires moves continuously; act once this window has been still for a moment,
-      // so it is never yanked out from under the pointer.
-      pendingMoves.removeAll { pending in
-        guard CFEqual(pending.window, element) else { return false }
-        pending.work.cancel()
-        return true
-      }
-      let work = DispatchWorkItem {
-        pendingMoves.removeAll { CFEqual($0.window, element) }
-        rescue(element)
-      }
-      pendingMoves.append((element, work))
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
-    default:
-      rescueFocused()
-    }
-  }
-
-  private static func rescueFocused() {
-    guard observedPid != 0 else { return }
-    let ax = axApp(observedPid)
-    guard let window = axElement(ax, kAXFocusedWindowAttribute) ?? axElement(ax, kAXMainWindowAttribute) else { return }
-    rescue(window)
-  }
-
-  /// Moves a window of the frontmost app off an agent display.
-  private static func rescue(_ window: AXUIElement) {
-    guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == observedPid else { return }
-    var pid: pid_t = 0
-    let id = windowID(window)
-    guard AXUIElementGetPid(window, &pid) == .success, pid == observedPid,
-          (axString(window, kAXSubroleAttribute) ?? kAXStandardWindowSubrole) == kAXStandardWindowSubrole,
-          !ownedByAgents(app, window: id), !isReturning(id), inFrontForHim(app) else { return }
-    moveToUser(window, app: app)
-  }
-
-  private static func inFrontForHim(_ app: NSRunningApplication) -> Bool {
-    let pid = app.processIdentifier
-    return Frontmost.isHis(appClaimed: Claims.all().contains { $0.pid == pid },
-                           sincePerson: secondsSincePersonInput(),
-                           sinceAgentActed: agentActedAt[pid].map { Date().timeIntervalSince($0) })
-  }
-
   // MARK: display changes
 
   /// The Agents display's id as the last display change found it. A restarted agent-display
   /// host comes back under a new id, after macOS moved the agents' windows to his screens.
   private static var settledAgents: CGDirectDisplayID?
+  /// The windows on his screens as the display change under way began; nil between changes.
+  private static var changing: DisplayChange?
 
   private static func displaysChanging(_ flags: CGDisplayChangeSummaryFlags) {
-    guard !flags.contains(.beginConfigurationFlag) else { return }
+    if flags.contains(.beginConfigurationFlag) {
+      let agents = agentDisplays()
+      var windows: [UInt32: CGRect] = [:]
+      for w in serverWindows([.optionAll, .excludeDesktopElements]) where w.layer == 0 { windows[w.id] = w.frame }
+      var change = changing ?? DisplayChange()
+      change.began(windows: windows, his: activeDisplays().filter { !agents.contains($0) }.map(CGDisplayBounds))
+      changing = change
+      return
+    }
+    // Every display reports the end of the change; the first report settles it.
+    guard let change = changing else { return }
+    changing = nil
     let agents = agentsDisplay()
     let hostRestarted = agents != nil && agents != settledAgents
     if agents != nil { settledAgents = agents }
@@ -213,7 +111,7 @@ enum WindowGuard {
     for delay in [1.0, 3.0] {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
         keepAgentDisplaysCornered()
-        settleRelocated(returningClaimed: hostRestarted)
+        settleRelocated(change, returningClaimed: hostRestarted)
         // The Safari helper watches this file and then moves his Safari windows off the
         // Agents display, which the companion leaves to it.
         if delay == 3.0 {
@@ -223,24 +121,28 @@ enum WindowGuard {
     }
   }
 
-  /// Moves windows no agent owns off agent displays. After a host restart, also returns claimed
-  /// windows macOS left on his screens; at other times a claimed window there is one he moved.
-  private static func settleRelocated(returningClaimed: Bool) {
-    for w in windowsOnAgentDisplays() {
-      guard let app = NSRunningApplication(processIdentifier: w.pid), !ownedByAgents(app, window: w.id) else { continue }
+  /// Moves the windows `change` found on his screens that macOS left on an agent display back to
+  /// his screen. After a host restart, also returns claimed windows macOS left on his screens; at
+  /// other times a claimed window there is one he moved.
+  private static func settleRelocated(_ change: DisplayChange, returningClaimed: Bool) {
+    var agentsWindows: [CGWindowID: pid_t] = [:]
+    if returningClaimed {
+      for c in Claims.all() { for id in c.windows where !Grabs.book.contains(id) { agentsWindows[id] = c.pid } }
+    }
+    let onAgents = windowsOnAgentDisplays()
+    let strays = Set(change.strays(onAgentDisplays: onAgents.map(\.id)))
+    for w in onAgents where strays.contains(w.id) && agentsWindows[w.id] != w.pid {
+      guard let app = NSRunningApplication(processIdentifier: w.pid) else { continue }
       Battery.resume(w.pid)
       guard let ax = axWindow(pid: w.pid, id: w.id) else { continue }
       moveToUser(ax, app: app)
     }
     guard returningClaimed, let display = agentsDisplay() else { return }
     let bounds = CGDisplayBounds(display)
-    var claimed: [CGWindowID: pid_t] = [:]
-    for c in Claims.all() { for id in c.windows { claimed[id] = c.pid } }
     for w in serverWindows([.optionAll, .excludeDesktopElements])
-    where w.layer == 0 && claimed[w.id] == w.pid && !Grabs.book.contains(w.id) && agentDisplay(containing: w.frame) == nil {
+    where w.layer == 0 && agentsWindows[w.id] == w.pid && agentDisplay(containing: w.frame) == nil {
       Battery.resume(w.pid)
       guard let ax = axWindow(pid: w.pid, id: w.id) else { continue }
-      returningWindow(w.id)
       setFrame(ax, CGRect(x: bounds.minX + 20, y: bounds.minY + 40,
                           width: min(w.frame.width, bounds.width - 40), height: min(w.frame.height, bounds.height - 60)))
       log("returned a \(w.owner) window to the agents' screen")

@@ -31,7 +31,7 @@ In omp, `tool.read` the PNG. Bundle reversible steps and verify once at the end;
 - `mac.ax.query/wait/press(text, role=, app=)`: keep matches, not indexes.
 - `mac.script(source)`: AppleScript with the harness's Accessibility.
 - `mac.windows(all_layers=True)` lists menus and panels for `window_id=`; `see(display=0)` or `region=` replaces `screencapture`.
-- `mac.launch(app)` opens unfocused. Never `sleep`: `mac.wait_change(app)` or `see(app, after_change=True)`.
+- `mac.launch(app)` opens unfocused; on a Mac with an Agents display it starts through `agent-display launch`, on that display, as the agents' app. Never `sleep`: `mac.wait_change(app)` or `see(app, after_change=True)`.
 
 ## Receipts
 
@@ -44,12 +44,12 @@ mac.ax.wait("Distribute App", role="button", app="Xcode", timeout=600)
 
 ## Focus
 
-- Only `mac.activate(app)` brings an app forward. A target that comes forward itself raises `FocusChangedError`; never move focus back.
+- Only `mac.activate(app)` brings an app forward, and with an Agents display only an app agents own: one `mac.launch` started. A target that comes forward itself raises `FocusChangedError`; never move focus back.
 - Never launch a closed app or open a URL scheme when focus is forbidden.
 - After one verified failure, switch mode or stop; never repeat keys or clicks.
 - Never close or quit what you did not open.
 
-Touch ID, passkey, CAPTCHA, code or sign-in approval: print `mac.handoff(reason="authentication_required", app=...)` and end the turn. `macos-harness doctor` only after a permission or connection error.
+Touch ID, a code read off his card or device, or a sign-in approval only he can give: print `mac.handoff(reason="authentication_required", app=...)` and end the turn. A CAPTCHA, a texted or mailed code (Messages broker, Gmail) or a passkey prompt (take the password way in) is yours to finish first. `macos-harness doctor` only after a permission or connection error.
 
 ## References
 

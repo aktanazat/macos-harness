@@ -86,9 +86,9 @@ PY
   (Passwords, Keychain Access, 1Password, Bitwarden, LastPass, KeePassXC).
   Each fails with `unsupported_op`, `acted="no"`, reason
   `secure_input_in_app`, `secure_input_elsewhere` or `secret_keeper_app`,
-  before the clipboard or the field is touched. `mac.script` runs arbitrary
-  AppleScript or JXA and is not covered by this guard: a script can still
-  send keystrokes anywhere.
+  before the clipboard or the field is touched. `mac.script` and `mac.do.run`
+  run arbitrary AppleScript or JXA and are not covered by this guard: a
+  script can still send keystrokes anywhere.
   Give `fill` an app-level postcondition when the result matters beyond the
   field itself: `equals(title="Check", role="button", attribute="AXEnabled",
   value=True)` checks that the app accepted the input.
@@ -106,7 +106,8 @@ PY
   drop on its Dock icon does, with no drag and the app left behind
   whatever is in front; it waits until a window names each file as its
   document. Preview names one of several files a window shows: pass a
-  postcondition for it.
+  postcondition for it. On a Mac with an Agents display it refuses an app
+  agent-display did not claim for agents, whose windows are on your screen.
 - `expect_any({"saved": present(app=app, identifier="saved"),
   "error": present(app=app, identifier="error")}, timeout=5)` waits for the
   first observation pass with a satisfied condition. Read
@@ -735,8 +736,10 @@ physical cursor or brings an app forward.
 
 `native/agent-screen` is a menu bar app for agents that work on a hidden
 virtual display made by [agent-display](https://github.com/mikedelgaudio/agent-display).
-It keeps your own windows off that display and the display diagonally past
-the bottom-right corner of your screens, so your pointer cannot cross. Its
+It keeps the display diagonally past the bottom-right corner of your screens,
+so your pointer cannot cross, and moves a window to your screen only when you
+ask, or after a display change for the windows that were on your screens just
+before it and that macOS left on the agents' display. Its
 peek shows the display live: each window labelled with the agent using it,
 each agent's named arrow, and beside it a trail of what each agent clicked,
 typed into, and pressed, newest first. Click a window in the peek to bring

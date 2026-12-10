@@ -5,9 +5,9 @@ import XCTest
 
 final class ClaimsFileTests: XCTestCase {
   /// Lines as agent-display writes them: sets in any order, `-` for none, `quitting` for an
-  /// app the companion is quitting.
+  /// app the companion is quitting. A blank or whitespace-only line is no claim.
   func testParsesAgentDisplayLines() {
-    let text = "812 7 4021,977 1 1 77,12\n913 8 - 0 0 -\n914 9 quitting 1 1 3\n-1 5 9 1 1 -\nnot a claim\n"
+    let text = "812 7 4021,977 1 1 77,12\n913 8 - 0 0 -\n   \n914 9 quitting 1 1 3\n-1 5 9 1 1 -\nnot a claim\n"
     XCTAssertEqual(ClaimsFile.parse(text, startOf: { _ in nil }), [
       Claim(pid: 812, start: 7, state: .active(owners: [977, 4021]), launched: true, wholeApp: true,
             windows: [12, 77]),
@@ -299,22 +299,69 @@ final class PowerTests: XCTestCase {
   }
 }
 
-final class FrontmostTests: XCTestCase {
-  /// The harness brings a claimed app forward in a pause of his typing: his last key is under
-  /// 2 s old, but the agent acted on the app just now, so its windows stay with the agents.
-  func testAnAgentsBringForwardWhileHeTypesIsNotHis() {
-    XCTAssertFalse(Frontmost.isHis(appClaimed: true, sincePerson: 0.5, sinceAgentActed: 0.1))
+/// On 11-30 the guard had moved 212 agent windows to his monitor because their app came forward;
+/// only a display change, or his own click, brings a window to his screen now.
+final class DisplayChangeTests: XCTestCase {
+  private let his = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+  private let agents = CGRect(x: 2560, y: 1440, width: 2560, height: 1440)
+
+  func testAWindowOnHisScreenBeforeTheChangeAndOnAgentsAfterGoesBack() {
+    var change = DisplayChange()
+    change.began(windows: [7: CGRect(x: 100, y: 100, width: 800, height: 600)], his: [his])
+    XCTAssertEqual(change.strays(onAgentDisplays: [7]), [7])
   }
 
-  func testAClaimedAppThatCameForwardByItselfIsNotHis() {
-    XCTAssertFalse(Frontmost.isHis(appClaimed: true, sincePerson: 60, sinceAgentActed: nil))
+  func testAnAgentWindowThatWasOnAgentsBeforeStays() {
+    var change = DisplayChange()
+    change.began(windows: [7: CGRect(x: 100, y: 100, width: 800, height: 600),
+                           9: CGRect(x: agents.minX + 20, y: agents.minY + 40, width: 800, height: 600)],
+                 his: [his])
+    XCTAssertEqual(change.strays(onAgentDisplays: [9]), [])
   }
 
-  func testHeBringsAClaimedAppForward() {
-    XCTAssertTrue(Frontmost.isHis(appClaimed: true, sincePerson: 0.5, sinceAgentActed: 30))
+  /// An app coming forward is no display change: with none begun, no window on Agents moves.
+  func testWithNoDisplayChangeNoWindowMoves() {
+    XCTAssertEqual(DisplayChange().strays(onAgentDisplays: [7, 9]), [])
+  }
+}
+
+/// The browser harness drives Safari and Ladybird Harness, each through a daemon of its own since
+/// 11-29; on 11-27 the companion moved every Ladybird agent window to his screen a second after
+/// the harness put it on the Agents display, and in Ladybird mode under one daemon it left five of
+/// his Safari windows on the Agents display. Other browsers, his own Ladybird among them, are his.
+final class HarnessBrowsersTests: XCTestCase {
+  func testWithADaemonForEachBrowserTheHarnessPlacesSafariAndItsLadybirdCopies() {
+    let both: Set<String> = ["safari", "ladybird"]
+    XCTAssertTrue(HarnessBrowsers.places(bundleID: "com.apple.Safari", driven: both))
+    XCTAssertTrue(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.Harness", driven: both))
+    XCTAssertTrue(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.HarnessTest", driven: both))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird", driven: both))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "com.google.Chrome", driven: both))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: nil, driven: both))
   }
 
-  func testAnAppNoAgentClaimedIsHis() {
-    XCTAssertTrue(Frontmost.isHis(appClaimed: false, sincePerson: 60, sinceAgentActed: 0.1))
+  func testABrowserNoDaemonDrivesIsHis() {
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "com.apple.Safari", driven: ["ladybird"]))
+    XCTAssertFalse(HarnessBrowsers.places(bundleID: "org.ladybird.Ladybird.Harness", driven: ["safari"]))
+  }
+
+  func testTheDaemonsAreTheLaunchdJobsOrTheOneDaemonsMode() throws {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let jobs = home.appendingPathComponent("Library/LaunchAgents")
+    let data = home.appendingPathComponent(".local/share/browser-harness")
+    try FileManager.default.createDirectory(at: jobs, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let job = { (label: String) in try Data().write(to: jobs.appendingPathComponent("\(label).plist")) }
+    // One daemon, before 11-29: the browser browser.json names, Safari by default.
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["safari"])
+    try job("at.aktan.browser-harness.daemon")
+    try Data(#"{"bundle":"org.ladybird.Ladybird.Harness","mode":"ladybird"}"#.utf8).write(to: data.appendingPathComponent("browser.json"))
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["ladybird"])
+    // A daemon for each browser: both, whatever the default.
+    try job("at.aktan.browser-harness.daemon.ladybird")
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["safari", "ladybird"])
+    try FileManager.default.removeItem(at: jobs.appendingPathComponent("at.aktan.browser-harness.daemon.plist"))
+    XCTAssertEqual(HarnessBrowsers.driven(home: home), ["ladybird"])
   }
 }

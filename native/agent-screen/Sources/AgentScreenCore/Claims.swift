@@ -48,8 +48,8 @@ public struct Claim: Equatable, Sendable {
 public enum ClaimsFile {
   public static func parse(_ text: String, startOf: (pid_t) -> UInt64?) -> [Claim] {
     text.split(whereSeparator: \.isNewline).compactMap { line in
-      var f = line.split(separator: " ")
-      guard let pid = pid_t(f[0]), pid > 0 else { return nil }
+      var f = line.split(whereSeparator: \.isWhitespace)
+      guard let first = f.first, let pid = pid_t(first), pid > 0 else { return nil }
       if f.count == 5, let start = startOf(pid) { f.insert(Substring(String(start)), at: 1) }
       guard f.count == 6, let start = UInt64(f[1]) else { return nil }
       let state: ClaimState = f[2] == "quitting" ? .quitting : .active(owners: ids(f[2]))
