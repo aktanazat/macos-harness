@@ -334,6 +334,16 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A suspended VM could fail to resume with `VZErrorDomain Code=12 ... "invalid
+  argument"` and then never resume again. `tart clone` keeps its source's
+  machine identifier, so every VM made from the base shared one; macOS
+  refuses to restore a VM's saved memory while another VM with its
+  identifier runs, and tart's failed restore rewrote the VM's NVRAM, so
+  later restores failed even alone. `vm create` now gives each VM an
+  identifier of its own, kept across `vm reset`, and `vm start` refuses at
+  once, naming the running VM, to resume a VM while another with its
+  identifier runs, before tart can touch the VM.
+
 - The base rebuild steps in `macos-harness skill vm` now say to build the
   native agent with `scripts/build-universal-agent.sh` before the wheel.
   The base had been rebuilt from a wheel without it, and a guest has no

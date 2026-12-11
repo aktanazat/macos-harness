@@ -11,6 +11,7 @@ such as `mac.see` pictures, come back to the host.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import fcntl
@@ -20,6 +21,7 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -255,8 +257,9 @@ def _refuse_running(source: str, vms: Mapping[str, str]) -> None:
 
 
 def create(name: str, *, base: str = DEFAULT_BASE) -> VM:
-    """Clone ``base`` into a new stopped VM ``name``. The clone shares the
-    base's disk blocks until either writes them."""
+    """Clone ``base`` into a new stopped VM ``name`` with a machine
+    identifier of its own. The clone shares the base's disk blocks until
+    either writes them."""
     _check_name(name, "VM name")
     vms = _tart_vms()
     if name in vms or _home(name).exists():
@@ -270,7 +273,41 @@ def create(name: str, *, base: str = DEFAULT_BASE) -> VM:
     except BaseException:
         shutil.rmtree(home)
         raise
+    _give_machine_id(name)
     return _describe(name, _tart_vms())
+
+
+def _machine_id(name: str) -> object:
+    """The machine identifier tart's config gives ``name``, None without
+    one."""
+    try:
+        config = json.loads((_tart_folder(name) / "config.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    return config.get("ecid")
+
+
+def _give_machine_id(name: str, ecid: object = None) -> None:
+    """Give ``name`` machine identifier ``ecid``, a new one when None: a
+    tart clone keeps its source's, and a VM's saved memory cannot be
+    restored while another VM with its identifier runs."""
+    if ecid is None:
+        # What VZMacMachineIdentifier().dataRepresentation holds.
+        number = secrets.randbits(62) | 1 << 62
+        ecid = base64.b64encode(plistlib.dumps({"ECID": number}, fmt=plistlib.FMT_BINARY)).decode()
+    path = _tart_folder(name) / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["ecid"] = ecid
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+
+def _twins_running(name: str, vms: Mapping[str, str]) -> list[str]:
+    """The running tart VMs that share ``name``'s machine identifier."""
+    own = _machine_id(name)
+    return sorted(
+        other for other, state in vms.items()
+        if state == "running" and other != name and _machine_id(other) == own
+    )
 
 
 def _checked_source(source: str | os.PathLike[str]) -> str:
@@ -296,7 +333,18 @@ def start(
     longer running; with ``timeout``, it also fails after that many seconds."""
     record = _record(name)
     record["source"] = _checked_source(source) if source is not None else None
-    state = _tart_vms().get(name)
+    vms = _tart_vms()
+    state = vms.get(name)
+    if state == "suspended" and (twins := _twins_running(name, vms)):
+        # The Virtualization framework refuses that restore, and tart's
+        # failed try rewrites the VM's NVRAM, so it never resumes again.
+        raise MacOSError(
+            f"{name!r} cannot resume while {', '.join(twins)} runs: they share a machine "
+            f"identifier, so its saved memory cannot be restored now; suspend or stop "
+            f"{twins[0]} first",
+            code=ErrorCode.BAD_REQUEST,
+            details={"running": twins},
+        )
     run = None
     if state != "running":
         _report(f"{'resuming' if state == 'suspended' else 'booting'} {name}")
@@ -515,7 +563,10 @@ def reset(name: str, *, to: str | None = None) -> VM:
     if vms.get(name) in ("running", "suspended"):
         _power_off(name)
     if to is None:
+        own = _machine_id(name)
         _tart("clone", origin, name, "--overwrite")
+        # The VM keeps its identity, unless it only ever had the base's.
+        _give_machine_id(name, None if own in (None, _machine_id(origin)) else own)
     else:
         _copy_vm(origin, name)
     if running:

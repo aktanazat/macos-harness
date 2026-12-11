@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import fcntl
 import itertools
+import json
 import os
 import plistlib
 import socket
@@ -17,11 +19,27 @@ import pytest
 from macos_harness import vm
 from macos_harness.errors import ErrorCode, MacOSError
 
+_CLONE = '  clone) mkdir -p "$TART_HOME/vms/$3" && cp "$TART_HOME/vms/$2/config.json" "$TART_HOME/vms/$3/" ;;\n'
+
+
+def _tart_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tart: Path) -> None:
+    """Point the harness and ``tart`` at folders under ``tmp_path``, with a
+    base VM whose config holds a machine identifier for clones to copy."""
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv(vm.TART_ENV, str(tart))
+    monkeypatch.setenv("TART_HOME", str(tmp_path / "tart-home"))
+    base = tmp_path / "tart-home" / "vms" / vm.DEFAULT_BASE
+    base.mkdir(parents=True)
+    (base / "config.json").write_text(json.dumps({"os": "darwin", "ecid": "the base's"}), encoding="utf-8")
+
 
 def _fake_tart(tmp_path: Path) -> Path:
     tart = tmp_path / "tart"
     tart.write_text(
-        '#!/bin/sh\ncase "$1" in\n  list) echo "[]" ;;\n  ip) echo 127.0.0.1 ;;\nesac\n',
+        '#!/bin/sh\ncase "$1" in\n'
+        f'  list) echo \'[{{"Name":"{vm.DEFAULT_BASE}","State":"stopped"}}]\' ;;\n'
+        "  ip) echo 127.0.0.1 ;;\n"
+        f"{_CLONE}esac\n",
         encoding="utf-8",
     )
     tart.chmod(0o755)
@@ -47,8 +65,7 @@ def _guest_sending(relative: str, tmp_path: Path) -> threading.Thread:
 
 @pytest.mark.parametrize("relative", ["../escape.txt", "/private/var/tmp/escape.txt"])
 def test_run_refuses_a_guest_file_outside_the_vm_folder(tmp_path, monkeypatch, relative):
-    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv(vm.TART_ENV, str(_fake_tart(tmp_path)))
+    _tart_homes(tmp_path, monkeypatch, _fake_tart(tmp_path))
     vm.create("t1")
     guest = _guest_sending(relative, tmp_path)
 
@@ -165,8 +182,7 @@ def _stdlib_guest(home: Path) -> socket.socket:
 
 @pytest.fixture
 def guest_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv(vm.TART_ENV, str(_fake_tart(tmp_path)))
+    _tart_homes(tmp_path, monkeypatch, _fake_tart(tmp_path))
     vm.create("t1")
     home = tmp_path / "guest"
     with _stdlib_guest(home):
@@ -342,24 +358,67 @@ def _scripted_tart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str = "
         f"here='{fake}'\n"
         'case "$1" in\n'
         '  list) state=$(cat "$here/state"); if [ -z "$state" ]; then echo "[]"; '
-        "else printf '[{\"Name\":\"t1\",\"State\":\"%s\"}]\\n' \"$state\"; fi ;;\n"
+        "else printf '[{\"Name\":\"t1\",\"State\":\"%s\"}%s]\\n' \"$state\" \"$(cat \"$here/others\" 2>/dev/null)\"; fi ;;\n"
         '  ip) echo try >> "$here/ips"\n'
         '      if [ $(( $(wc -l < "$here/ips") )) -gt "$(cat "$here/ip-after")" ]; then echo 127.0.0.1; '
         'else echo "no IP address found, is your VM running?" >&2; exit 1; fi ;;\n'
         f"  run) {run} ;;\n"
         '  stop) echo stop >> "$here/events" ;;\n'
-        "esac\n",
+        f"{_CLONE}esac\n",
         encoding="utf-8",
     )
     tart.chmod(0o755)
-    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "home"))
-    monkeypatch.setenv(vm.TART_ENV, str(tart))
-    monkeypatch.setenv("TART_HOME", str(tmp_path / "tart-home"))
+    _tart_homes(tmp_path, monkeypatch, tart)
     nvram = tmp_path / "tart-home" / "vms" / "t1" / "nvram.bin"
     nvram.parent.mkdir(parents=True)
     nvram.write_bytes(b"")
     vm.create("t1")
     return fake
+
+
+def _ecid(tmp_path: Path, name: str) -> str:
+    """The machine identifier tart's config gives VM ``name``."""
+    return json.loads((tmp_path / "tart-home" / "vms" / name / "config.json").read_text(encoding="utf-8"))["ecid"]
+
+
+def test_each_vm_gets_a_machine_identifier_of_its_own(tmp_path, monkeypatch):
+    """Clones kept the base's identifier, and none of them could resume
+    while another ran."""
+    _tart_homes(tmp_path, monkeypatch, _fake_tart(tmp_path))
+    vm.create("t1")
+    vm.create("t2")
+
+    ids = [_ecid(tmp_path, name) for name in (vm.DEFAULT_BASE, "t1", "t2")]
+
+    assert len(set(ids)) == 3
+    for ecid in ids[1:]:
+        assert list(plistlib.loads(base64.b64decode(ecid))) == ["ECID"]
+
+
+def test_reset_to_the_base_keeps_the_vms_own_machine_identifier(tmp_path, monkeypatch):
+    _tart_homes(tmp_path, monkeypatch, _fake_tart(tmp_path))
+    vm.create("t1")
+    own = _ecid(tmp_path, "t1")
+
+    vm.reset("t1")
+
+    assert _ecid(tmp_path, "t1") == own != _ecid(tmp_path, vm.DEFAULT_BASE)
+
+
+def test_a_suspended_vm_does_not_resume_while_a_vm_with_its_machine_identifier_runs(tmp_path, monkeypatch):
+    """Resuming then failed in tart and left the VM unable to resume."""
+    fake = _scripted_tart(tmp_path, monkeypatch, f"touch '{tmp_path}/ran'")
+    twin = tmp_path / "tart-home" / "vms" / "twin"
+    twin.mkdir()
+    (twin / "config.json").write_text(json.dumps({"ecid": _ecid(tmp_path, "t1")}), encoding="utf-8")
+    (fake / "state").write_text("suspended", encoding="utf-8")
+    (fake / "others").write_text(',{"Name":"twin","State":"running"}', encoding="utf-8")
+
+    with pytest.raises(MacOSError, match="'t1' cannot resume while twin runs") as raised:
+        _without_hanging(lambda: vm.start("t1"))
+
+    assert raised.value.code == ErrorCode.BAD_REQUEST
+    assert not (tmp_path / "ran").exists()
 
 
 def _jumping_clock(monkeypatch: pytest.MonkeyPatch, then=None, after: int = 0) -> None:

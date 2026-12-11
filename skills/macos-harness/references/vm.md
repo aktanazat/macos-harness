@@ -23,6 +23,7 @@ macos-harness vm start t1 --source ~/Developer/macos-harness   # run this checko
 - To bring a file out: `shutil.copy(path, os.environ["TMPDIR"])`; files of any size stream back. No sound devices.
 - `stop` cuts power (unsaved app state lost; discards suspended memory), but only once the guest says it flushed its disk; it waits for that as long as it takes, and fails with the VM still running if the guest's connection fails or tart lists the VM stopped. `delete` skips the flush. `create --from` and base resets refuse a running base.
 - `start` waits as long as the guest takes to answer, a `--vm` run or `vm put` as long as the guest takes to accept, and `stop`/`suspend` as long as tart takes to let go of the VM, each saying on stderr every 10 s what it waits for. They fail at once when tart lists the VM as not running, and `start` when its tart process exits, with what tart said. `--timeout` on `start`, `stop` and `put` bounds the wait.
+- Each `vm create` gives the VM its own machine identifier. VMs made before share the base's: `start` refuses to resume one of them while another runs, because macOS would refuse that restore and tart's failed try leaves the VM unable to resume; suspend or stop the running one first. Booting them side by side works.
 - `--source` sends the checkout each call; the guest server stays the installed version.
 
 ## The base
