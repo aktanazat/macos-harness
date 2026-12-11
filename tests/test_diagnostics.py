@@ -322,6 +322,15 @@ def test_logs_take_a_byte_bound_of_any_size(monkeypatch) -> None:
     assert (result["status"], len(result["rows"])) == ("ok", 3)
 
 
+def test_logs_take_a_row_limit_of_any_size(monkeypatch) -> None:
+    """A row limit past 2,000 was refused."""
+    _command_runs(monkeypatch, _events_script(3, "tick"))
+
+    result = InspectionHost().logs(_INTERVAL, app=41, limit=2_500)
+
+    assert (result["status"], len(result["rows"])) == ("ok", 3)
+
+
 def test_logs_keep_all_of_stderr(monkeypatch) -> None:
     """`log show`'s stderr was cut at 2,000 characters."""
     _command_runs(monkeypatch, _events_script(1, "tick") + "sys.stderr.write('e' * 3000)\n")
@@ -490,6 +499,16 @@ def test_crash_lookup_reads_past_128_files(tmp_path) -> None:
     _crash(tmp_path / "reports", "current.ips")
 
     result = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[others, tmp_path / "reports"])
+
+    assert [row["file"] for row in result["rows"]] == ["current.ips"]
+
+
+@pytest.mark.parametrize("bound", [{"limit": 25}, {"max_files": 600}], ids=["reports-past-20", "files-past-512"])
+def test_crash_lookup_takes_limits_of_any_size(tmp_path, bound) -> None:
+    """A report limit past 20 or a file limit past 512 was refused."""
+    _crash(tmp_path, "current.ips")
+
+    result = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[tmp_path], **bound)
 
     assert [row["file"] for row in result["rows"]] == ["current.ips"]
 
