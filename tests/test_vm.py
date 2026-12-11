@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from macos_harness import vm
-from macos_harness.errors import MacOSError
+from macos_harness.errors import ErrorCode, MacOSError
 
 
 def _fake_tart(tmp_path: Path) -> Path:
@@ -326,13 +326,16 @@ def test_put_refuses_to_replace_a_build_running_in_the_guest(tmp_path, guest_hom
     assert not (running / "new").exists()
 
 
-def _scripted_tart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str) -> Path:
-    """A VM t1 under a tart whose `list` reports the state written to the
-    returned folder's ``state`` file, whose `ip` fails as while a guest
-    boots and counts each try in ``ips``, and whose `run` runs ``run``."""
+def _scripted_tart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str = "exit 1") -> Path:
+    """A VM t1, its files unlocked, under a tart whose `list` reports the
+    state written to the returned folder's ``state`` file; whose `ip` counts
+    each try in ``ips`` and fails, as while a guest boots, until more tries
+    than ``ip-after`` holds were made, then answers 127.0.0.1; whose `run`
+    runs ``run``; and whose `stop` notes itself in ``events``."""
     fake = tmp_path / "fake-tart"
     fake.mkdir()
     (fake / "state").write_text("", encoding="utf-8")
+    (fake / "ip-after").write_text("1000000", encoding="utf-8")
     tart = fake / "tart"
     tart.write_text(
         "#!/bin/sh\n"
@@ -340,8 +343,11 @@ def _scripted_tart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str) ->
         'case "$1" in\n'
         '  list) state=$(cat "$here/state"); if [ -z "$state" ]; then echo "[]"; '
         "else printf '[{\"Name\":\"t1\",\"State\":\"%s\"}]\\n' \"$state\"; fi ;;\n"
-        '  ip) echo try >> "$here/ips"; echo "no IP address found, is your VM running?" >&2; exit 1 ;;\n'
+        '  ip) echo try >> "$here/ips"\n'
+        '      if [ $(( $(wc -l < "$here/ips") )) -gt "$(cat "$here/ip-after")" ]; then echo 127.0.0.1; '
+        'else echo "no IP address found, is your VM running?" >&2; exit 1; fi ;;\n'
         f"  run) {run} ;;\n"
+        '  stop) echo stop >> "$here/events" ;;\n'
         "esac\n",
         encoding="utf-8",
     )
@@ -349,8 +355,43 @@ def _scripted_tart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run: str) ->
     monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv(vm.TART_ENV, str(tart))
     monkeypatch.setenv("TART_HOME", str(tmp_path / "tart-home"))
+    nvram = tmp_path / "tart-home" / "vms" / "t1" / "nvram.bin"
+    nvram.parent.mkdir(parents=True)
+    nvram.write_bytes(b"")
     vm.create("t1")
     return fake
+
+
+def _jumping_clock(monkeypatch: pytest.MonkeyPatch, then=None, after: int = 0) -> None:
+    """Make each reading of the monotonic clock 100 s later than the one
+    before, and call ``then`` at reading number ``after``."""
+    readings = itertools.count()
+
+    def monotonic() -> float:
+        reading = next(readings)
+        if then is not None and reading == after:
+            then()
+        return reading * 100.0
+
+    monkeypatch.setattr(vm.time, "monotonic", monotonic)
+
+
+def _guest_answering(answer) -> socket.socket:
+    """A guest on the guest port that hands each request it takes, with its
+    connection, to ``answer``; closing the returned listener stops it."""
+    listener = socket.create_server(("127.0.0.1", vm.GUEST_PORT))
+
+    def serve() -> None:
+        while True:
+            try:
+                sock = listener.accept()[0]
+            except OSError:
+                return
+            with sock, contextlib.suppress(OSError):
+                answer(vm._receive(sock), sock)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
 
 
 def _without_hanging(call):
@@ -390,61 +431,187 @@ def test_start_waits_past_300s_for_a_slow_guest_and_says_what_it_waits_for(tmp_p
     """A guest that had not answered 300 s after starting was given up."""
     fake = _scripted_tart(tmp_path, monkeypatch, f"echo $$ > '{tmp_path}/run.pid'; exec sleep 60")
     (fake / "state").write_text("stopped", encoding="utf-8")
-    clock = itertools.count(0, 100)
-    monkeypatch.setattr(vm.time, "monotonic", lambda: next(clock))
+    (fake / "ip-after").write_text("5", encoding="utf-8")
+    _jumping_clock(monkeypatch)
     monkeypatch.setattr(vm, "_RETRY_SECONDS", 0.01)
     pings: list[object] = []
 
-    def ping(name, request, *, wait):
+    def answer(request, sock) -> None:
         pings.append(request["op"])
-        if len(pings) < 6:
-            raise ConnectionRefusedError(61, "Connection refused")
-        return {"version": "9", "address": "192.0.2.1", "sources": True}
+        vm._send(sock, {"version": "9", "address": "192.0.2.1", "sources": True})
 
-    monkeypatch.setattr(vm, "_call", ping)
     try:
-        guest = vm.start("t1")
+        with _guest_answering(answer):
+            guest = vm.start("t1")
     finally:
         with contextlib.suppress(OSError, ValueError):
             os.kill(int((tmp_path / "run.pid").read_text(encoding="utf-8")), 9)
 
     assert guest["address"] == "192.0.2.1"
-    assert pings == ["ping"] * 6
+    assert pings == ["ping"]
     said = capsys.readouterr().err
     assert "macos-harness vm: booting t1" in said
-    assert "waiting for t1 to answer (500s): [Errno 61] Connection refused" in said
+    assert "waiting for t1 to answer (500s): no IP address found, is your VM running?" in said
 
 
 def test_start_fails_at_once_when_tart_lists_the_vm_no_longer_running(tmp_path, monkeypatch):
-    fake = _scripted_tart(tmp_path, monkeypatch, "exit 1")
+    fake = _scripted_tart(tmp_path, monkeypatch)
     (fake / "state").write_text("running", encoding="utf-8")
-    monkeypatch.setattr(vm, "_RETRY_SECONDS", 0.01)
-
-    def ping(name, request, *, wait):
-        (fake / "state").write_text("stopped", encoding="utf-8")
-        raise ConnectionRefusedError(61, "Connection refused")
-
-    monkeypatch.setattr(vm, "_call", ping)
+    monkeypatch.setattr(vm.time, "sleep", lambda seconds: (fake / "state").write_text("stopped", encoding="utf-8"))
 
     with pytest.raises(MacOSError, match="tart lists it stopped") as raised:
         _without_hanging(lambda: vm.start("t1"))
 
-    assert raised.value.code == "vm.tart_failed"
+    assert raised.value.code == "vm.unreachable"
+    assert len((fake / "ips").read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_put_waits_for_the_guest_to_accept_and_says_so(tmp_path, monkeypatch, capsys):
+    """A run or put that the guest refused failed at once."""
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+    _jumping_clock(monkeypatch)
+    home = tmp_path / "guest"
+    listeners: list[socket.socket] = []
+    pauses: list[float] = []
+
+    def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        if len(pauses) == 3:
+            listeners.append(_stdlib_guest(home))
+
+    monkeypatch.setattr(vm.time, "sleep", pause)
+    note = tmp_path / "note.txt"
+    note.write_text("hello", encoding="utf-8")
+
+    try:
+        put = vm.put("t1", note)
+    finally:
+        for listener in listeners:
+            listener.close()
+
+    assert put["path"] == str(home / "note.txt")
+    assert (home / "note.txt").read_text(encoding="utf-8") == "hello"
+    assert len(pauses) == 3
+    said = capsys.readouterr().err
+    assert "waiting for t1 to accept a connection (300s): [Errno 61] Connection refused" in said
+
+
+def test_a_run_fails_at_once_when_tart_lists_the_vm_stopped(tmp_path, monkeypatch):
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("stopped", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+
+    with pytest.raises(MacOSError, match="'t1' is not running: tart lists it stopped") as raised:
+        _without_hanging(lambda: vm.run("t1", ["-c", "pass"], None))
+
+    assert raised.value.code == "vm.unreachable"
+    assert (fake / "ips").read_text(encoding="utf-8").splitlines() == ["try"]
+
+
+def test_a_run_gives_up_waiting_for_the_guest_at_the_callers_timeout(tmp_path, monkeypatch):
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+    _jumping_clock(monkeypatch)
+    monkeypatch.setattr(vm, "_RETRY_SECONDS", 0.01)
+
+    with pytest.raises(MacOSError, match="did not accept a connection within 250s") as raised:
+        _without_hanging(lambda: vm.run("t1", ["-c", "pass"], None, timeout=250))
+
+    assert raised.value.code == ErrorCode.TIMEOUT
+
+
+def test_stop_cuts_power_only_once_the_guest_says_its_disk_is_flushed(tmp_path, monkeypatch, capsys):
+    """A flush not finished 30 s after stop asked for it had its power cut."""
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+    monkeypatch.setattr(vm, "_RETRY_SECONDS", 0.01)
+    flushed = threading.Event()
+    _jumping_clock(monkeypatch, then=flushed.set, after=4)
+
+    def answer(request, sock) -> None:
+        flushed.wait()
+        with (fake / "events").open("a", encoding="utf-8") as events:
+            events.write(f"{request['op']} done\n")
+        vm._send(sock, {"synced": True})
+
+    with _guest_answering(answer):
+        _without_hanging(lambda: vm.stop("t1"))
+
+    assert (fake / "events").read_text(encoding="utf-8").splitlines() == ["sync done", "stop"]
+    assert "waiting for t1 to flush its disk (300s): no reply yet" in capsys.readouterr().err
+
+
+def test_stop_fails_and_leaves_the_vm_running_when_the_flush_connection_drops(tmp_path, monkeypatch):
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+
+    with (
+        _guest_answering(lambda request, sock: sock.close()),
+        pytest.raises(MacOSError, match="connection failed while it flushed its disk") as raised,
+    ):
+        _without_hanging(lambda: vm.stop("t1"))
+
+    assert raised.value.code == "vm.guest_failed"
+    assert not (fake / "events").exists()
+
+
+def test_stop_fails_at_once_when_the_vm_dies_during_the_flush(tmp_path, monkeypatch):
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+    monkeypatch.setattr(vm, "_RETRY_SECONDS", 0.01)
+    released = threading.Event()
+
+    def answer(request, sock) -> None:
+        (fake / "state").write_text("stopped", encoding="utf-8")
+        released.wait()
+
+    try:
+        with _guest_answering(answer), pytest.raises(MacOSError, match="tart lists it stopped") as raised:
+            _without_hanging(lambda: vm.stop("t1"))
+    finally:
+        released.set()
+
+    assert raised.value.code == "vm.unreachable"
+    assert not (fake / "events").exists()
+
+
+def test_stop_gives_up_waiting_for_the_flush_at_the_callers_timeout(tmp_path, monkeypatch):
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+    monkeypatch.setattr(vm, "_RETRY_SECONDS", 0.01)
+    _jumping_clock(monkeypatch)
+    released = threading.Event()
+
+    try:
+        with (
+            _guest_answering(lambda request, sock: released.wait()),
+            pytest.raises(MacOSError, match="did not flush its disk within 250s") as raised,
+        ):
+            _without_hanging(lambda: vm.stop("t1", timeout=250))
+    finally:
+        released.set()
+
+    assert raised.value.code == ErrorCode.TIMEOUT
+    assert not (fake / "events").exists()
 
 
 def _held_files(tmp_path: Path):
     """t1's nvram, locked as the tart process running it locks it."""
-    nvram = tmp_path / "tart-home" / "vms" / "t1" / "nvram.bin"
-    nvram.parent.mkdir(parents=True)
-    nvram.write_bytes(b"")
-    holder = nvram.open("rb")
+    holder = (tmp_path / "tart-home" / "vms" / "t1" / "nvram.bin").open("rb")
     fcntl.flock(holder, fcntl.LOCK_EX)
     return holder
 
 
 def test_stop_waits_past_30s_for_tart_to_let_go_and_says_so(tmp_path, monkeypatch, capsys):
     """tart holding a VM's files 30 s after stopping it was given up on."""
-    fake = _scripted_tart(tmp_path, monkeypatch, "exit 1")
+    fake = _scripted_tart(tmp_path, monkeypatch)
     (fake / "state").write_text("suspended", encoding="utf-8")
     holder = _held_files(tmp_path)
     clock = itertools.count(0, 100)
@@ -464,8 +631,8 @@ def test_stop_waits_past_30s_for_tart_to_let_go_and_says_so(tmp_path, monkeypatc
     assert "macos-harness vm: tart still holds t1's files 300s after stopping it" in capsys.readouterr().err
 
 
-def test_stop_fails_when_tart_lists_the_vm_running_again_while_it_waits(tmp_path, monkeypatch):
-    fake = _scripted_tart(tmp_path, monkeypatch, "exit 1")
+def test_suspend_fails_when_tart_lists_the_vm_running_again_while_it_waits(tmp_path, monkeypatch):
+    fake = _scripted_tart(tmp_path, monkeypatch)
     (fake / "state").write_text("running", encoding="utf-8")
     holder = _held_files(tmp_path)
     clock = itertools.count(0, 100)
@@ -473,7 +640,7 @@ def test_stop_fails_when_tart_lists_the_vm_running_again_while_it_waits(tmp_path
 
     try:
         with pytest.raises(MacOSError, match="running again") as raised:
-            vm.stop("t1")
+            vm.suspend("t1")
     finally:
         holder.close()
 

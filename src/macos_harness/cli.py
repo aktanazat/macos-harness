@@ -260,14 +260,14 @@ def _run_vm(args: argparse.Namespace) -> int:
         vm.suspend(args.name)
         result = {"name": args.name, "state": "suspended"}
     elif action == "stop":
-        vm.stop(args.name)
+        vm.stop(args.name, timeout=args.timeout)
         result = {"name": args.name, "state": "stopped"}
     elif action == "snapshot":
         result = vm.snapshot(args.name, args.label)
     elif action == "reset":
         result = vm.reset(args.name, to=args.to)
     elif action == "put":
-        result = vm.put(args.name, args.path, to=args.to)
+        result = vm.put(args.name, args.path, to=args.to, timeout=args.timeout)
     elif action == "delete":
         vm.delete(args.name)
         result = {"name": args.name, "deleted": True}
@@ -474,7 +474,13 @@ def _build_parser() -> argparse.ArgumentParser:
     vm_actions.add_parser(
         "suspend", help="save a VM's memory and stop it; `start` resumes it in seconds"
     ).add_argument("name")
-    vm_actions.add_parser("stop", help="shut a VM down").add_argument("name")
+    vm_stop = vm_actions.add_parser("stop", help="shut a VM down once its guest flushed its disk")
+    vm_stop.add_argument("name")
+    vm_stop.add_argument(
+        "--timeout",
+        type=float,
+        help="fail, leaving the VM running, after this many seconds; unset, wait until the flush finishes",
+    )
     vm_snapshot = vm_actions.add_parser(
         "snapshot", help="keep a VM, with its memory when running, under a label"
     )
@@ -492,6 +498,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--to",
         metavar="FOLDER",
         help="the guest folder it lands in; /Applications for an app, the guest's home otherwise",
+    )
+    vm_put.add_argument(
+        "--timeout",
+        type=float,
+        help="fail after waiting this many seconds for the guest to accept; unset, wait until it does",
     )
     vm_actions.add_parser("delete", help="delete a VM and its snapshots").add_argument("name")
     vm_actions.add_parser("serve", help="inside a guest: run programs the host forwards")

@@ -520,6 +520,18 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `vm stop` cuts a running guest's power only once the guest says its
+  disk is flushed, however long that takes, reporting every 10 s; it gave
+  up waiting after 30 s and cut the power anyway, also when the flush
+  failed. It now fails and leaves the VM running when the guest's
+  connection fails or tart lists the VM stopped. The guest's flush syncs
+  each writable volume with `sync_volume_np` and waits for the writes;
+  `os.sync` only started them. A `--vm` run and `vm put` wait for the
+  guest to accept their connection, failing at once only when tart lists
+  the VM as not running; a connection not made within 5 s failed. `vm
+  stop` and `vm put` take `--timeout`, and `vm.run` takes `timeout`.
+  `vm delete` no longer flushes a disk it deletes.
+
 - `vm start` waits for the guest without a deadline, saying on stderr
   every 10 s what it is waiting for, and fails at once, with what tart
   said, when the `tart run` it started exits or tart lists the VM as no

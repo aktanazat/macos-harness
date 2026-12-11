@@ -21,8 +21,8 @@ macos-harness vm start t1 --source ~/Developer/macos-harness   # run this checko
 - `mac.activate(app)` is safe in the guest.
 - `vm put` of a dev build re-signs it ad hoc and lists `dropped_entitlements`. Quit the app in the guest before putting a new build.
 - To bring a file out: `shutil.copy(path, os.environ["TMPDIR"])`; files of any size stream back. No sound devices.
-- `stop` cuts power (unsaved app state lost; discards suspended memory). `create --from` and base resets refuse a running base.
-- `start` waits as long as the guest takes to answer and `stop`/`suspend` as long as tart takes to let go of the VM, each saying on stderr every 10 s what it waits for. `start` fails at once when its tart process exits, with what tart said, or when tart lists the VM as no longer running; `--timeout` bounds it.
+- `stop` cuts power (unsaved app state lost; discards suspended memory), but only once the guest says it flushed its disk; it waits for that as long as it takes, and fails with the VM still running if the guest's connection fails or tart lists the VM stopped. `delete` skips the flush. `create --from` and base resets refuse a running base.
+- `start` waits as long as the guest takes to answer, a `--vm` run or `vm put` as long as the guest takes to accept, and `stop`/`suspend` as long as tart takes to let go of the VM, each saying on stderr every 10 s what it waits for. They fail at once when tart lists the VM as not running, and `start` when its tart process exits, with what tart said. `--timeout` on `start`, `stop` and `put` bounds the wait.
 - `--source` sends the checkout each call; the guest server stays the installed version.
 
 ## The base

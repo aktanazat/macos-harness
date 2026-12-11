@@ -12,6 +12,7 @@ such as `mac.see` pictures, come back to the host.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import io
@@ -33,7 +34,7 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO, NamedTuple, TypedDict
 
@@ -68,8 +69,10 @@ _CHUNK = 1 << 20
 # The guest op that takes a run as streams; a guest that answers it as an
 # unknown op runs a harness from before streams.
 _RUN_OP = "stream_run"
-_CONNECT_SECONDS = 5.0
-_SYNC_SECONDS = 30.0
+# `sync_volume_np` flags from <unistd.h>: write through the disk's cache,
+# and return only once the writes are done.
+_SYNC_VOLUME_FULLSYNC = 0x01
+_SYNC_VOLUME_WAIT = 0x02
 
 
 class VM(TypedDict):
@@ -293,13 +296,11 @@ def start(
     longer running; with ``timeout``, it also fails after that many seconds."""
     record = _record(name)
     record["source"] = _checked_source(source) if source is not None else None
-    started = reported = time.monotonic()
-    process = None
     state = _tart_vms().get(name)
-    log = _home(name) / "tart.log"
-    written = 0
+    run = None
     if state != "running":
         _report(f"{'resuming' if state == 'suspended' else 'booting'} {name}")
+        log = _home(name) / "tart.log"
         with log.open("ab") as output:
             written = output.tell()
             process = subprocess.Popen(
@@ -307,33 +308,16 @@ def start(
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                 env=_tart_env(), start_new_session=True,
             )
+        run = _TartRun(process, log, written)
+    waiting = _Waiting(name, timeout, run)
     while True:
         try:
-            reply = _call(name, {"op": "ping"}, wait=_CONNECT_SECONDS)
+            reply = _call(name, {"op": "ping"}, waiting, "answer")
             break
         except OSError as exc:
-            waiting = str(exc) or type(exc).__name__
-        now = time.monotonic()
-        if timeout is not None and now - started > timeout:
-            raise MacOSError(
-                f"{name!r} did not answer within {timeout:g}s of starting", code=ErrorCode.TIMEOUT
-            )
-        if now - reported >= _REPORT_SECONDS:
-            _report(f"waiting for {name} to answer ({now - started:.0f}s): {waiting}")
-            reported = now
-        if process is None:
-            time.sleep(_RETRY_SECONDS)
-            if (state := _tart_vms().get(name)) != "running":
-                raise MacOSError(
-                    f"{name!r} stopped while it started: tart lists it {state or 'missing'}",
-                    code="vm.tart_failed",
-                )
-            continue
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            # Its exit ends this wait at once.
-            process.wait(timeout=_RETRY_SECONDS)
-        if process.returncode is not None:
-            raise _tart_stopped(name, process.returncode, log, written)
+            # A guest still starting may drop the connection it accepted.
+            waiting.check("answer", str(exc) or type(exc).__name__)
+            waiting.pause()
     if record["source"] is not None and reply.get("sources") is not True:
         raise MacOSError(
             f"{name!r} runs a harness too old to take a source; rebuild its base",
@@ -348,6 +332,69 @@ def start(
     }
 
 
+class _TartRun(NamedTuple):
+    """A `tart run` that `start` began, and where in ``log`` its output
+    begins."""
+
+    process: subprocess.Popen[bytes]
+    log: Path
+    written: int
+
+    def stopped(self, name: str) -> MacOSError:
+        """The error for this run having exited before the guest answered,
+        with what it wrote."""
+        with self.log.open("rb") as output:
+            output.seek(self.written)
+            said = output.read().decode("utf-8", "replace").strip()
+        status = self.process.returncode
+        return MacOSError(
+            f"tart stopped {name!r} while it started (exit {status})"
+            + (f": {said}" if said else f"; see {self.log}"),
+            code="vm.tart_failed",
+            details={"exit": status, "log": str(self.log)},
+        )
+
+
+class _Waiting:
+    """A wait on ``name``'s guest that lasts as long as the guest takes.
+    `check` fails at once on a real signal: the `tart run` it watches
+    exited, or, with none to watch, tart lists the VM as not running. It
+    also fails once a caller's ``timeout`` passed, and says on stderr every
+    `_REPORT_SECONDS` what the wait is for. `pause` waits `_RETRY_SECONDS`,
+    and the watched run's exit ends it at once."""
+
+    def __init__(self, name: str, timeout: float | None, run: _TartRun | None = None) -> None:
+        self.name, self.timeout, self.run = name, timeout, run
+        self.started = self.reported = time.monotonic()
+
+    def check(self, what: str, why: str) -> None:
+        if self.run is not None:
+            if self.run.process.poll() is not None:
+                raise self.run.stopped(self.name)
+        elif (state := _tart_vms().get(self.name)) != "running":
+            raise MacOSError(
+                f"{self.name!r} is not running: tart lists it {state or 'missing'}",
+                code="vm.unreachable",
+            )
+        now = time.monotonic()
+        if self.timeout is not None and now - self.started > self.timeout:
+            raise MacOSError(
+                f"{self.name!r} did not {what} within {self.timeout:g}s", code=ErrorCode.TIMEOUT
+            )
+        if now - self.reported >= _REPORT_SECONDS:
+            _report(f"waiting for {self.name} to {what} ({now - self.started:.0f}s): {why}")
+            self.reported = now
+
+    def pause(self) -> None:
+        if self.run is None:
+            time.sleep(_RETRY_SECONDS)
+            return
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.run.process.wait(timeout=_RETRY_SECONDS)
+        if self.run.process.returncode is not None:
+            raise self.run.stopped(self.name)
+
+
 def suspend(name: str) -> None:
     """Save ``name``'s memory to disk and stop it; the next `start` resumes
     it where it was in a few seconds instead of booting."""
@@ -356,20 +403,6 @@ def suspend(name: str) -> None:
         raise MacOSError(f"{name!r} is not running", code=ErrorCode.BAD_REQUEST)
     _tart("suspend", name)
     _wait_released(name)
-
-
-def _tart_stopped(name: str, status: int, log: Path, written: int) -> MacOSError:
-    """The error for a `tart run` that exited before the guest answered,
-    with what it wrote to ``log`` from offset ``written`` on."""
-    with log.open("rb") as output:
-        output.seek(written)
-        said = output.read().decode("utf-8", "replace").strip()
-    return MacOSError(
-        f"tart stopped {name!r} while it started (exit {status})"
-        + (f": {said}" if said else f"; see {log}"),
-        code="vm.tart_failed",
-        details={"exit": status, "log": str(log)},
-    )
 
 
 def _wait_released(name: str) -> None:
@@ -402,19 +435,32 @@ def _report(text: str) -> None:
     print(f"macos-harness vm: {text}", file=sys.stderr, flush=True)
 
 
-def stop(name: str) -> None:
+def stop(name: str, *, timeout: float | None = None) -> None:
     """Power ``name`` off. tart cuts the guest's power instead of shutting
-    macOS down, so the guest flushes its disk first when it can. A suspended
-    VM loses the memory it saved."""
+    macOS down, so a running guest first flushes its disk, and the power is
+    cut only once it says the flush finished, however long that takes,
+    saying on stderr every `_REPORT_SECONDS` what it waits for. It fails
+    and leaves the VM running when the guest's connection fails or tart
+    lists the VM as no longer running, or with ``timeout`` once that many
+    seconds pass. A suspended VM loses the memory it saved."""
     _base(name)
     state = _tart_vms().get(name)
     if state == "running":
         try:
-            _call(name, {"op": "sync"}, wait=_SYNC_SECONDS)
-        except (OSError, MacOSError):
-            pass
+            flushed = _call(name, {"op": "sync"}, _Waiting(name, timeout), "flush its disk")
+        except OSError as exc:
+            raise MacOSError(
+                f"{name}'s connection failed while it flushed its disk ({exc}); it is still running",
+                code="vm.guest_failed",
+            ) from None
+        if flushed.get("synced") is not True:
+            raise MacOSError(f"{name} did not say its disk was flushed", code="vm.guest_failed")
     elif state != "suspended":
         return
+    _power_off(name)
+
+
+def _power_off(name: str) -> None:
     _tart("stop", name)
     _wait_released(name)
 
@@ -467,8 +513,7 @@ def reset(name: str, *, to: str | None = None) -> VM:
         _refuse_running(origin, vms)
     running = vms.get(name) == "running"
     if vms.get(name) in ("running", "suspended"):
-        _tart("stop", name)
-        _wait_released(name)
+        _power_off(name)
     if to is None:
         _tart("clone", origin, name, "--overwrite")
     else:
@@ -480,9 +525,10 @@ def reset(name: str, *, to: str | None = None) -> VM:
 
 def delete(name: str) -> None:
     """Stop ``name`` and delete it, its snapshots, and the files its
-    programs sent back."""
+    programs sent back. Its disk goes too, so it is not flushed first."""
     _base(name)
-    stop(name)
+    if _tart_vms().get(name) in ("running", "suspended"):
+        _power_off(name)
     prefix = name + _SNAPSHOT
     for vm in _tart_vms():
         if vm == name or vm.startswith(prefix):
@@ -540,20 +586,25 @@ def _address(name: str) -> str:
     return done.stdout.strip()
 
 
-@contextlib.contextmanager
-def _connection(name: str, *, wait: float | None) -> Iterator[socket.socket]:
-    """A connection to ``name``'s guest whose reads wait ``wait`` seconds,
-    or for as long as they take when None."""
-    with socket.create_connection((_address(name), GUEST_PORT), timeout=_CONNECT_SECONDS) as sock:
-        sock.settimeout(wait)
-        if wait is None:
-            # tart cuts a guest's power without closing its connections;
-            # keepalive notices the missing guest instead of waiting forever.
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
-        yield sock
+def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
+    """A connection to ``name``'s guest once it accepts one, trying again
+    every `_RETRY_SECONDS` until ``waiting`` ends; its reads wait as long as
+    they take."""
+    while True:
+        try:
+            sock = socket.create_connection((_address(name), GUEST_PORT), timeout=_RETRY_SECONDS)
+        except OSError as exc:
+            waiting.check(what, str(exc) or type(exc).__name__)
+            waiting.pause()
+            continue
+        sock.settimeout(None)
+        # tart cuts a guest's power without closing its connections;
+        # keepalive notices the missing guest instead of waiting forever.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        return sock
 
 
 def _answer(name: str, reply: dict[str, object]) -> dict[str, object]:
@@ -569,11 +620,13 @@ def _answer(name: str, reply: dict[str, object]) -> dict[str, object]:
     raise MacOSError(f"{name}: {reply['error']}", code="vm.guest_failed")
 
 
-def _call(name: str, request: Mapping[str, object], *, wait: float | None) -> dict[str, object]:
-    """Send ``request`` and return the reply, waiting ``wait`` seconds for
-    it, or for as long as it takes when None."""
-    with _connection(name, wait=wait) as sock:
+def _call(name: str, request: Mapping[str, object], waiting: _Waiting, what: str) -> dict[str, object]:
+    """Send ``request`` once the guest accepts a connection and return its
+    reply, however long it takes to come, unless ``waiting`` ends first."""
+    with _connect(name, waiting, what) as sock:
         _send(sock, request)
+        while not select.select([sock], [], [], _RETRY_SECONDS)[0]:
+            waiting.check(what, "no reply yet")
         return _answer(name, _receive(sock))
 
 
@@ -586,19 +639,21 @@ def _ran(name: str, reply: Mapping[str, object]) -> tuple[int, list[str]]:
     raise MacOSError(f"{name} sent a malformed reply", code="vm.guest_failed")
 
 
-def run(name: str, argv: Sequence[str], stdin: str | None) -> int:
+def run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | None = None) -> int:
     """Run ``macos-harness`` with ``argv`` inside ``name``, print what it
     printed, and return its exit status. Files it wrote to its temporary
     directory land under this VM's folder on the host, and the paths it
     printed are rewritten to match; host paths under that folder in
-    ``argv`` or ``stdin`` reach the guest as its own."""
-    reply = _run(name, argv, stdin)
+    ``argv`` or ``stdin`` reach the guest as its own. It waits as long as
+    the guest takes to accept the run, failing at once when tart lists the
+    VM as not running, or with ``timeout`` once that many seconds pass."""
+    reply = _run(name, argv, stdin, timeout=timeout)
     sys.stdout.write(reply["stdout"])
     sys.stderr.write(reply["stderr"])
     return reply["exit"]
 
 
-def _run(name: str, argv: Sequence[str], stdin: str | None) -> _Ran:
+def _run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | None = None) -> _Ran:
     """One run: the request, then stdin, the files ``argv`` and ``stdin``
     name, and the package when the guest lacks it, each as a stream; back
     come the exit status, stdout, stderr and each file the run wrote, each
@@ -620,7 +675,7 @@ def _run(name: str, argv: Sequence[str], stdin: str | None) -> _Ran:
         request["source"] = _package_digest(package)
     stdout, stderr = io.BytesIO(), io.BytesIO()
     try:
-        with _connection(name, wait=None) as sock:
+        with _connect(name, _Waiting(name, timeout), "accept a connection") as sock:
             _send(sock, request)
             ready = _answer(name, _receive(sock))
             if stdin is not None:
@@ -646,10 +701,7 @@ def _run(name: str, argv: Sequence[str], stdin: str | None) -> _Ran:
                 with target.open("wb") as out:
                     _receive_stream(sock, out)
     except OSError as exc:
-        raise MacOSError(
-            f"{name} did not answer ({exc}); is it started? `macos-harness vm start {name}`",
-            code="vm.unreachable",
-        ) from None
+        raise MacOSError(f"{name}'s connection failed ({exc})", code="vm.unreachable") from None
     return {
         "exit": status,
         "stdout": stdout.getvalue().decode("utf-8", "replace"),
@@ -658,23 +710,26 @@ def _run(name: str, argv: Sequence[str], stdin: str | None) -> _Ran:
     }
 
 
-def _guest_program(name: str, program: str) -> str:
+def _guest_program(name: str, program: str, *, timeout: float | None = None) -> str:
     """Run ``program`` with the guest's harness and return what it printed;
     a failure raises with what it wrote to stderr."""
-    reply = _run(name, [], program)
+    reply = _run(name, [], program, timeout=timeout)
     if reply["exit"]:
         last = (reply["stderr"].strip().splitlines() or ["no error output"])[-1]
         raise MacOSError(f"{name}: {last}", code="vm.guest_failed")
     return reply["stdout"]
 
 
-def put(name: str, path: str | os.PathLike[str], *, to: str | None = None) -> Put:
+def put(
+    name: str, path: str | os.PathLike[str], *, to: str | None = None, timeout: float | None = None
+) -> Put:
     """Copy ``path``, a file or folder on this Mac such as an app, into
     ``name``'s folder ``to``: /Applications for an app and the guest's home
     for anything else when None. It replaces what has its name there, and
     an app is registered so `mac.launch` finds it by name. An app whose
     provisioning profile leaves out the guest would not launch there, so its
-    copy is signed ad hoc without the entitlements only a profile grants."""
+    copy is signed ad hoc without the entitlements only a profile grants.
+    ``timeout`` bounds each wait for the guest to accept a connection."""
     _record(name)
     source = Path(path).expanduser().resolve()
     if not source.exists():
@@ -691,7 +746,7 @@ def put(name: str, path: str | os.PathLike[str], *, to: str | None = None) -> Pu
     try:
         payload, dropped = source, None
         profiles = _profiles(source) if source.suffix == ".app" and source.is_dir() else []
-        if profiles and not all(_provisions(profile, _guest_udid(name)) for profile in profiles):
+        if profiles and not all(_provisions(profile, _guest_udid(name, timeout)) for profile in profiles):
             payload = staging / source.name
             subprocess.run(["/bin/cp", "-cR", str(source), str(payload)], check=True)
             dropped = _resign(payload)
@@ -714,7 +769,7 @@ def put(name: str, path: str | os.PathLike[str], *, to: str | None = None) -> Pu
             archive=str(archive.resolve()), token=token, digest=digest.hexdigest(), folder=folder,
             item=source.name, lsregister=_LSREGISTER,
         )
-        landed = json.loads(_guest_program(name, finish))
+        landed = json.loads(_guest_program(name, finish, timeout=timeout))
         size = archive.stat().st_size
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -736,9 +791,9 @@ print(json.loads(shown.stdout)["SPHardwareDataType"][0]["provisioning_UDID"])
 """
 
 
-def _guest_udid(name: str) -> str:
+def _guest_udid(name: str, timeout: float | None) -> str:
     """The device id a provisioning profile must list for ``name``."""
-    return _guest_program(name, _GUEST_UDID).strip()
+    return _guest_program(name, _GUEST_UDID, timeout=timeout).strip()
 
 
 def _profiles(app: Path) -> list[Path]:
@@ -1145,6 +1200,26 @@ def _written(work: Path, requests: Path, placed: set[Path]) -> list[tuple[str, P
     ]
 
 
+def _flush_disk() -> None:
+    """Inside a guest: write every dirty buffer of its writable volumes to
+    its disk and return once they are there. sync(2) only starts the writes,
+    so each volume is synced through `sync_volume_np`, which waits."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    for volume in _writable_volumes():
+        if libc.sync_volume_np(os.fsencode(volume), _SYNC_VOLUME_FULLSYNC | _SYNC_VOLUME_WAIT):
+            raise OSError(ctypes.get_errno(), f"flushing {volume} failed: {os.strerror(ctypes.get_errno())}")
+
+
+def _writable_volumes() -> list[str]:
+    """Where each disk volume `mount` lists as writable is mounted."""
+    shown = subprocess.run(["/sbin/mount"], capture_output=True, text=True, check=True).stdout
+    return [
+        found[2]
+        for found in re.finditer(r"^(/dev/disk\S+) on (.+) \(([^)]*)\)$", shown, re.MULTILINE)
+        if "read-only" not in found[3].split(", ")
+    ]
+
+
 def serve(port: int = GUEST_PORT) -> int:
     """Inside a guest: answer the host until killed. Only the guest's
     default gateway, which is the host, is answered."""
@@ -1176,7 +1251,7 @@ def serve(port: int = GUEST_PORT) -> int:
                         "sources": True,
                     }
                 elif request.get("op") == "sync":
-                    os.sync()
+                    _flush_disk()
                     reply = {"synced": True}
                 elif request.get("op") == _RUN_OP:
                     _run_forwarded(request, requests, warm, sock)
