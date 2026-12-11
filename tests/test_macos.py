@@ -4463,6 +4463,46 @@ def test_a_sweep_returns_every_match_across_apps_by_default() -> None:
     assert found.complete is True
 
 
+def _past_node_5000(*, present: bool):
+    """A per-app search over an app whose "Track 5099" sits past node
+    5,000: a search bounded below 5,100 nodes never reaches it."""
+
+    def search(*, max_nodes, **kwargs):
+        reached = max_nodes is None or max_nodes < 0 or max_nodes >= 5_100
+        track = {**_dialog_button(5_099, "title", "Track 5099"), "app": {"name": "Spotify", "pid": 7}}
+        return _found(*([track] if reached and present else []), complete=reached)
+
+    return search
+
+
+def test_a_wait_finds_a_control_past_5000_nodes_by_default() -> None:
+    """A wait searched 5,000 nodes, so a control further down an app's
+    tree was never found."""
+    mac = _ScriptedAX(apps={"Spotify": 7}, search=_past_node_5000(present=True))
+
+    found = mac.ax.wait("Track 5099", app="Spotify", timeout=0.2)
+
+    assert found["element_index"] == 5_099
+
+
+def test_a_press_finds_a_control_past_5000_nodes_by_default() -> None:
+    """A press searched 5,000 nodes, so a control further down an app's
+    tree was never pressed."""
+    mac = _ScriptedAX(apps={"Spotify": 7}, search=_past_node_5000(present=True))
+
+    mac.ax.press("Track 5099", app="Spotify", timeout=0.2)
+
+    assert mac.pressed == [(5_099, "AXPress")]
+
+
+def test_wait_gone_sees_a_control_gone_from_past_5000_nodes_by_default() -> None:
+    """wait_gone searched 5,000 nodes, so in a larger tree it could never
+    tell a control was gone."""
+    mac = _ScriptedAX(apps={"Spotify": 7}, search=_past_node_5000(present=False))
+
+    assert mac.ax.wait_gone("Track 5099", app="Spotify", timeout=0.2) is None
+
+
 def test_a_text_press_reads_every_match_to_settle_a_tie() -> None:
     """A text search read 20 matches, so with more on screen the one exact
     "Allow" stayed ambiguous: an unread match could have been another."""

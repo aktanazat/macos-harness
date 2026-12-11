@@ -1324,6 +1324,37 @@ def test_toggle_post_dispatch_read_failure_returns_failed_receipt() -> None:
     assert host.action_calls == 1
 
 
+@pytest.mark.parametrize(
+    ("act", "start"),
+    [
+        pytest.param(lambda operations: operations.press(app="Demo", text="Save"), None, id="press"),
+        pytest.param(lambda operations: operations.set("new", app="Demo", text="Field"), "old", id="set"),
+        pytest.param(lambda operations: operations.toggle(True, app="Demo", text="Enabled"), False, id="toggle"),
+    ],
+)
+def test_input_verbs_find_a_control_past_5000_nodes_by_default(act, start) -> None:
+    """press, set and toggle searched 5,000 nodes for their control, so
+    one further down an app's tree was never found."""
+    host, operations = _ops()
+    host.value = start
+    host.toggle_on_press = True
+    finds, presses = host.ax_wait, host.ax_press
+
+    def past_node_5000(search):
+        def bounded(**kwargs):
+            if kwargs.get("max_nodes") is not None and kwargs["max_nodes"] < 5_100:
+                raise MacOSError("not found in the nodes searched", code=ErrorCode.TIMEOUT)
+            return search(**kwargs)
+
+        return bounded
+
+    host.ax_wait, host.ax_press = past_node_5000(finds), past_node_5000(presses)
+
+    receipt = act(operations)
+
+    assert receipt.outcome is Outcome.DONE
+
+
 def test_toggle_malformed_owner_pid_returns_failed_receipt_without_raising_valueerror() -> None:
     host, operations = _ops()
     host.match["app"] = {**host.app_info, "pid": "not-a-pid"}
