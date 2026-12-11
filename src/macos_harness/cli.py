@@ -466,7 +466,11 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="CHECKOUT",
         help="a macos-harness checkout whose code each --vm call sends the guest to run",
     )
-    vm_start.add_argument("--timeout", type=float, default=300.0)
+    vm_start.add_argument(
+        "--timeout",
+        type=float,
+        help="fail after this many seconds; unset, wait until the guest answers or tart stops the VM",
+    )
     vm_actions.add_parser(
         "suspend", help="save a VM's memory and stop it; `start` resumes it in seconds"
     ).add_argument("name")

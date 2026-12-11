@@ -520,6 +520,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `vm start` waits for the guest without a deadline, saying on stderr
+  every 10 s what it is waiting for, and fails at once, with what tart
+  said, when the `tart run` it started exits or tart lists the VM as no
+  longer running. It gave up after 300 s. `vm stop`, `suspend` and
+  `reset` wait for tart to let go of the VM's files as long as it takes,
+  reporting the same way; they gave up after 30 s. `--timeout` still
+  bounds a start.
+
 - Nothing the harness reads, runs or waits on stops at a size or time
   the caller did not set. Unset, these now cut nothing: `ax.query` and
   `query_all` (20 matches, 5,000 nodes), `max_nodes` on `ax.wait`,

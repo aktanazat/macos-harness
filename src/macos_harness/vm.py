@@ -54,7 +54,11 @@ _RUN_FLAGS = (
 )
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SOURCES_KEPT = 3
-_RELEASE_SECONDS = 30.0
+# How often a wait for a guest or for tart says what it waits for, and how
+# often it looks again; neither ends a wait.
+_REPORT_SECONDS = 10.0
+_RETRY_SECONDS = 1.0
+_LOCK_RETRY_SECONDS = 0.1
 # Every message is frames, each a 4-byte big-endian length and that many
 # bytes. A control message is one frame of JSON; a stream is frames of raw
 # bytes, up to `_CHUNK` each, ended by an empty frame, so a file or an
@@ -277,41 +281,59 @@ def _checked_source(source: str | os.PathLike[str]) -> str:
 
 
 def start(
-    name: str, *, source: str | os.PathLike[str] | None = None, timeout: float = 300.0
+    name: str, *, source: str | os.PathLike[str] | None = None, timeout: float | None = None
 ) -> Guest:
     """Boot ``name`` without a window, or resume it if suspended, and return
     once its guest harness answers. With ``source``, a macos-harness checkout
     on this Mac, every later `run` sends the guest that checkout's code as it
     stands then, and the guest runs it in place of its installed harness;
-    without it, the guest runs its own."""
+    without it, the guest runs its own. It waits as long as the guest takes,
+    saying on stderr what it waits for every `_REPORT_SECONDS`, and fails at
+    once when the tart process it started exits or tart lists the VM as no
+    longer running; with ``timeout``, it also fails after that many seconds."""
     record = _record(name)
     record["source"] = _checked_source(source) if source is not None else None
-    deadline = time.monotonic() + timeout
+    started = reported = time.monotonic()
     process = None
-    if _tart_vms().get(name) != "running":
-        with (_home(name) / "tart.log").open("ab") as log:
+    state = _tart_vms().get(name)
+    log = _home(name) / "tart.log"
+    written = 0
+    if state != "running":
+        _report(f"{'resuming' if state == 'suspended' else 'booting'} {name}")
+        with log.open("ab") as output:
+            written = output.tell()
             process = subprocess.Popen(
                 [_tart_path(), "run", *_RUN_FLAGS, name],
-                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                 env=_tart_env(), start_new_session=True,
             )
     while True:
         try:
             reply = _call(name, {"op": "ping"}, wait=_CONNECT_SECONDS)
             break
-        except OSError:
-            pass
-        if process is not None and process.poll() is not None:
+        except OSError as exc:
+            waiting = str(exc) or type(exc).__name__
+        now = time.monotonic()
+        if timeout is not None and now - started > timeout:
             raise MacOSError(
-                f"tart stopped {name!r} while it booted; see {_home(name) / 'tart.log'}",
-                code="vm.tart_failed",
+                f"{name!r} did not answer within {timeout:g}s of starting", code=ErrorCode.TIMEOUT
             )
-        if time.monotonic() > deadline:
-            raise MacOSError(
-                f"{name!r} did not answer within {timeout:g}s of starting",
-                code=ErrorCode.TIMEOUT,
-            )
-        time.sleep(1)
+        if now - reported >= _REPORT_SECONDS:
+            _report(f"waiting for {name} to answer ({now - started:.0f}s): {waiting}")
+            reported = now
+        if process is None:
+            time.sleep(_RETRY_SECONDS)
+            if (state := _tart_vms().get(name)) != "running":
+                raise MacOSError(
+                    f"{name!r} stopped while it started: tart lists it {state or 'missing'}",
+                    code="vm.tart_failed",
+                )
+            continue
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            # Its exit ends this wait at once.
+            process.wait(timeout=_RETRY_SECONDS)
+        if process.returncode is not None:
+            raise _tart_stopped(name, process.returncode, log, written)
     if record["source"] is not None and reply.get("sources") is not True:
         raise MacOSError(
             f"{name!r} runs a harness too old to take a source; rebuild its base",
@@ -336,11 +358,27 @@ def suspend(name: str) -> None:
     _wait_released(name)
 
 
+def _tart_stopped(name: str, status: int, log: Path, written: int) -> MacOSError:
+    """The error for a `tart run` that exited before the guest answered,
+    with what it wrote to ``log`` from offset ``written`` on."""
+    with log.open("rb") as output:
+        output.seek(written)
+        said = output.read().decode("utf-8", "replace").strip()
+    return MacOSError(
+        f"tart stopped {name!r} while it started (exit {status})"
+        + (f": {said}" if said else f"; see {log}"),
+        code="vm.tart_failed",
+        details={"exit": status, "log": str(log)},
+    )
+
+
 def _wait_released(name: str) -> None:
     """Return once the tart process that ran ``name`` let go of its files;
     tart reports a VM stopped or suspended before it does, and a `tart run`
-    started meanwhile fails to lock them."""
-    deadline = time.monotonic() + _RELEASE_SECONDS
+    started meanwhile fails to lock them. It waits as long as tart takes,
+    saying so on stderr every `_REPORT_SECONDS`, and fails when tart lists
+    the VM running again, which would hold the files on."""
+    started = reported = time.monotonic()
     while True:
         with (_tart_folder(name) / "nvram.bin").open("rb") as nvram:
             try:
@@ -349,12 +387,19 @@ def _wait_released(name: str) -> None:
                 pass
             else:
                 return
-        if time.monotonic() > deadline:
-            raise MacOSError(
-                f"tart still holds {name!r} {_RELEASE_SECONDS:g}s after stopping it",
-                code=ErrorCode.TIMEOUT,
-            )
-        time.sleep(0.1)
+        now = time.monotonic()
+        if now - reported >= _REPORT_SECONDS:
+            if _tart_vms().get(name) == "running":
+                raise MacOSError(
+                    f"{name!r} is running again, so tart holds its files", code="vm.tart_failed"
+                )
+            _report(f"tart still holds {name}'s files {now - started:.0f}s after stopping it")
+            reported = now
+        time.sleep(_LOCK_RETRY_SECONDS)
+
+
+def _report(text: str) -> None:
+    print(f"macos-harness vm: {text}", file=sys.stderr, flush=True)
 
 
 def stop(name: str) -> None:
