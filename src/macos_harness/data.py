@@ -166,9 +166,12 @@ def _stamp(path: Path | None) -> tuple[int, int] | None:
     return stat.st_mtime_ns, stat.st_size
 
 
-def _gather(predicate: NSPredicate, scopes: list[str], count: int, stop: threading.Event) -> tuple[list[str], int]:
+def _gather(
+    predicate: NSPredicate, scopes: list[str], count: int | None, stop: threading.Event
+) -> tuple[list[str], int]:
     """Run one Spotlight query on this thread's run loop until it has
-    gathered or ``stop`` is set; the first ``count`` paths and the total."""
+    gathered or ``stop`` is set; every path, or the first ``count``, and
+    the total."""
     with objc.autorelease_pool():
         search = NSMetadataQuery.alloc().init()
         search.setPredicate_(predicate)
@@ -184,7 +187,7 @@ def _gather(predicate: NSPredicate, scopes: list[str], count: int, stop: threadi
         total = search.resultCount()
         paths = [
             str(search.resultAtIndex_(index).valueForAttribute_("kMDItemPath"))
-            for index in range(min(total, count))
+            for index in range(total if count is None else min(total, count))
         ]
         return paths, total
 
@@ -223,22 +226,23 @@ class AppData:
         kind: str | None = None,
         content: str | None = None,
         onlyin: str | Path | Iterable[str | Path] | None = None,
-        limit: int = 1000,
-        timeout: float = 10.0,
+        limit: int | None = None,
+        timeout: float | None = None,
     ) -> dict[str, JSONValue]:
         """Files Spotlight has indexed, as ``mdfind`` finds them, without
         starting a process. ``query`` is raw ``mdfind`` query syntax;
         ``name`` matches part of a file name, ``kind`` a content type such
         as ``com.adobe.pdf`` or ``public.image`` with its subtypes,
         ``content`` a word in the text. Every one given must match.
-        Returns ``paths`` (at most ``limit``) and ``total``; raises
-        ``timeout`` when Spotlight has not answered within ``timeout``."""
+        Returns ``paths`` (every match, or the first ``limit``) and
+        ``total``; with a ``timeout``, raises ``timeout`` when Spotlight
+        has not answered by then."""
         text = _query_text(query, name, kind, content)
         scopes = _scopes(onlyin)
         if query:
             _predicate(query)
         predicate = _predicate(text)
-        count = max(limit, 0)
+        count = None if limit is None else max(limit, 0)
         started = time.monotonic()
         stop = threading.Event()
         future: Future[tuple[list[str], int]] = Future()
@@ -299,7 +303,7 @@ class AppData:
     def shortcuts(self) -> list[dict[str, JSONValue]]:
         """Every shortcut this user has, as ``{"name", "id"}``."""
         result = subprocess.run(
-            [_SHORTCUTS, "list", "--show-identifiers"], capture_output=True, check=False, timeout=30
+            [_SHORTCUTS, "list", "--show-identifiers"], capture_output=True, check=False
         )
         if result.returncode != 0:
             raise MacOSError(
@@ -319,7 +323,7 @@ class AppData:
         input: str | Path | Sequence[str | Path] | None = None,
         output: str | Path | None = None,
         output_type: str | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
     ) -> dict[str, JSONValue]:
         """Run a shortcut by name or id in the background, as ``shortcuts
         run`` does, with no Shortcuts window. ``input`` is one file or
@@ -327,9 +331,10 @@ class AppData:
         never reads; ``output`` is where its result goes, else it comes back
         as ``stdout``. The result's ``output`` is that path only when the
         run wrote it, else None. A nonzero exit raises with
-        ``exit_status`` and ``stderr`` in its details; at ``timeout`` the
-        ``shortcuts`` command is stopped and the call raises ``timeout``,
-        though actions the shortcut already ran stay done."""
+        ``exit_status`` and ``stderr`` in its details. The run goes on until
+        the shortcut ends; with a ``timeout``, at it the ``shortcuts``
+        command is stopped and the call raises ``timeout``, though actions
+        the shortcut already ran stay done."""
         if not name:
             raise _bad_request("run_shortcut needs a shortcut name or id")
         inputs = [] if input is None else [input] if isinstance(input, str | Path) else list(input)
@@ -384,7 +389,7 @@ class AppData:
         process not granted access to other apps' data: that raises
         ``unsupported_op`` rather than reading as unset."""
         result = subprocess.run(
-            _domain_args(domain, current_host), capture_output=True, check=False, timeout=30
+            _domain_args(domain, current_host), capture_output=True, check=False
         )
         if result.returncode != 0:
             raise MacOSError(

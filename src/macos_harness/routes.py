@@ -47,9 +47,6 @@ if TYPE_CHECKING:
     from .watch import RouteWatch
 
 
-_MAX_BYTES = 1024 * 1024
-
-
 def _invalid(field: str, message: str) -> MacOSError:
     return MacOSError(f"Route {field}: {message}", code=ErrorCode.BAD_REQUEST,
                       details={"field": field})
@@ -357,8 +354,8 @@ def _load_route(value: object, name: str, app: str) -> _Route:
     if datetime.fromisoformat(at).tzinfo is None:
         raise _invalid("recorded.at", "requires a timezone")
     steps = data["steps"]
-    if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
-        raise _invalid("steps", "requires 1–64 steps")
+    if not isinstance(steps, list) or not steps:
+        raise _invalid("steps", "requires at least one step")
     return _Route(name, app, _text(recorded["app_name"], "recorded.app_name"), at,
                   recorded["version"], recorded["build"],
                   _load_condition(data["entry"], app), _load_condition(data["goal"], app),
@@ -424,16 +421,12 @@ class Routes:
     def _load(self, name: str, app: str) -> _Route:
         path = self._path(name, app)
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "r", encoding="utf-8") as source:
-            text = source.read(_MAX_BYTES + 1)
-        if len(text.encode("utf-8")) > _MAX_BYTES:
-            raise _invalid("file", "exceeds the 1 MiB limit")
+            text = source.read()
         return _load_route(json.loads(text), name, app)
 
     def _save(self, route: _Route) -> Path:
         path = self._path(route.name, route.app)
         text = json.dumps(route.to_json(), ensure_ascii=False, allow_nan=False, indent=2) + "\n"
-        if len(text.encode("utf-8")) > _MAX_BYTES:
-            raise _invalid("file", "exceeds the 1 MiB limit")
         path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         path.parent.parent.chmod(0o700)
         path.parent.chmod(0o700)
@@ -489,11 +482,12 @@ class Routes:
                 deadline: _Deadline, *, probe: bool = False) -> Receipt:
         self._check_identity(identity)
         deadline.check_dispatch()
-        timeout = deadline.remaining()
+        timeout = deadline.timeout()
         if condition.timeout is not None:
-            timeout = min(timeout, condition.timeout)
+            timeout = condition.timeout if timeout is None else min(timeout, condition.timeout)
         if probe:
-            timeout = min(timeout, condition.interval if isinstance(condition, Gone) else 0.0)
+            once = condition.interval if isinstance(condition, Gone) else 0.0
+            timeout = once if timeout is None else min(timeout, once)
         receipt = self._host.do.expect(replace(condition, app=identity.pid, timeout=timeout))
         self._check_identity(identity)
         return receipt
@@ -504,8 +498,11 @@ class Routes:
         deadline.check_dispatch()
         ops = self._host.do
         condition = None if step.postcondition is None else replace(step.postcondition, app=identity.pid)
-        args = {"app": identity.pid, "timeout": deadline.remaining(),
-                "postcondition": condition}
+        args: dict[str, object] = {"app": identity.pid, "postcondition": condition}
+        timeout = deadline.timeout()
+        if timeout is not None:
+            # A route with no deadline leaves each step its verb's own.
+            args["timeout"] = timeout
         if isinstance(step, _Key):
             return ops.key(step.key, **args, once=token)
         if isinstance(step, _Type):
@@ -534,7 +531,7 @@ class Routes:
 
     @contextmanager
     def record(self, name: str, *, app: str, entry: Postcondition,
-               goal: Postcondition, timeout: float = 30.0,
+               goal: Postcondition, timeout: float | None = None,
                inputs: Mapping[str, str] | None = None) -> Iterator[_Recorder]:
         """Record explicit calls; fill steps save input names, never supplied text."""
         ops = self._host.do
@@ -564,11 +561,11 @@ class Routes:
                 values.clear()
 
     def watch(self, name: str, *, app: str, entry: Postcondition, goal: Postcondition,
-              timeout: float = 300.0) -> RouteWatch:
+              timeout: float | None = None) -> RouteWatch:
         """Watch the person at this Mac do the task once and save it as ``name``.
 
         Returns at once. The watch ends at Control-Option-Command-Period,
-        after ``timeout`` seconds or at ``stop()``, and saves the route once
+        at ``stop()``, or after ``timeout`` seconds when given, and saves the route once
         ``goal`` holds. Typed text is saved as typed, except in a secure
         text field: the route holds a secret step there and never its text.
         """
@@ -576,7 +573,7 @@ class Routes:
 
         return watch(self, name, app=app, entry=entry, goal=goal, timeout=timeout)
 
-    def run(self, name: str, *, app: str, timeout: float = 30.0,
+    def run(self, name: str, *, app: str, timeout: float | None = None,
             dry_run: bool = False, inputs: Mapping[str, str] | None = None) -> RouteResult:
         """Replay once. Input-bearing routes always run; a prior goal is not this input's result."""
         ops = self._host.do
@@ -681,8 +678,6 @@ class _Recorder:
             raise _invalid("recording", "must stay on its with-block thread")
         if not self._active or self._failed:
             raise _invalid("recording", "is closed or has failed")
-        if len(self._steps) >= 64:
-            raise _invalid("steps", "cannot record more than 64 steps")
 
     def _apply(self, step: _Step) -> Receipt:
         self._routes._validate_step(step)

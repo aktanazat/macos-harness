@@ -60,9 +60,10 @@ os.register_at_fork(after_in_child=_forget_holds_after_fork)
 
 
 @contextmanager
-def app_input(pid: int, wait: float) -> Iterator[None]:
+def app_input(pid: int, wait: float | None) -> Iterator[None]:
     """Hold ``pid``'s input lock, waiting at most ``wait`` seconds while
-    another call has it; a thread already holding it takes it again."""
+    another call has it, or for as long as it does when ``wait`` is None;
+    a thread already holding it takes it again."""
     with _turn(f"input-{pid}", wait, lambda: _busy(pid, wait), lambda error: _unavailable(pid, error)):
         yield
 
@@ -97,15 +98,16 @@ def pasteboard_turn(wait: float) -> Iterator[None]:
 @contextmanager
 def _turn(
     name: str,
-    wait: float,
+    wait: float | None,
     busy: Callable[[], MacOSError],
     unavailable: Callable[[OSError], MacOSError],
 ) -> Iterator[None]:
-    wait = max(wait, 0.0)
-    end = time.monotonic() + wait
+    if wait is not None:
+        wait = max(wait, 0.0)
+    end = None if wait is None else time.monotonic() + wait
     with _holds_guard:
         hold = _holds.setdefault(name, _Hold())
-    if not hold.thread_lock.acquire(timeout=wait):
+    if not (hold.thread_lock.acquire() if wait is None else hold.thread_lock.acquire(timeout=wait)):
         raise busy()
     try:
         if hold.depth == 0:
@@ -124,7 +126,7 @@ def _turn(
 
 def _lock_file(
     name: str,
-    end: float,
+    end: float | None,
     busy: Callable[[], MacOSError],
     unavailable: Callable[[OSError], MacOSError],
 ) -> int:
@@ -137,6 +139,9 @@ def _lock_file(
     except OSError as error:
         raise unavailable(error) from error
     try:
+        if end is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return fd
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

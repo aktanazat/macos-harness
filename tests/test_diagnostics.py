@@ -134,26 +134,53 @@ def _hang_groups(host: InspectionHost, count: int) -> None:
 
 
 @pytest.mark.parametrize(
-    ("option", "asked", "cap", "grow", "cut"),
+    ("grow", "asked"),
     [
-        ("max_nodes", 6000, 5000, lambda host: _hang_labels(host, 5001), "node_cut"),
-        ("max_depth", 40, 25, lambda host: _hang_groups(host, 30), "depth_cut"),
+        (lambda host: _hang_labels(host, 5001), {}),
+        (lambda host: _hang_groups(host, 30), {}),
+        (lambda host: _hang_labels(host, 5001), {"max_nodes": 6000}),
+        (lambda host: _hang_groups(host, 30), {"max_depth": 40}),
     ],
-    ids=["nodes", "depth"],
+    ids=["nodes", "depth", "nodes-asked-past-5000", "depth-asked-past-25"],
 )
-def test_inspection_past_a_cap_walks_the_cap_and_says_so(inspection, option, asked, cap, grow, cut) -> None:
-    """Asking past the 5000-node or 25-level cap used to fail the call; it
-    now walks the cap, says what it used, and a tree bigger than the cap
-    is reported incomplete."""
+def test_inspection_walks_the_whole_tree_unless_bounded(inspection, grow, asked) -> None:
+    """`inspect` stopped at 300 nodes and depth 12 by default, and at 5,000
+    and 25 even when asked for more; it walks what it is asked to, all of
+    the tree unless bounded."""
     host, _requested = inspection
     grow(host)
 
-    state = host.inspect("Demo", **{option: asked})
+    state = host.inspect("Demo", **asked)
 
-    assert state["capped"] == {option: {"asked": asked, "used": cap}}
-    assert state["coverage"][cut] is True
-    assert state["coverage"]["complete"] is False
+    assert state["coverage"]["complete"] is True
 
+
+def test_inspection_names_every_dialog(inspection) -> None:
+    """Inspection listed eight of the dialogs it found."""
+    host, _requested = inspection
+    sheets = [object() for _ in range(9)]
+    host.data[host.root]["AXChildren"] = [*host.data[host.root]["AXChildren"], *sheets]
+    host.data.update({sheet: {"AXRole": "AXSheet", "AXTitle": f"Confirm {index}"} for index, sheet in enumerate(sheets)})
+
+    state = host.inspect("Demo")
+
+    assert len(state["dialogs"]) == 10
+
+
+def test_failed_search_inspection_shows_every_current_control_of_its_role(inspection) -> None:
+    """A failed receipt's inspection listed eight of the controls of the
+    role it looked for."""
+    host, _requested = inspection
+    buttons = [object() for _ in range(9)]
+    host.data[host.root]["AXChildren"] = [*host.data[host.root]["AXChildren"], *buttons]
+    host.data.update({button: {"AXRole": "AXButton", "AXTitle": f"Option {index}"} for index, button in enumerate(buttons)})
+    host.press_results.append(MacOSError("No matching control", code=ErrorCode.TIMEOUT))
+    with pytest.raises(OperationError) as failure:
+        host.do.press(app="Demo", role="button", identifier="missing")
+
+    state = host.inspect(failure.value.receipt)
+
+    assert len(state["nearby"]) == 10
 
 
 def test_failed_search_inspection_shows_current_controls_without_retrying_the_action(inspection) -> None:
@@ -232,6 +259,146 @@ def test_diagnostic_output_is_bounded_while_the_real_child_is_drained() -> None:
     assert result.returncode is not None
 
 
+_INTERVAL = ("2026-09-14T10:00:00.250+00:00", "2026-09-14T10:00:00.750+00:00")
+
+
+def _events_script(count: int, message: str) -> str:
+    """A `log show` printing ``count`` events of pid 41 inside `_INTERVAL`,
+    then its closing summary."""
+    event = {"timestamp": "2026-09-14 10:00:00.300000+0000", "processID": 41, "eventMessage": message}
+    summary = {"count": count, "finished": 1}
+    return (
+        "import sys\n"
+        f"sys.stdout.write({json.dumps(event) + chr(10)!r} * {count})\n"
+        f"sys.stdout.write({json.dumps(summary) + chr(10)!r})\n"
+    )
+
+
+def _command_runs(monkeypatch, script: str) -> None:
+    """Make the diagnostic command the Python ``script``."""
+    read_command = diagnostics._read_command
+
+    def run(_command, *, timeout, max_bytes):
+        return read_command([sys.executable, "-c", script], timeout=timeout, max_bytes=max_bytes)
+
+    monkeypatch.setattr(diagnostics, "_read_command", run)
+
+
+def test_logs_return_every_matching_row_by_default(monkeypatch) -> None:
+    """Logs stopped at 200 rows unless the caller asked for more."""
+    _command_runs(monkeypatch, _events_script(250, "tick"))
+
+    result = InspectionHost().logs(_INTERVAL, app=41)
+
+    assert len(result["rows"]) == 250
+    assert (result["status"], result["truncated"]) == ("ok", False)
+
+
+def test_logs_keep_a_long_message_whole(monkeypatch) -> None:
+    """Messages were cut at 4,000 characters."""
+    _command_runs(monkeypatch, _events_script(1, "m" * 5_000))
+
+    result = InspectionHost().logs(_INTERVAL, app=41)
+
+    assert result["rows"][0]["eventMessage"] == "m" * 5_000
+
+
+def test_logs_read_past_a_mebibyte_by_default(monkeypatch) -> None:
+    """`log show` was stopped after 1 MiB of output."""
+    _command_runs(monkeypatch, _events_script(400, "m" * 3_000))
+
+    result = InspectionHost().logs(_INTERVAL, app=41, limit=1_000)
+
+    assert len(result["rows"]) == 400
+    assert result["truncated"] is False
+
+
+def test_logs_take_a_byte_bound_of_any_size(monkeypatch) -> None:
+    """A byte bound past 8 MiB was refused."""
+    _command_runs(monkeypatch, _events_script(3, "tick"))
+
+    result = InspectionHost().logs(_INTERVAL, app=41, max_bytes=16 * 1024 * 1024)
+
+    assert (result["status"], len(result["rows"])) == ("ok", 3)
+
+
+def test_logs_keep_all_of_stderr(monkeypatch) -> None:
+    """`log show`'s stderr was cut at 2,000 characters."""
+    _command_runs(monkeypatch, _events_script(1, "tick") + "sys.stderr.write('e' * 3000)\n")
+
+    result = InspectionHost().logs(_INTERVAL, app=41)
+
+    assert result["stderr"] == "e" * 3_000
+
+
+def test_logs_wait_for_log_show_however_long_it_runs(monkeypatch) -> None:
+    """`log show` was stopped at 5 s unless the caller passed a longer
+    timeout. Each clock reading here is 10 s after the last."""
+    _command_runs(monkeypatch, _events_script(3, "tick"))
+    readings = iter(range(0, 10**9, 10))
+    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: float(next(readings)))
+
+    result = InspectionHost().logs(_INTERVAL, app=41)
+
+    assert (result["status"], len(result["rows"])) == ("ok", 3)
+
+
+def _graph_script(lines: list[str], *, stderr: str = "") -> str:
+    """A `sample` printing a call graph of ``lines``."""
+    graph = "Call graph:\n" + "\n".join(lines) + "\nTotal number in stack\n"
+    return f"import sys\nsys.stdout.write({graph!r})\nsys.stderr.write({stderr!r})\n"
+
+
+def test_sample_takes_any_whole_number_of_seconds(monkeypatch) -> None:
+    """A sample longer than five seconds was refused."""
+    _command_runs(monkeypatch, _graph_script(["  1 main"]))
+
+    result = diagnostics.collect_sample(41, duration=6)
+
+    assert (result["status"], result["duration_s"]) == ("ok", 6)
+
+
+def test_sample_keeps_every_line_of_the_call_graph_whole(monkeypatch) -> None:
+    """The call graph was cut at 160 lines and each line at 1,000
+    characters."""
+    lines = [f"  {index} frame" for index in range(200)] + ["  wide " + "w" * 1_500]
+    _command_runs(monkeypatch, _graph_script(lines))
+
+    result = diagnostics.collect_sample(41)
+
+    assert result["call_graph"] == "\n".join(lines).strip()
+    assert (result["status"], result["truncated"]) == ("ok", False)
+
+
+def test_sample_keeps_all_of_stderr(monkeypatch) -> None:
+    """`sample`'s stderr was cut at 2,000 characters."""
+    _command_runs(monkeypatch, _graph_script(["  1 main"], stderr="e" * 3_000))
+
+    result = diagnostics.collect_sample(41)
+
+    assert result["stderr"] == "e" * 3_000
+
+
+def test_sample_reads_past_a_mebibyte_and_however_long_it_runs(monkeypatch) -> None:
+    """`sample` was stopped at 5 s and after 1 MiB of output unless the
+    caller raised them. Each clock reading here is 10 s after the last."""
+    lines = [f"  {index} " + "f" * 3_000 for index in range(400)]
+    _command_runs(monkeypatch, (
+        "import sys\n"
+        "sys.stdout.write('Call graph:\\n')\n"
+        "for index in range(400):\n"
+        "    sys.stdout.write(f'  {index} ' + 'f' * 3000 + '\\n')\n"
+        "sys.stdout.write('Total number in stack\\n')\n"
+    ))
+    readings = iter(range(0, 10**9, 10))
+    monkeypatch.setattr(diagnostics.time, "monotonic", lambda: float(next(readings)))
+
+    result = diagnostics.collect_sample(41)
+
+    assert result["call_graph"] == "\n".join(lines).strip()
+    assert result["status"] == "ok"
+
+
 def test_status_observes_a_kernel_process_without_an_appkit_record(monkeypatch) -> None:
     class RunningApplications:
         @staticmethod
@@ -282,8 +449,83 @@ def test_crash_lookup_preserves_optional_fields_and_excludes_another_incarnation
     report = result["rows"][0]
     assert report["identity_match"] == "pid_launch_and_time"
     assert report["termination"] == body.get("termination", {})
-    assert report["frames"] == ([{"symbol": "applyChange", "image": "Demo"}] * 10 if shape == "populated-stack" else [])
-    assert report["frames_truncated"] is (shape == "populated-stack")
+    assert report["frames"] == ([{"symbol": "applyChange", "image": "Demo"}] * 12 if shape == "populated-stack" else [])
+
+
+def _crash(directory, name: str, *, captured: str = "2026-09-13 19:03:44.7509 -0700", **fields: object) -> None:
+    """A crash report of pid 98517 captured inside `_crash_receipt`'s interval."""
+    body = {
+        "pid": 98517, "captureTime": captured, "procLaunch": "2026-09-13 19:03:44.7479 -0700",
+        "faultingThread": 0, "threads": [{"frames": []}], "usedImages": [],
+        "exception": {"type": "EXC_CRASH", "signal": "SIGKILL"}, **fields,
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / name).write_text(json.dumps({"app_name": "Demo"}) + "\n" + json.dumps(body))
+
+
+def _crash_receipt():
+    return _make_receipt(
+        started_at="2026-09-13T19:03:44.700-07:00", finished_at="2026-09-13T19:03:44.800-07:00",
+        process={"pid": 98517, "launched_at": datetime.fromisoformat("2026-09-13T19:03:44.7479-07:00").timestamp()},
+    )
+
+
+def test_crash_lookup_returns_every_report_by_default(tmp_path) -> None:
+    """A lookup returned three reports unless the caller asked for more."""
+    for index in range(5):
+        _crash(tmp_path, f"crash-{index}.ips", captured=f"2026-09-13 19:03:44.7{index + 1} -0700")
+
+    result = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[tmp_path])
+
+    assert len(result["rows"]) == 5
+    assert (result["status"], result["truncated"]) == ("ok", False)
+
+
+def test_crash_lookup_reads_past_128_files(tmp_path) -> None:
+    """A lookup stopped after 128 directory entries."""
+    others = tmp_path / "others"
+    others.mkdir()
+    for index in range(128):
+        (others / f"note-{index}.txt").write_text("not a report")
+    _crash(tmp_path / "reports", "current.ips")
+
+    result = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[others, tmp_path / "reports"])
+
+    assert [row["file"] for row in result["rows"]] == ["current.ips"]
+
+
+def test_crash_lookup_reads_a_report_past_2_mib(tmp_path) -> None:
+    """A report over 2 MiB was skipped unread."""
+    _crash(tmp_path, "big.ips", padding="x" * (3 * 1024 * 1024))
+
+    result = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[tmp_path])
+
+    assert [row["file"] for row in result["rows"]] == ["big.ips"]
+
+
+def test_crash_lookup_reads_past_8_mib_in_all(tmp_path) -> None:
+    """A lookup stopped once it had read 8 MiB of reports."""
+    for index in range(5):
+        _crash(tmp_path, f"crash-{index}.ips", captured=f"2026-09-13 19:03:44.7{index + 1} -0700",
+               padding="x" * (1900 * 1024))
+
+    result = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[tmp_path])
+
+    assert len(result["rows"]) == 5
+
+
+def test_crash_lookup_keeps_fields_and_image_names_whole(tmp_path) -> None:
+    """Exception and termination fields were cut at 500 characters and
+    image names at 200."""
+    kind = "EXC_" + "K" * 600
+    image = "D" * 300
+    _crash(tmp_path, "current.ips", exception={"type": kind, "signal": "SIGKILL"},
+           threads=[{"frames": [{"symbol": "main", "imageIndex": 0}]}], usedImages=[{"name": image}])
+
+    report = diagnostics.collect_crashes(_crash_receipt(), 98517, directories=[tmp_path])["rows"][0]
+
+    assert report["exception"]["type"] == kind
+    assert report["frames"] == [{"symbol": "main", "image": image}]
 
 
 def test_explanation_does_not_replace_the_action_error_with_a_diagnostic_failure() -> None:

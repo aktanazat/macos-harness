@@ -210,7 +210,7 @@ PY
 - A `Receipt` stays safe to keep or log by default. Script source and
   arguments, `set`/`toggle` values, and script output use length and SHA-256
   metadata instead of raw values. Pass `capture_output=True` only when you
-  need bounded stdout/stderr text and accept that it can contain sensitive
+  need the stdout/stderr text and accept that it can contain sensitive
   data.
 
 Use `mac.do.expect(condition)` to wait without a mutation. Pass an explicit
@@ -264,15 +264,15 @@ result = mac.do.steps(
 print(result)
 ```
 
-`mac.timeline()` returns the latest 256 non-replayed receipts in completion
+`mac.timeline()` returns every non-replayed receipt in completion
 order, including tokenless calls and failures. It does not observe the desktop
 or write files. `mac.do.history()` returns the same history as immutable
 `Receipt` objects. Raw primitives are not recorded.
 
 Receipts carry `started_at` and `finished_at` as ISO-8601 UTC timestamps with
 millisecond precision. `duration_s` uses a monotonic clock. Replays keep the
-original times and add no history entry. Evicting an old history entry does
-not release its once token. Export the JSON view explicitly when needed:
+original times and add no history entry. Export the JSON view explicitly when
+needed:
 
 ```python
 import json
@@ -290,7 +290,7 @@ outcome, `acted`, app name, bundle ID, and pid, the target's role and labels,
 duration, `verified`, `changed`, `replayed`, and the error code and message. Values,
 typed text, script source, and output are never written, and a `type` or
 `fill` error keeps only its code. The file is created with mode `0600` and
-rotates to `receipts.jsonl.1` at 5 MiB. A failed write warns and never fails
+keeps growing; nothing rotates or trims it. A failed write warns and never fails
 the action. The log is off by default.
 
 ### Saved navigation
@@ -353,7 +353,7 @@ describe the previous input. Never put private text in selectors or labels.
 Recording checks the entry before yielding and the goal before saving. A failed
 step prevents saving even if its exception is caught. The previous file stays
 intact. Keep the handle on the thread that entered the block; it closes when the
-block exits. A definition has at most 64 steps and a 1 MiB file limit.
+block exits.
 
 To learn a route from the person at the Mac instead, start
 `watch = mac.route.watch(name, app=app, entry=entry, goal=goal)` and let them
@@ -464,11 +464,11 @@ print(mac.explain(receipt, state, logs, crashes))
 ```
 
 `inspect` composes the existing snapshot exporter with focus and process evidence.
-It reads at most 300 nodes to depth 12 by default, without enabling accessibility
-features. `coverage` reports node, depth, and read limits. `blocked` describes
-observed sheets or modal windows; it is `None` when an incomplete tree cannot
-establish their absence. A failed receipt adds up to eight current controls
-matching the requested role, including disabled controls.
+It reads the whole tree by default (`max_nodes` and `max_depth` bound it), without
+enabling accessibility features. `coverage` reports node, depth, and read limits.
+`blocked` describes observed sheets or modal windows; it is `None` when an
+incomplete tree cannot establish their absence. A failed receipt adds every
+current control matching the requested role, including disabled controls.
 
 Values and screenshots require separate `include_values=True` and
 `screenshot=True` opt-ins. Secure fields and failed identity reads exclude value,
@@ -496,23 +496,25 @@ Values remain opt-in and may contain private text.
 
 Logs and crash lookups accept a receipt or a `(start, end)` pair of timezone-aware
 ISO-8601 strings with `app=pid`. Receipt intervals include 250 ms on each side.
-Logs default to 200 rows, 1 MiB, and a five-second deadline. `subsystem`, `category`,
-and `level` narrow the query. Collection rounds outward to whole seconds, then
-filters events to the requested interval. Read `status`, `coverage`, and
-`truncated`; successful collection does not prove that delayed log events have
-arrived.
+Logs return every matching row unless `limit`, `max_bytes` or `timeout` bounds
+them. `subsystem`, `category`, and `level` narrow the query. Collection rounds
+outward to whole seconds, then filters events to the requested interval. Read
+`status`, `coverage`, and `truncated`; successful collection does not prove that
+delayed log events have arrived.
 
-Crash lookup reads bounded modern `.ips` reports from the user and system
+Crash lookup reads modern `.ips` reports from the user and system
 DiagnosticReports directories. It matches PID and capture time, plus launch time
 when available. Optional termination fields and empty stacks are retained;
-returned stacks contain at most ten frames. `not_found_at_lookup` is not proof
-that the app did not crash. File and byte limits can leave the lookup partial.
+returned stacks hold every frame of the faulting thread. `not_found_at_lookup` is
+not proof that the app did not crash. A `limit` or `max_files` given can leave the
+lookup partial.
 
 `mac.sample(app_or_receipt, duration=1)` explicitly collects a call graph with a
-10 ms sampling interval. Duration is limited to one through five seconds. A
+10 ms sampling interval. Duration is a whole number of seconds, one or more. A
 sample alone does not establish that an app is hung. Log and sample subprocesses
-have time and output bounds and are reaped before returning. Their text can
-contain private data; these diagnostics do not save it automatically.
+run to the end unless `timeout` or `max_bytes` bounds them, and are reaped before
+returning. Their text can contain private data; these diagnostics do not save it
+automatically.
 
 `mac.explain(receipt, *evidence)` uses only supplied evidence. It checks available
 process and time correlation, keeps the original receipt, and reports observed
@@ -573,7 +575,7 @@ mutations need one.
 `text` is a substring filter, so `"Allow"` also finds `"Don't Allow"`. When it
 finds several matches and exactly one has a title or description equal to
 `text`, case included, `wait`, `press`, and `mac.do` take that one. Two exact
-labels, none, or a search that filled its limit still fail closed. The native
+labels, none, or a search a limit cut short still fail closed. The native
 agent applies the same rule.
 
 `title=`, `identifier=`, and `description=` compare the whole attribute,
@@ -581,8 +583,8 @@ including case. Every supplied exact selector must match. Exact filtering
 happens before the result limit. The ordinary tree fallback rejects unsupported
 search keys instead of treating them as `any`.
 
-Query results remain lists and expose `complete` and `visited`. A result or
-traversal limit, failed attribute read, or skipped process can leave the search
+Query results remain lists and expose `complete` and `visited`. A `limit` or
+`max_nodes` you pass, a failed attribute read, or a skipped process can leave the search
 incomplete. `visited` counts returned candidates for optimized searches and
 visited nodes for tree walks. A complete result does not freeze the app's state.
 
@@ -595,7 +597,7 @@ mac.ax.wait_gone("Not Now", role="button", apps=["Spotify"])
 ```
 
 A cross-app search (`all_apps=True` or `apps=`) uses one positive global
-`limit`, applies a timeout to each process, and adds owner metadata (`name`,
+`limit` when one is given, applies a timeout to each process, and adds owner metadata (`name`,
 `bundle_id`, `pid`, `path`) to every match. A broad search skips inaccessible
 processes. A scoped `apps` search reports a target failure. Element handles
 remain valid until the next AX snapshot or search.

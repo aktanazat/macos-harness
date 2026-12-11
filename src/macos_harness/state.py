@@ -47,13 +47,8 @@ _FOLDED_ROLES = frozenset({
 })
 # Shown with their value; their arrows and pages are left out (`mac.scroll`).
 _LEAF_ROLES = frozenset({"AXScrollBar"})
-_VALUE_LIMIT = 300
 # A query match's subtree is shown with it when it is at most this many lines.
 _SMALL_SUBTREE = 8
-# Ids remembered per process: the newest this many survive.
-_REMEMBERED_IDS = 20_000
-# Windows remembered per agent and process: their last looks and newest reads.
-_REMEMBERED_WINDOWS = 8
 _WHOLE = "diff=False prints the whole window"
 
 
@@ -169,7 +164,7 @@ class AppState:
 
 class Reads:
     """Each window's lines at its newest `MacOS.state` read in this process,
-    and whether that read was complete, for the last few windows read."""
+    and whether that read was complete, for every window read."""
 
     def __init__(self) -> None:
         self._reads: dict[tuple[int, str], tuple[Mapping[int, str], bool]] = {}
@@ -180,10 +175,7 @@ class Reads:
         """Make ``lines`` ``window``'s newest read; return what reads the
         newest one later."""
         read = (lines, complete)
-        self._reads.pop(window, None)
         self._reads[window] = read
-        while len(self._reads) > _REMEMBERED_WINDOWS:
-            del self._reads[next(iter(self._reads))]
         return lambda: self._reads.get(window, read)
 
 
@@ -225,8 +217,6 @@ def _label(node: Node) -> str:
 
 
 def _quote(value: str) -> str:
-    if len(value) > _VALUE_LIMIT:
-        value = value[:_VALUE_LIMIT] + f"… [{len(value)} characters; pass query= to search the rest]"
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -492,24 +482,17 @@ class Memory:
 
     def remember(self, window: str, look: Look, slots: Slots) -> None:
         seen = self.seen(window)
-        self.looks.pop(window, None)
         self.looks[window] = look
         self.slots[window] = slots
         kept = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
         self.glances.pop(window, None)
         if kept:
             self.glance(window, kept)
-        while len(self.looks) > _REMEMBERED_WINDOWS:
-            oldest = next(iter(self.looks))
-            del self.looks[oldest]
-            self.slots.pop(oldest, None)
 
     def glance(self, window: str, lines: Mapping[int, str]) -> None:
         """Make ``lines`` (id to line) what this agent last saw of those ids
         in ``window``, until a whole look there shows them."""
-        self.glances[window] = {**self.glances.pop(window, {}), **lines}
-        while len(self.glances) > _REMEMBERED_WINDOWS:
-            del self.glances[next(iter(self.glances))]
+        self.glances[window] = {**self.glances.get(window, {}), **lines}
 
     def seen(self, window: str) -> dict[int, str]:
         """Each id's line as this agent last saw it in ``window``: as its last
@@ -525,14 +508,9 @@ class Memory:
     def remember_text(self, window: str, lines: Mapping[str, JSONValue]) -> None:
         """Make ``lines`` (id to match) what this agent last saw of each of
         those ids in ``window``; ids not among them keep what it saw before."""
-        self.texts[window] = {**self.texts.pop(window, {}), **lines}
-        while len(self.texts) > _REMEMBERED_WINDOWS:
-            del self.texts[next(iter(self.texts))]
+        self.texts[window] = {**self.texts.get(window, {}), **lines}
 
     def save(self) -> None:
-        if len(self.ids) > _REMEMBERED_IDS:
-            newest = sorted(self.ids.items(), key=lambda item: item[1])[-_REMEMBERED_IDS:]
-            self.ids = dict(newest)
         with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False, suffix=".tmp") as handle:
             # json.dump writes token by token: twice as slow on a big window.
             handle.write(json.dumps({

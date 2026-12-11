@@ -28,7 +28,6 @@ _MATCH_ATTRIBUTES = (
     "AXTitle", "AXDescription", "AXEnabled", "AXMenuItemCmdChar", "AXMenuItemCmdModifiers",
 )
 _BUNDLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_AMBIGUOUS_SHOWN = 10
 
 
 class _MenuHost(Protocol):
@@ -240,12 +239,13 @@ def _enabled(host: _MenuHost, node: object) -> bool:
 
 
 def search(
-    host: _MenuHost, app: str | int, text: str, *, limit: int, refresh: bool
+    host: _MenuHost, app: str | int, text: str, *, limit: int | None, refresh: bool
 ) -> list[dict[str, JSONValue]]:
-    """The ``limit`` items of ``app``'s menus that best match ``text``,
-    each checked against the menu bar as it is now. A cached index that
-    finds nothing, or an item the menus no longer hold, is read again."""
-    if limit < 1:
+    """Every item of ``app``'s menus that matches ``text``, best first, or
+    the best ``limit`` when given, each checked against the menu bar as it
+    is now. A cached index that finds nothing, or an item the menus no
+    longer hold, is read again."""
+    if limit is not None and limit < 1:
         raise MacOSError(
             f"limit is how many items to return, at least 1, not {limit!r}",
             code=ErrorCode.BAD_REQUEST,
@@ -280,9 +280,9 @@ def find(host: _MenuHost, pid: int, text: str) -> tuple[dict[str, JSONValue], di
             paths = [_path(item) for item in best]
             raise MacOSError(
                 f"{len(best)} menu items match {text!r} equally: "
-                f"{'; '.join(paths[:_AMBIGUOUS_SHOWN])}; search for more of the one you mean",
+                f"{'; '.join(paths)}; search for more of the one you mean",
                 code=ErrorCode.BAD_REQUEST,
-                details={"count": len(best), "paths": paths[:_AMBIGUOUS_SHOWN]},
+                details={"count": len(best), "paths": paths},
             )
         node = _live(host, pid, best[0]) if best else None
         if node is not None and "submenu" in best[0]:

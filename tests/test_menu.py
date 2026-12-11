@@ -35,12 +35,14 @@ _ICONS: _Entries = (("Sona", (("Open Sona", ()),)), ("Sona Timer", (("Start", ()
 
 
 class _Sona(MacOS):
-    """`MacOS` over Sona's Accessibility tree: the menu bar ``_MENU_BAR``
+    """`MacOS` over Sona's Accessibility tree: the menu bar ``menu_bar``
     and the status items ``status_items``, which, as status items do,
     carry any name as a description. The item at ``disabled`` reads
     disabled. Records each item pressed by its bar and path."""
 
-    def __init__(self, *, disabled: str | None = None, status_items: _Entries = _ICON) -> None:
+    def __init__(
+        self, *, disabled: str | None = None, status_items: _Entries = _ICON, menu_bar: _Entries = _MENU_BAR
+    ) -> None:
         super().__init__()
         self.disabled = disabled
         self.tree: dict[object, dict[str, object]] = {}
@@ -49,7 +51,7 @@ class _Sona(MacOS):
         self.root = self._node(
             {
                 "AXRole": "AXApplication",
-                "AXMenuBar": self._bar("AXMenuBar", _MENU_BAR, "AXTitle"),
+                "AXMenuBar": self._bar("AXMenuBar", menu_bar, "AXTitle"),
                 "AXExtrasMenuBar": (
                     self._bar("AXExtrasMenuBar", status_items, "AXDescription")
                     if status_items else None
@@ -320,3 +322,24 @@ def test_a_search_whose_best_match_opens_a_submenu_presses_nothing(
         mac.do.menu_search("Sona", app="Sona")
 
     assert (caught.value.code, mac.pressed) == (ErrorCode.BAD_REQUEST, [])
+
+
+def test_a_menu_search_returns_every_match_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A search returned the ten best matches unless asked for more."""
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path))
+    mac = _Searched(menu_bar=(("Window", tuple((f"Untitled {index}", ()) for index in range(14))),))
+
+    found = mac.menu_search("Untitled", app="Sona")
+
+    assert len(found) == 14
+
+
+def test_a_menu_search_tie_names_every_item_in_it(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """A search tied among more than ten items named ten of them."""
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path))
+    mac = _Searched(menu_bar=(("Window", (("Untitled", ()),) * 12),))
+
+    with pytest.raises(MacOSError) as caught:
+        mac.do.menu_search("Untitled", app="Sona")
+
+    assert (caught.value.details["count"], len(caught.value.details["paths"])) == (12, 12)

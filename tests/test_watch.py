@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import time
+from itertools import pairwise
 
 import ApplicationServices as AS
 import pytest
@@ -335,3 +336,70 @@ def test_a_key_whose_text_is_not_what_the_app_shows_stops_the_watch(
 
     assert app.watcher.error is not None
     assert app.kept() == [("type", "caf")]
+
+
+def test_a_watch_keeps_every_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A watch stopped at its 65th step."""
+    app = _App(monkeypatch)
+    for index in range(35):
+        app.focused = (_USER, _MAIL)[index % 2]
+        app.key("a", "a")
+        app.key("tab", "\t")
+
+    assert app.watcher.error is None
+    assert len(app.kept()) == 70
+
+
+def test_a_watch_keeps_long_typing_in_one_field_as_one_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Typing into one field became a second step past 4,096 characters."""
+    app = _App(monkeypatch)
+    for _ in range(257):
+        app.key("a", "a" * 16)
+
+    assert app.kept() == [("type", "a" * 16 * 257)]
+
+
+def test_a_key_that_types_many_characters_is_kept_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The watch read at most 16 characters of the text a key typed."""
+    app = _App(monkeypatch)
+    text = "abcdefghijklmnopqrstuvwxyz0123"
+
+    app.key("a", text)
+
+    assert app.kept() == [("type", text)]
+
+
+def test_a_click_finds_its_control_however_far_above_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A click landing more than six levels under the control that takes
+    it was lost."""
+    chain = [object() for _ in range(9)]
+    parents = dict(pairwise(chain))
+    button = chain[-1]
+    monkeypatch.setattr(MacOS, "_copy_attributes", staticmethod(
+        lambda element, names, **kwargs: {
+            "AXRole": "AXButton" if element is button else "AXGroup", "AXParent": parents.get(element),
+        }))
+    monkeypatch.setattr(AS, "AXUIElementCopyActionNames",
+                        lambda element, _: (0, ["AXPress"] if element is button else []))
+    watcher = _Watcher(_PID, _Deadline(1.0, lambda: 0.0))
+
+    assert watcher._control(chain[0]) == ("press", button)
+
+
+def test_a_menu_pick_reaches_the_menu_bar_however_deep_its_menus_nest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A menu item more than 16 levels under the menu bar lost its path."""
+    shape = [("AXMenuItem", f"Level {depth}") if index == 0 else ("AXMenu", None)
+             for depth in range(10) for index in range(2)]
+    shape += [("AXMenuBarItem", "File"), ("AXMenuBar", None)]
+    elements = [object() for _ in shape]
+    parents = dict(pairwise(elements))
+    fields = dict(zip(elements, shape))
+    monkeypatch.setattr(MacOS, "_copy_attributes", staticmethod(
+        lambda element, names, **kwargs: {
+            "AXRole": fields[element][0], "AXTitle": fields[element][1], "AXParent": parents.get(element),
+        }))
+    watcher = _Watcher(_PID, _Deadline(1.0, lambda: 0.0))
+
+    titles, top = watcher._menu_trail(elements[0])
+
+    assert (titles, top) == ([*(f"Level {depth}" for depth in range(10)), "File"], "AXMenuBar")

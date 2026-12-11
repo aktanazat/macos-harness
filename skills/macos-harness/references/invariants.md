@@ -29,8 +29,8 @@ After a failed verified burst, switch mode or stop; never repeat keys, clicks or
 - A background target becoming frontmost raises `FocusChangedError`; never restore focus.
 - Clicks go to the app's frontmost window under the point; a point over none raises `bad_request`.
 - An inactive app drops menu shortcuts (`cmd+a`) and the first click in text views; the result's `target_is_frontmost` and `note` say so. Fix: `mac.activate(app)` first or `mac.do.press`.
-- `mac.type` into an inactive app sends one character per 10 ms; `mac.do.type` caps at 4096 chars; use `mac.do.paste` (front app only) for long text.
-- Input to one app is serialized across harness processes (`app_input_busy` after the wait). Pass `window_id` on `key`/`type` when other runs may share the app.
+- `mac.type` into an inactive app sends one character per 10 ms, so long text takes a while there; `mac.do.paste` (front app only) lands it at once.
+- Input to one app is serialized across harness processes: raw input waits its turn, and a `mac.do` verb raises `app_input_busy` if its timeout passes first. Pass `window_id` on `key`/`type` when other runs may share the app.
 
 ## Screenshots and windows
 

@@ -214,7 +214,7 @@ def _build_executable(*, configuration: str = "release") -> Path:
         check=False,
     )
     if build.returncode != 0:
-        detail = (build.stderr or build.stdout or "").strip()[-4000:]
+        detail = (build.stderr or build.stdout or "").strip()
         raise AgentUnavailableError(f"swift build failed for the native agent:\n{detail}")
     if configuration == "release":
         direct = _local_release_path()

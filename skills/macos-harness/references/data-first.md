@@ -8,8 +8,8 @@ info = mac.data.file_info(found["paths"][0])
 info["where_froms"], info["downloaded"], info["authors"], info["content_type"]
 ```
 
-- `find_files` uses Spotlight: `query` is `mdfind` syntax (`kMDItemWhereFroms == "*github*"c`), `content=`/`name=` for words, `kind` matches subtypes. Unindexed files are missed; raises `timeout` (10 s) instead of hanging.
-- `run_shortcut(name, input=, output=, timeout=60)` runs headless; read a shortcut's actions before running one you did not write.
+- `find_files` uses Spotlight: `query` is `mdfind` syntax (`kMDItemWhereFroms == "*github*"c`), `content=`/`name=` for words, `kind` matches subtypes. Unindexed files are missed; it returns every match and waits for Spotlight unless `limit=`/`timeout=` bound it.
+- `run_shortcut(name, input=, output=)` runs headless until the shortcut ends (`timeout=` stops it); read a shortcut's actions before running one you did not write.
 - `read_defaults(domain, key=None)` (`-g` global), `read_plist(path)`, `query_sqlite(path, sql, params)` (read-only; includes the WAL; `immutable=True` only on copies).
 - Sandboxed apps' data under `~/Library/Containers/<bundle id>` and guarded folders raise `unsupported_op` without Full Disk Access: read from the window or ask for access.
 

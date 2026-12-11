@@ -17,7 +17,7 @@ from Foundation import NSURL
 
 from macos_harness.capture import WindowCapture
 from macos_harness.errors import ErrorCode
-from macos_harness.macos import MacOS, MacOSError, _TreeSnapshot
+from macos_harness.macos import MacOS, MacOSError, _AttributeValues, _TreeSnapshot
 from macos_harness.receipts import Acted, Present, Receipt, present
 
 _SRGB = Quartz.CGColorSpaceCreateWithName(Quartz.kCGColorSpaceSRGB)
@@ -791,3 +791,48 @@ def test_wait_change_refuses_bad_requests_before_waiting(
 
     assert raised.value.code == ErrorCode.BAD_REQUEST
     assert mac.pauses == []
+
+
+class _DeepScreen(_Screen):
+    """`_Screen` whose tree the real walk reads: ``depth`` groups over
+    ``rows`` texts, the last of which reads the next of ``texts`` at each
+    walk."""
+
+    def __init__(self, *, depth: int, rows: int, texts: tuple[str, ...]) -> None:
+        super().__init__(texts=texts)
+        self.root = object()
+        groups = [object() for _ in range(depth)]
+        self.rows = [object() for _ in range(rows)]
+        parents = [self.root, *groups]
+        self.children: dict[object, list[object]] = {parent: [child] for parent, child in zip(parents, groups)}
+        self.children[parents[-1]] = self.rows
+
+    def _application_element(self, pid: int, **options: object) -> object:
+        return self.root
+
+    def _snapshot_tree(self, root: object, **options: object) -> _TreeSnapshot:
+        self.walks += 1
+        return MacOS._snapshot_tree(self, root, **options)
+
+    def _is_ax_element(self, value: object) -> bool:
+        return True
+
+    def _copy_attributes(self, element: object, attributes: object, **options: object) -> _AttributeValues:
+        role, value = "AXGroup", None
+        if element is self.rows[-1]:
+            role, value = "AXStaticText", self.texts[min(self.walks - 1, len(self.texts) - 1)]
+        elif element in self.rows:
+            role, value = "AXStaticText", "row"
+        fields = {"AXRole": role, "AXValue": value, "AXChildren": self.children.get(element)}
+        return _AttributeValues((name, fields.get(name)) for name in attributes)
+
+
+@pytest.mark.parametrize(("depth", "rows"), [(30, 1), (0, 2_100)], ids=["deeper-than-25", "past-2000-nodes"])
+def test_wait_change_by_ax_sees_a_change_anywhere_in_the_tree(depth: int, rows: int) -> None:
+    """Each look read to depth 25 and 2,000 nodes, so a change past either
+    went unseen."""
+    mac = _DeepScreen(depth=depth, rows=rows, texts=("Idle", "Idle", "Done"))
+
+    result = mac.wait_change("Test", by="ax", timeout=1.0)
+
+    assert (result["changed"], result["settled"]) == (True, True)

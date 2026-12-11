@@ -14,7 +14,7 @@ import pytest
 
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import MacOS, MacOSError, _TreeSnapshot
-from macos_harness.state import AppState, Memory, build_lines, diff
+from macos_harness.state import AppState, Memory, Reads, build_lines, diff
 
 _WINDOW = {"x": 0.0, "y": 0.0, "width": 230.0, "height": 400.0}
 
@@ -321,3 +321,71 @@ def test_two_windows_without_a_window_number_take_different_ids(tmp_path) -> Non
 
     with pytest.raises(KeyError, match="not in this window's state"):
         mac.state("Mail", window_id=200)[send]
+
+
+def test_a_long_value_prints_whole(tmp_path) -> None:
+    """A value past 300 characters was cut in its line."""
+    value = "v" * 400
+    nodes = [
+        {"element_index": 0, "depth": 0, "role": "AXWindow", "title": "Notes"},
+        {"element_index": 1, "depth": 1, "role": "AXTextArea", "description": "Body", "value": value},
+    ]
+
+    look = _look(tmp_path, nodes)
+
+    assert any(line.endswith(f'= "{value}"') for _, line in look)
+
+
+def test_the_last_look_at_every_window_is_kept(tmp_path) -> None:
+    """Only the last eight windows' looks were kept, so a ninth window's
+    look made the first one's lines unseen again."""
+    first = _look(tmp_path, _toolbar("Archive", "Reply 0"), window="window-0")
+    for index in range(1, 9):
+        _look(tmp_path, _toolbar("Archive", f"Reply {index}"), window=f"window-{index}")
+
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        seen = memory.seen("window-0")
+
+    assert set(seen.values()) == {line for _, line in first}
+
+
+def test_lines_glimpsed_in_every_window_are_kept(tmp_path) -> None:
+    """Lines seen outside a whole look were kept for eight windows."""
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        for index in range(9):
+            memory.glance(f"window-{index}", {1: f'[1] button "Reply {index}"'})
+
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        assert memory.seen("window-0") == {1: '[1] button "Reply 0"'}
+
+
+def test_what_text_showed_in_every_window_is_kept(tmp_path) -> None:
+    """What `mac.text` showed was kept for eight windows."""
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        for index in range(9):
+            memory.remember_text(f"window-{index}", {"1": {"text": f"line {index}"}})
+
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        assert memory.texts["window-0"] == {"1": {"text": "line 0"}}
+
+
+def test_every_id_survives_a_save(tmp_path) -> None:
+    """Only the newest 20,000 ids survived a save, so the controls named
+    first lost theirs."""
+    look = _look(tmp_path, _toolbar(*(f"Button {index}" for index in range(20_001))))
+    first = next(element_id for element_id, line in look if '"Button 0"' in line)
+
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        assert first in memory.ids.values()
+
+
+def test_a_read_still_sees_its_windows_newest_read_after_many_windows() -> None:
+    """Reads were kept for the last eight windows, so an earlier state of
+    a window read again took its own stale read for the newest."""
+    reads = Reads()
+    first = reads.latest((4512, "window-0"), {1: "old"}, complete=True)
+    reads.latest((4512, "window-0"), {1: "new"}, complete=True)
+    for index in range(1, 9):
+        reads.latest((4512, f"window-{index}"), {1: "other"}, complete=True)
+
+    assert first() == ({1: "new"}, True)

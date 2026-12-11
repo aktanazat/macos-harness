@@ -9,7 +9,7 @@ CLI: `macos-harness see APP_OR_PID --path out.png [--window-index 0 | --window-i
 ## Primitives
 
 ```text
-mac.state(app, *, query=None, window_id=None, diff=True, max_nodes=2000)
+mac.state(app, *, query=None, window_id=None, diff=True, max_nodes=None)
 mac.text(app, *, query=None, window_id=None)
 mac.see(app=None, *, window_index=0, window_id=None, display=None, region=None, path=None, max_width=1280, max_height=1280, crop=None, zoom=1.0, show_pointer=False, after_change=False, timeout=10.0, settle=0.15)
 mac.wait_change(app=None, *, window_index=0, window_id=None, region=None, by="pixels", timeout=30.0, settle=0.15)
@@ -19,7 +19,7 @@ mac.click(x=None, y=None, *, element=None, app=None, window_id=None, screenshot=
 mac.scroll(delta_y, delta_x=0, *, app=None, window_id=None, screenshot=None, unit="pixel", x=None, y=None, coordinate_space="screenshot")
 mac.drag(from_x, from_y, to_x, to_y, *, app=None, window_id=None, screenshot=None, button="left", coordinate_space="screenshot", duration=0.25, steps=12)
 mac.move(x, y, *, app=None, screenshot=None, coordinate_space="screenshot", duration=0.16)
-mac.script(source, *, language="AppleScript", timeout=15.0)
+mac.script(source, *, language="AppleScript", timeout=None)
 mac.sdef(app)
 mac.activate(app=None, *, timeout=0.5)
 mac.launch(app, *, timeout=15.0, window=True)
@@ -31,7 +31,7 @@ mac.wait_for_window(app=None, *, title=None, timeout=2.0, all_layers=False)
 mac.place(app=None, *, window_index=0, window_id=None, x=None, y=None, width=None, height=None, display=None)
 mac.menus(app, path=None)
 mac.menu_index(app, *, refresh=False)
-mac.menu_search(text, *, app, limit=10, refresh=False)
+mac.menu_search(text, *, app, limit=None, refresh=False)
 mac.notifications()
 mac.list_apps()
 mac.show_pointer()
@@ -83,11 +83,11 @@ mac.ax.at(x, y, *, app=None, screenshot=None, coordinate_space="screenshot")
 mac.ax.get(element_index, attributes="AXValue")
 mac.ax.set(element_index, attribute, value)
 mac.ax.perform(element_index, action="AXPress")
-mac.ax.query(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, limit=20, max_nodes=5000)
-mac.ax.query_all(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, limit=20, max_nodes=5000)
-mac.ax.wait(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=5000, timeout=5.0, interval=0.1)
-mac.ax.wait_gone(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=5000, timeout=5.0, interval=0.1)
-mac.ax.press(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=5000, timeout=5.0, interval=0.1)
+mac.ax.query(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, limit=None, max_nodes=None)
+mac.ax.query_all(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, limit=None, max_nodes=None)
+mac.ax.wait(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1)
+mac.ax.wait_gone(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1)
+mac.ax.press(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1)
 ```
 
 Rarer keywords: `help(mac.ax.query)`. `perform` takes an app's own action by name (`"Close"`).
@@ -95,7 +95,7 @@ Rarer keywords: `help(mac.ax.query)`. `perform` takes an app's own action by nam
 ## Receipted operations
 
 ```text
-mac.do.press(text=None, *, app=None, element=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=5000, timeout=5.0, postcondition=None, once=None, dry_run=False)
+mac.do.press(text=None, *, app=None, element=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.set(value, *, app=None, all_apps=False, apps=None, role=None, text=None, title=None, identifier=None, description=None, attribute="AXValue", timeout=5.0, postcondition=None, dry_run=False)
 mac.do.toggle(desired, *, app=None, all_apps=False, apps=None, role=None, text=None, title=None, identifier=None, description=None, attribute="AXValue", timeout=5.0, postcondition=None, dry_run=False)
 mac.do.fill(value, *, app, role="text field", text=None, title=None, identifier=None, description=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
@@ -109,7 +109,7 @@ mac.do.menu_search(text, *, app, timeout=5.0, postcondition=None, once=None, dry
 mac.do.status_item(path=None, *, app, name=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.window(action, *, app, window_id=None, window_index=0, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.reveal(element, *, app, timeout=5.0, once=None, dry_run=False)
-mac.do.run(source, *, language="AppleScript", args=(), timeout=5.0, postcondition=None, once=None, dry_run=False, capture_output=False)
+mac.do.run(source, *, language="AppleScript", args=(), timeout=None, postcondition=None, once=None, dry_run=False, capture_output=False)
 mac.do.expect(condition)
 mac.do.expect_any(outcomes, *, timeout=5.0, interval=0.1)
 mac.do.steps(steps, *, app)
@@ -127,27 +127,27 @@ mac.timeline()
 ## Routes and diagnostics
 
 ```text
-mac.route.record(name, *, app, entry, goal, timeout=30.0, inputs=None)
-mac.route.watch(name, *, app, entry, goal, timeout=300.0)  # -> RouteWatch: .wait(), .stop() -> WatchResult
-mac.route.run(name, *, app, timeout=30.0, dry_run=False, inputs=None)
+mac.route.record(name, *, app, entry, goal, timeout=None, inputs=None)
+mac.route.watch(name, *, app, entry, goal, timeout=None)  # -> RouteWatch: .wait(), .stop() -> WatchResult
+mac.route.run(name, *, app, timeout=None, dry_run=False, inputs=None)
 mac.route.list(*, app)
 mac.status(app_or_receipt)
-mac.inspect(app_or_receipt, *, max_depth=12, max_nodes=300, include_values=False, screenshot=False)
+mac.inspect(app_or_receipt, *, max_depth=None, max_nodes=None, include_values=False, screenshot=False)
 mac.diff(before, after)
 mac.diff_windows(before, after)
-mac.logs(receipt_or_time_pair, *, app=None, subsystem=None, category=None, level="info", limit=200, timeout=5.0, max_bytes=1048576)
-mac.crashes(receipt_or_time_pair, *, app=None, limit=3, max_files=128)
-mac.sample(app_or_receipt, *, duration=1, timeout=5.0, max_bytes=1048576)
+mac.logs(receipt_or_time_pair, *, app=None, subsystem=None, category=None, level="info", limit=None, timeout=None, max_bytes=None)
+mac.crashes(receipt_or_time_pair, *, app=None, limit=None, max_files=None)
+mac.sample(app_or_receipt, *, duration=1, timeout=None, max_bytes=None)
 mac.explain(receipt, *evidence)
 ```
 
 ## App data
 
 ```text
-mac.data.find_files(query=None, *, name=None, kind=None, content=None, onlyin=None, limit=1000, timeout=10.0)
+mac.data.find_files(query=None, *, name=None, kind=None, content=None, onlyin=None, limit=None, timeout=None)
 mac.data.file_info(path)
 mac.data.shortcuts()
-mac.data.run_shortcut(name, *, input=None, output=None, output_type=None, timeout=60.0)
+mac.data.run_shortcut(name, *, input=None, output=None, output_type=None, timeout=None)
 mac.data.read_defaults(domain, key=None, *, current_host=False)
 mac.data.read_plist(path)
 mac.data.query_sqlite(path, sql, params=(), *, immutable=False)

@@ -134,7 +134,7 @@ class Accessibility:
 
         named = {ax_role[2:].casefold(): ax_role for ax_role in _AX_ROLES}
         suggestions = [
-            named[name] for name in difflib.get_close_matches(normalized, named, n=3, cutoff=0.5)
+            named[name] for name in difflib.get_close_matches(normalized, named, n=len(named), cutoff=0.5)
         ]
         hint = f"; did you mean {', '.join(suggestions)}?" if suggestions else "."
         raise MacOSError(
@@ -159,17 +159,20 @@ class Accessibility:
         identifier: str | None = None,
         description: str | None = None,
         visible_only: bool = True,
-        limit: int = 20,
+        limit: int | None = None,
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] | None = None,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
     ) -> SearchMatches:
         """Search one app, or every app (``all_apps=True``) or ``apps``.
 
         ``attributes`` defaults to role, title, description, value, and
         frame; a cross-app search leaves ``AXValue`` out by default.
+        Unset, ``limit`` and ``max_nodes`` cut nothing: every match in
+        every node. A ``limit`` or ``max_nodes`` given that cuts the
+        search leaves ``complete`` False.
         """
         if attributes is None:
             cross_process = all_apps or apps is not None
@@ -206,12 +209,12 @@ class Accessibility:
         identifier: str | None = None,
         description: str | None = None,
         visible_only: bool = True,
-        limit: int = 20,
+        limit: int | None = None,
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _SAFE_ATTRIBUTES,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
     ) -> SearchMatches:
         """`query` that searches every running app unless a scope narrows it."""
         return self.query(
@@ -250,7 +253,7 @@ class Accessibility:
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _SAFE_ATTRIBUTES,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
     ) -> dict[str, Any]:
@@ -289,7 +292,7 @@ class Accessibility:
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _SAFE_ATTRIBUTES,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
     ) -> None:
@@ -327,7 +330,7 @@ class Accessibility:
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _SAFE_ATTRIBUTES,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
     ) -> dict[str, Any]:

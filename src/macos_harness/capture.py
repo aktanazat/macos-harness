@@ -405,7 +405,12 @@ def _crop_display(window: object, windows: object, displays: object) -> object |
 def displays() -> list[tuple[int, dict[str, float]]]:
     """Every active display, the main one first: its id and its frame in
     global screen points, top-left origin like window bounds."""
-    error, ids, count = Quartz.CGGetActiveDisplayList(32, None, None)
+    # Asked for no list, Core Graphics counts the displays; asked again for
+    # that many, it lists them all.
+    error, _, total = Quartz.CGGetActiveDisplayList(0, None, None)
+    ids, count = (), 0
+    if not error:
+        error, ids, count = Quartz.CGGetActiveDisplayList(total, None, None)
     if error:
         raise MacOSError(
             f"Could not list displays (Core Graphics error {error})",

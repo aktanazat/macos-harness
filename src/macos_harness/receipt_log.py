@@ -6,9 +6,8 @@ Each finished receipt then appends one line to
 the verb, the app, the control's role and labels, the outcome, the duration,
 and the error. Requested and observed values, typed text, and script source are
 never written; ``type`` and ``fill`` errors keep only their code, because an
-app's error text can echo the input. The file moves to ``receipts.jsonl.1`` once
-the next line would take it past ``MAX_BYTES``, so the log holds at most two
-files of that size. Nothing leaves the Mac.
+app's error text can echo the input. The log keeps every line; nothing trims
+or rotates it. Nothing leaves the Mac.
 """
 
 from __future__ import annotations
@@ -24,11 +23,9 @@ from pathlib import Path
 from .receipts import JSONValue, Receipt
 
 ENV = "MACOS_HARNESS_RECEIPT_LOG"
-MAX_BYTES = 5 * 1024 * 1024
 _ON = frozenset({"1", "true", "yes", "on"})
 _APP_FIELDS = ("name", "bundle_id", "pid")
 _TARGET_FIELDS = ("role", "title", "identifier", "description")
-_LABEL_LIMIT = 120
 _TEXT_OPS = frozenset({"type", "fill"})
 
 
@@ -55,7 +52,7 @@ def append(receipt: Receipt, *, now: float) -> None:
 def _entry(receipt: Receipt, *, now: float) -> dict[str, JSONValue]:
     target = receipt.target if isinstance(receipt.target, Mapping) else {}
     labels = {
-        field: target[field][:_LABEL_LIMIT]
+        field: target[field]
         for field in _TARGET_FIELDS
         if isinstance(target.get(field), str)
     }
@@ -86,9 +83,7 @@ def _selector(request: Mapping[str, JSONValue]) -> JSONValue:
 def _app(selector: JSONValue, info: JSONValue) -> JSONValue:
     if isinstance(info, Mapping):
         return {field: info[field] for field in _APP_FIELDS if field in info}
-    if isinstance(selector, str):
-        return selector[:_LABEL_LIMIT]
-    if isinstance(selector, int):
+    if isinstance(selector, (str, int)):
         return selector
     return None
 
@@ -102,8 +97,8 @@ def _error(receipt: Receipt) -> JSONValue:
 
 
 def _write(path: Path, data: bytes) -> None:
-    """Append under an exclusive lock so concurrent harness processes neither
-    interleave lines nor rotate the same file twice."""
+    """Append under an exclusive lock so concurrent harness processes never
+    interleave lines; a file moved away while this one waited is reopened."""
     path.parent.mkdir(parents=True, exist_ok=True)
     while True:
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -115,10 +110,7 @@ def _write(path: Path, data: bytes) -> None:
             except FileNotFoundError:
                 current = None
             if current != opened.st_ino:
-                continue  # another process rotated while this one waited
-            if opened.st_size and opened.st_size + len(data) > MAX_BYTES:
-                os.replace(path, path.with_name(path.name + ".1"))
-                continue
+                continue  # moved away while this one waited
             if os.write(fd, data) != len(data):
                 os.ftruncate(fd, opened.st_size)
                 raise OSError("receipt log append was incomplete")

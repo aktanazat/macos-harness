@@ -960,3 +960,17 @@ def test_client_used_from_a_different_pid_fails_closed(
         assert client.connected is False
     finally:
         agent.close()
+
+
+def test_requests_after_the_handshake_wait_for_their_answer_by_default() -> None:
+    """Every request after the handshake gave up after 5 s unless the
+    client was given a longer request timeout: the socket held that
+    timeout for every read."""
+    agent = _FakeAgent([_ok(1, _ping_result())])
+    try:
+        client = NativeClient(sock=agent.client_sock, connect_timeout=2.0, expected_pid=4242)
+        client.connect()
+
+        assert agent.client_sock.gettimeout() is None
+    finally:
+        agent.close()

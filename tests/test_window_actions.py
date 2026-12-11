@@ -200,6 +200,17 @@ def test_reveal_stops_once_the_list_scrolls_no_further() -> None:
     assert (receipt.outcome, receipt.verified, mac.scrolls) == (Outcome.DONE, False, 2)
 
 
+def test_reveal_scrolls_as_far_as_the_row_is() -> None:
+    """Reveal gave up after six scrolls, 1,800 points of this list."""
+    mac = _Sona(below=3000, scroll_limit=4000)
+    row = mac._remember_element("row")
+
+    receipt = mac.do.reveal(row, app="Sona")
+
+    assert (receipt.outcome, receipt.verified) == (Outcome.DONE, True)
+    assert mac.scrolls > 6
+
+
 class _Agent:
     """The native agent: it reads a handle's attributes, never its
     parent, so it cannot say which scroll area holds the row."""

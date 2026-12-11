@@ -345,3 +345,19 @@ def test_a_sheet_wider_than_its_window_is_drawn_across_it_at_full_size(left: flo
     sheet_top, sheet_bottom = 600 * 170, 600 * 806
     assert set(looks.pixels[sheet_top:sheet_bottom]) == {_ATTACHED}
     assert set(looks.pixels[:sheet_top] + looks.pixels[sheet_bottom:]) == {_WINDOW}
+
+
+def test_displays_lists_every_active_display(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the first 32 active displays were listed."""
+    active = list(range(1, 41))
+
+    def active_displays(most: int, _ids: object, _count: object) -> tuple[int, tuple[int, ...], int]:
+        listed = tuple(active[:most])
+        return 0, listed, len(active) if most == 0 else len(listed)
+
+    monkeypatch.setattr(capture_module.Quartz, "CGGetActiveDisplayList", active_displays)
+    monkeypatch.setattr(
+        capture_module.Quartz, "CGDisplayBounds", lambda display: Quartz.CGRectMake(display * 100.0, 0.0, 100.0, 100.0)
+    )
+
+    assert [display for display, _ in capture_module.displays()] == active

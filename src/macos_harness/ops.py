@@ -75,7 +75,6 @@ import threading
 import time
 import urllib.parse
 import weakref
-from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -268,21 +267,22 @@ def _value_summary(value: JSONValue) -> dict[str, JSONValue]:
 
 
 class _Deadline:
-    """One cooperative budget shared across operation phases."""
+    """One cooperative budget shared across operation phases; a ``None``
+    timeout is no budget, one that never runs out."""
 
     __slots__ = ("_deadline", "_monotonic", "_start")
 
-    def __init__(self, timeout: float, monotonic: Callable[[], float]) -> None:
-        if not math.isfinite(timeout) or timeout < 0:
+    def __init__(self, timeout: float | None, monotonic: Callable[[], float]) -> None:
+        if timeout is not None and (not math.isfinite(timeout) or timeout < 0):
             raise MacOSError(
-                f"timeout must be a non-negative, finite number, not {timeout!r}",
+                f"timeout must be None or a non-negative, finite number, not {timeout!r}",
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "timeout", "value": timeout},
             )
         now = monotonic()
         self._monotonic = monotonic
         self._start = now
-        self._deadline = now + timeout
+        self._deadline = math.inf if timeout is None else now + timeout
 
     @property
     def expires_at(self) -> float:
@@ -298,6 +298,11 @@ class _Deadline:
 
     def remaining(self) -> float:
         return max(0.0, self._deadline - self._monotonic())
+
+    def timeout(self) -> float | None:
+        """What remains, for a blocking call's ``timeout``: None, waiting as
+        long as it takes, when there is no budget."""
+        return None if math.isinf(self._deadline) else self.remaining()
 
     def exhausted(self) -> bool:
         return self.remaining() <= 0.0
@@ -352,6 +357,10 @@ _EFFECT_POLL_SECONDS = 0.05
 # smart quote, an input mask -- must hold still before `do.type` stops
 # waiting for its own text.
 _TEXT_STILL_SECONDS = 0.3
+# How long a condition with no timeout of its own waits when no operation
+# deadline bounds it: `expect`'s, and a postcondition's under `run` with no
+# timeout.
+_CONDITION_SECONDS = 5.0
 
 
 class _BlockedEffect(MacOSError):
@@ -644,22 +653,6 @@ def _perform_guarded(
 # --- `run` subprocess handling -------------------------------------------
 
 
-#: Hard caps on a `run` request's ``source``/``args``, checked before any
-#: subprocess spawn or ``once``-token reservation (see `_validate_run_input`):
-#: past these sizes this is no longer "run a short script", and letting an
-#: unbounded string reach ``osascript``'s stdin (or its argv) is its own
-#: resource-exhaustion surface, independent of anything the script itself
-#: goes on to do.
-_MAX_SOURCE_CHARS = 262_144
-_MAX_ARGS = 256
-_MAX_ARG_CHARS = 65_536
-# The most text one `type` call sends. Packed typing lands 128 characters
-# in about 30ms, so this bound is a few seconds of key events at the
-# 10ms-per-character pace an inactive app or a keypad like Calculator's
-# gets, not a ceiling anyone writing a form hits.
-_MAX_TYPE_CHARS = 4096
-
-
 def _validate_utf8_text(value: str, *, parameter: str, details: dict[str, JSONValue] | None = None) -> None:
     """Reject ``value`` if it contains a NUL byte or a lone surrogate that
     cannot round-trip through UTF-8 -- before this ever reaches a
@@ -712,45 +705,22 @@ def _validate_language(language: str) -> None:
 
 
 def _validate_run_input(source: str, argv: Sequence[str]) -> None:
-    """Reject an oversized or malformed ``run`` ``source``/``args`` payload
-    before anything else this operation does -- including a ``once``
-    token reservation -- so a malformed request can never strand a token
-    it will now never finish.
+    """Reject a malformed ``run`` ``source``/``args`` payload before
+    anything else this operation does -- including a ``once`` token
+    reservation -- so a malformed request can never strand a token it
+    will now never finish. Size is the OS's to refuse: argv past its
+    limit fails the spawn, with a receipt saying so.
     """
-    if len(source) > _MAX_SOURCE_CHARS:
-        raise MacOSError(
-            f"source must be at most {_MAX_SOURCE_CHARS} characters, not {len(source)}",
-            code=ErrorCode.BAD_REQUEST,
-            details={"parameter": "source", "length": len(source), "limit": _MAX_SOURCE_CHARS},
-        )
     _validate_utf8_text(source, parameter="source")
-    if len(argv) > _MAX_ARGS:
-        raise MacOSError(
-            f"args must have at most {_MAX_ARGS} items, not {len(argv)}",
-            code=ErrorCode.BAD_REQUEST,
-            details={"parameter": "args", "count": len(argv), "limit": _MAX_ARGS},
-        )
     for index, item in enumerate(argv):
-        if len(item) > _MAX_ARG_CHARS:
-            raise MacOSError(
-                f"args[{index}] must be at most {_MAX_ARG_CHARS} characters, not {len(item)}",
-                code=ErrorCode.BAD_REQUEST,
-                details={"parameter": "args", "index": index, "length": len(item), "limit": _MAX_ARG_CHARS},
-            )
         _validate_utf8_text(item, parameter="args", details={"index": index})
 
 
 def _validate_type_text(text: str) -> None:
-    """Reject an oversized or malformed ``type`` ``text`` before the
-    ``once`` token is reserved, for the same reason `_validate_run_input`
-    runs first: the text is what the key events carry, and a lone
-    surrogate cannot be encoded into one."""
-    if len(text) > _MAX_TYPE_CHARS:
-        raise MacOSError(
-            f"text must be at most {_MAX_TYPE_CHARS} characters, not {len(text)}",
-            code=ErrorCode.BAD_REQUEST,
-            details={"parameter": "text", "length": len(text), "limit": _MAX_TYPE_CHARS},
-        )
+    """Reject a malformed ``type`` ``text`` before the ``once`` token is
+    reserved, for the same reason `_validate_run_input` runs first: the
+    text is what the key events carry, and a lone surrogate cannot be
+    encoded into one."""
     _validate_utf8_text(text, parameter="text")
 
 
@@ -823,20 +793,6 @@ class _Spawner(Protocol):
     ) -> _Process: ...
 
 
-#: How much of a `run` subprocess's stdout/stderr `_StreamBox` keeps
-#: decoded text for, and only when a caller opts in with
-#: ``capture_output=True``. Every byte is always hashed and counted (see
-#: `_StreamBox.add`) regardless; the text itself is capped separately so a
-#: captured stream can never grow a `Receipt` past this many characters.
-_MAX_OUTPUT_CHARS = 8000
-
-#: Raw-byte cap on `_StreamBox`'s buffer -- generous enough (4 bytes per
-#: UTF-8 code point, worst case) to always cover a full `_MAX_OUTPUT_CHARS`
-#: decode. Once a stream's buffer hits this, no further bytes are kept:
-#: only its running sha256/length keep growing, so a child that goes on to
-#: write gigabytes more can never grow this process's own memory past it.
-_MAX_OUTPUT_BUFFER_BYTES = _MAX_OUTPUT_CHARS * 4
-
 #: Size of each incremental read from a `run` subprocess's stdout/stderr
 #: pipe (see `_drain_stream`): large enough that draining a normal-sized
 #: script's output takes only a handful of reads, small enough that no
@@ -846,20 +802,13 @@ _READ_CHUNK_BYTES = 65536
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
 
-def _bounded_output(text: str, *, limit: int = _MAX_OUTPUT_CHARS) -> str:
-    if len(text) <= limit:
-        return text
-    suffix = "…(truncated)"
-    return f"{text[: limit - len(suffix)]}{suffix}"
-
-
 @dataclass(frozen=True, slots=True)
 class _StreamCapture:
     """One drained stdout/stderr stream's receipt-safe summary.
 
     `length`/`sha256` always cover the *entire* stream, however long it
     ran -- `_StreamBox` hashes and counts every byte it drains regardless
-    of `capture_output` -- while `text` is the actual decoded content and
+    of `capture_output` -- while `text` is the whole decoded content and
     stays `None` unless a caller opted in with ``capture_output=True``: a
     script's own stdout/stderr can carry secrets just as easily as its
     source can (see `_source_summary`), so it is never surfaced by default.
@@ -868,30 +817,28 @@ class _StreamCapture:
     length: int
     sha256: str
     text: str | None
-    truncated: bool
 
     def payload(self) -> dict[str, JSONValue]:
-        payload: dict[str, JSONValue] = {"bytes": self.length, "sha256": self.sha256, "truncated": self.truncated}
+        payload: dict[str, JSONValue] = {"bytes": self.length, "sha256": self.sha256}
         if self.text is not None:
             payload["text"] = self.text
         return payload
 
 
 def _empty_capture(capture_output: bool) -> _StreamCapture:
-    return _StreamCapture(length=0, sha256=_EMPTY_SHA256, text="" if capture_output else None, truncated=False)
+    return _StreamCapture(length=0, sha256=_EMPTY_SHA256, text="" if capture_output else None)
 
 
 class _StreamBox:
     """Where one `_drain_stream` thread accumulates a running sha256, byte
-    count, and (only when ``capture_output``) a bounded text buffer for a
-    single stdout/stderr pipe, and where `_run_osascript` reads the result
+    count, and (only when ``capture_output``) every byte of a single
+    stdout/stderr pipe, and where `_run_osascript` reads the result
     back -- safely, even having given up waiting on a thread that may
     still be writing to it (see `_abandon`).
 
-    A child that writes gigabytes to its stdout/stderr can never grow this
-    process's own memory past `_MAX_OUTPUT_BUFFER_BYTES`: every chunk
-    updates the hash/count, and only the first `_MAX_OUTPUT_BUFFER_BYTES`
-    worth of it is ever kept, no matter how long the stream runs for.
+    Without ``capture_output`` a child that writes gigabytes costs this
+    process only the running hash and count; with it, the caller asked
+    for the text, and gets all of it.
     """
 
     __slots__ = ("_buffer", "_capture_output", "_digest", "_length", "_lock")
@@ -907,26 +854,22 @@ class _StreamBox:
         with self._lock:
             self._digest.update(chunk)
             self._length += len(chunk)
-            if self._capture_output and len(self._buffer) < _MAX_OUTPUT_BUFFER_BYTES:
-                self._buffer.extend(chunk[: _MAX_OUTPUT_BUFFER_BYTES - len(self._buffer)])
+            if self._capture_output:
+                self._buffer.extend(chunk)
 
     def result(self) -> _StreamCapture:
         with self._lock:
             length = self._length
             sha256 = self._digest.hexdigest()
             raw = bytes(self._buffer)
-        if not self._capture_output:
-            return _StreamCapture(length=length, sha256=sha256, text=None, truncated=length > _MAX_OUTPUT_BUFFER_BYTES)
-        decoded = raw.decode("utf-8", errors="replace")
-        text = _bounded_output(decoded)
-        truncated = length > len(raw) or len(decoded) > len(text)
-        return _StreamCapture(length=length, sha256=sha256, text=text, truncated=truncated)
+        text = raw.decode("utf-8", errors="replace") if self._capture_output else None
+        return _StreamCapture(length=length, sha256=sha256, text=text)
 
 
 def _drain_stream(stream: IO[bytes] | None, box: _StreamBox) -> None:
-    """Read `stream` to EOF in bounded chunks, off the calling thread --
-    see `_StreamBox.add` for why this can never grow this process's own
-    memory past a fixed bound no matter how much the child writes.
+    """Read `stream` to EOF in chunks, off the calling thread, into `box`,
+    which keeps the text only when the caller asked for it (see
+    `_StreamBox`).
 
     An `OSError`/`ValueError` (a broken pipe, or this same pipe's own
     `.close()` racing this call from `_run_osascript`'s cleanup) ends the
@@ -1132,12 +1075,12 @@ def _run_osascript(
         for thread in threads:
             thread.start()
         for thread in (stdout_thread, stderr_thread, stdin_thread):
-            thread.join(timeout=deadline.remaining())
+            thread.join(timeout=deadline.timeout())
         clean = not any(thread.is_alive() for thread in threads)
         returncode: int | None = None
         if clean:
             try:
-                returncode = proc.wait(timeout=deadline.remaining())
+                returncode = proc.wait(timeout=deadline.timeout())
             except subprocess.TimeoutExpired:
                 clean = False
         if not clean:
@@ -1250,8 +1193,8 @@ class _Ledger:
     independent `Operations` (even for the same `MacOS`, even in the
     same process) never sees another instance's reservations. Token
     records are never evicted. A known pre-dispatch press timeout releases
-    its unused reservation. The latest 256 non-replayed completions share
-    their receipt objects; history eviction never frees a token.
+    its unused reservation. Every non-replayed completion stays in the
+    history, sharing its receipt object with the token record.
     Neither collection is written to disk or shared across a process
     boundary. A restart or collection of the owning instance loses both.
     """
@@ -1259,7 +1202,7 @@ class _Ledger:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: dict[str, _LedgerEntry] = {}
-        self._completed: deque[Receipt] = deque(maxlen=256)
+        self._completed: list[Receipt] = []
 
     @staticmethod
     def _classify(
@@ -1405,7 +1348,7 @@ class _Host(Protocol):
         direction: str = "next",
         immediate_descendants_only: bool = False,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         enhance: bool = True,
         timeout: float = 5.0,
         interval: float = 0.1,
@@ -1443,7 +1386,7 @@ class _Host(Protocol):
         visible_only: bool = True,
         direction: str = "next",
         immediate_descendants_only: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
         _deadline: _Deadline | None = None,
@@ -1518,7 +1461,7 @@ class _Host(Protocol):
     def _shortcut_types(self, key: str) -> bool: ...
     def _open_documents(self, pid: int, documents: Sequence[Path], *, timeout: float) -> int: ...
     def _require_agents_app(self, pid: int, doing: str) -> None: ...
-    def _script_through_door(self, source: str, *, timeout: float) -> None: ...
+    def _script_through_door(self, source: str, *, timeout: float | None) -> None: ...
     def _window_documents(self, pid: int) -> list[str]: ...
     def _general_pasteboard(self) -> pasteboard.Board: ...
 
@@ -1694,7 +1637,7 @@ class Operations:
             )
 
     def history(self) -> tuple[Receipt, ...]:
-        """Return the latest 256 non-replayed receipts in completion order."""
+        """Return every non-replayed receipt in completion order."""
         self._check_owner()
         return self._ledger.history()
 
@@ -1720,7 +1663,7 @@ class Operations:
         """Observe an explicitly scoped condition without changing the app.
 
         Uses the same verifier as mutation postconditions. The condition's
-        timeout defaults to five seconds; its interval controls polling.
+        timeout defaults to five seconds (`_CONDITION_SECONDS`); its interval controls polling.
         Accessibility enhancements and focus sampling are disabled.
 
         A condition that does not hold still raises `OperationError`, and
@@ -1744,7 +1687,7 @@ class Operations:
             )
         self._validate_postcondition(host, condition)
         self._validate_postcondition_inheritance(condition, has_scope=False)
-        timeout = 5.0 if condition.timeout is None else condition.timeout
+        timeout = _CONDITION_SECONDS if condition.timeout is None else condition.timeout
         deadline = _Deadline(timeout, self._monotonic)
         request = {"op": "expect", "condition": self._postcondition_payload(condition)}
         builder = _ReceiptBuilder(
@@ -1959,7 +1902,7 @@ class Operations:
         visible_only: bool = True,
         direction: str = "next",
         immediate_descendants_only: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
         postcondition: Postcondition | None = None,
@@ -2384,7 +2327,7 @@ class Operations:
         visible_only: bool = True,
         direction: str = "next",
         immediate_descendants_only: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
         postcondition: Postcondition | None = None,
@@ -2623,7 +2566,7 @@ class Operations:
         visible_only: bool = True,
         direction: str = "next",
         immediate_descendants_only: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
         postcondition: Postcondition | None = None,
@@ -2860,16 +2803,18 @@ class Operations:
         *,
         language: str = "AppleScript",
         args: Sequence[str] = (),
-        timeout: float = 5.0,
+        timeout: float | None = None,
         postcondition: Postcondition | None = None,
         once: str | None = None,
         dry_run: bool = False,
         capture_output: bool = False,
     ) -> Receipt:
         """Run ``source`` through ``osascript`` -- the ``mac.do`` counterpart
-        to ``mac.script`` -- with a `Receipt`, a deadline that terminates
-        and reaps a runaway script and its *entire* process group (never
-        just the direct child), and no shell involved at any point.
+        to ``mac.script`` -- with a `Receipt` and no shell involved at any
+        point. The script runs until it ends; a ``timeout`` stops it there,
+        terminating and reaping its *entire* process group (never just the
+        direct child). Without one, a postcondition with no timeout of its
+        own waits five seconds (`_CONDITION_SECONDS`).
 
         Unlike the AX verbs, ``run`` has no scope: it accepts no
         ``app``/``all_apps``/``apps``. ``args`` become the script's own
@@ -2880,13 +2825,13 @@ class Operations:
 
         ``language``/``source``/``args`` are preflight-validated --
         ``language`` against ``osascript``'s exact two supported values,
-        ``source``/``args`` for size, NUL bytes, and UTF-8 round-tripping
+        ``source``/``args`` for NUL bytes and UTF-8 round-tripping
         -- before anything else, including a ``once`` token reservation,
         so a malformed request never reserves a token it can then never
         finish. A receipt's own copy of ``source``/each ``args`` item is
         always just a ``{sha256, length}`` summary, never the text
-        itself, and its ``observed`` stdout/stderr are ``{bytes, sha256,
-        truncated}`` metadata only -- a script's own arguments/output can
+        itself, and its ``observed`` stdout/stderr are ``{bytes, sha256}``
+        metadata only -- a script's own arguments/output can
         carry secrets just as easily as its source can, so none of that
         actual text is ever included unless a caller opts in with
         ``capture_output=True`` (which only ever affects stdout/stderr,
@@ -2966,7 +2911,7 @@ class Operations:
                     )
                 )
 
-            host._script_through_door(source, timeout=deadline.remaining())
+            host._script_through_door(source, timeout=deadline.timeout())
 
             if once is not None:
                 assert fingerprint is not None
@@ -3193,8 +3138,8 @@ class Operations:
 
         The receipt never carries ``text`` itself, only its
         `_value_summary`, the same rule `set` applies to a value. The
-        text is bounded and checked (`_validate_type_text`) before the
-        ``once`` token is reserved.
+        text is checked (`_validate_type_text`) before the ``once`` token
+        is reserved, and typed whole, however long.
 
         ``window_id`` names the window the text goes to. It must be
         ``app``'s and on screen, checked before anything is reserved, and
@@ -4528,7 +4473,7 @@ class Operations:
         visible_only: bool,
         direction: str,
         immediate_descendants_only: bool,
-        max_nodes: int,
+        max_nodes: int | None,
         include_actions: bool,
         deadline: _Deadline,
         interval: float,
@@ -4620,6 +4565,10 @@ class Operations:
         scope_apps = postcondition.apps if explicit else apps
         remaining = deadline.remaining()
         effective_timeout = remaining if postcondition.timeout is None else min(postcondition.timeout, remaining)
+        if math.isinf(effective_timeout):
+            # An operation with no deadline (`run` without a timeout) gives
+            # the check the wait `expect` gives a condition of its own.
+            effective_timeout = _CONDITION_SECONDS
         if budget is not None:
             # `expect_any` spends the shared deadline one pass at a time:
             # ``budget`` caps this single check's window (at zero, one

@@ -31,10 +31,12 @@ class _CommandRead:
     error: JSONValue = None
 
 
-def _read_command(command: Sequence[str], *, timeout: float, max_bytes: int) -> _CommandRead:
+def _read_command(command: Sequence[str], *, timeout: float | None, max_bytes: int | None) -> _CommandRead:
+    """Run ``command`` and read all it prints; a ``timeout`` or ``max_bytes``
+    given stops it there, ``truncated`` saying the byte cap cut it."""
     deadline = _Deadline(timeout, time.monotonic)
-    if not 1 <= max_bytes <= 8 * 1024 * 1024:
-        raise MacOSError("max_bytes must be between 1 and 8388608", code=ErrorCode.BAD_REQUEST)
+    if max_bytes is not None and not 1 <= max_bytes:
+        raise MacOSError("max_bytes must be at least 1", code=ErrorCode.BAD_REQUEST)
     out, err = bytearray(), bytearray()
     truncated = False
     error = None
@@ -48,21 +50,22 @@ def _read_command(command: Sequence[str], *, timeout: float, max_bytes: int) -> 
             selector.register(process.stderr, selectors.EVENT_READ, err)
             while selector.get_map():
                 deadline.check_dispatch()
-                for key, _events in selector.select(deadline.remaining()):
-                    remaining = max_bytes - len(out) - len(err)
-                    chunk = os.read(key.fd, min(8192, remaining + 1))
+                for key, _events in selector.select(deadline.timeout()):
+                    remaining = None if max_bytes is None else max_bytes - len(out) - len(err)
+                    chunk = os.read(key.fd, 8192 if remaining is None else min(8192, remaining + 1))
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
-                    key.data.extend(chunk[:remaining])
-                    if len(chunk) > remaining:
+                    if remaining is not None and len(chunk) > remaining:
+                        key.data.extend(chunk[:remaining])
                         truncated = True
                         break
+                    key.data.extend(chunk)
                 if truncated:
                     break
             if truncated:
                 process.kill()
-            process.wait(timeout=deadline.remaining())
+            process.wait(timeout=deadline.timeout())
     except (subprocess.TimeoutExpired, MacOSError) as exc:
         error = MacOSError("Diagnostic command exceeded its deadline", code=ErrorCode.TIMEOUT).to_json()
         if isinstance(exc, MacOSError) and exc.code != ErrorCode.TIMEOUT:
@@ -121,12 +124,12 @@ def receipt_pid(receipt: Receipt) -> int:
 
 def collect_logs(
     subject: Receipt | tuple[str, str], pid: int, *, subsystem: str | None = None,
-    category: str | None = None, level: str = "info", limit: int = 200,
-    timeout: float = 5.0, max_bytes: int = 1024 * 1024,
+    category: str | None = None, level: str = "info", limit: int | None = None,
+    timeout: float | None = None, max_bytes: int | None = None,
 ) -> dict[str, JSONValue]:
     start, end = _interval(subject)
-    if level not in ("default", "info", "debug") or not 1 <= limit <= 2000:
-        raise MacOSError("Use default/info/debug and a row limit between 1 and 2000", code=ErrorCode.BAD_REQUEST)
+    if level not in ("default", "info", "debug") or (limit is not None and not 1 <= limit):
+        raise MacOSError("Use default/info/debug and a row limit of 1 or more", code=ErrorCode.BAD_REQUEST)
     predicate = f"processID == {pid}"
     for key, value in (("subsystem", subsystem), ("category", category)):
         if value is not None:
@@ -164,15 +167,10 @@ def collect_logs(
         if not start <= timestamp <= end or event.get("processID") != pid:
             continue
         matching += 1
-        if len(rows) == limit:
+        if limit is not None and len(rows) == limit:
             truncated = True
             continue
         row = {key: event.get(key) for key in ("eventMessage", "messageType", "eventType", "processID", "subsystem", "category")}
-        message = row["eventMessage"]
-        if isinstance(message, str) and len(message) > 4000:
-            row["eventMessage"] = message[:4000]
-            row["message_truncated"] = True
-            truncated = True
         rows.append({"timestamp": timestamp.isoformat(), **row})
     return {
         "kind": "logs", "status": "failed" if raw.error is not None else "partial" if truncated or malformed or not finished else "ok",
@@ -180,7 +178,7 @@ def collect_logs(
         "queried_at": _utc_timestamp(time.time()), "rows": rows, "truncated": truncated,
         "coverage": {"query_finished": finished, "matching_rows": matching, "malformed_rows": malformed,
                      "end_in_future": end.timestamp() > time.time()},
-        "returncode": raw.returncode, "stderr": raw.stderr.decode("utf-8", errors="replace")[:2000],
+        "returncode": raw.returncode, "stderr": raw.stderr.decode("utf-8", errors="replace"),
         "error": raw.error,
     }
 
@@ -192,7 +190,7 @@ def _public_fields(value: object, names: Sequence[str]) -> dict[str, JSONValue]:
     for name in names:
         item = value.get(name)
         if isinstance(item, (str, int, bool)):
-            result[name] = item[:500] if isinstance(item, str) else item
+            result[name] = item
     return result
 
 
@@ -220,7 +218,7 @@ def _decode_crash(
             frames = thread["frames"]
     images = body.get("usedImages")
     stack: list[JSONValue] = []
-    for frame in frames[:10]:
+    for frame in frames:
         if not isinstance(frame, Mapping):
             continue
         row = _public_fields(frame, ("symbol", "symbolLocation", "imageOffset"))
@@ -228,66 +226,56 @@ def _decode_crash(
         if isinstance(images, list) and isinstance(image_index, int) and not isinstance(image_index, bool) and 0 <= image_index < len(images):
             image = images[image_index]
             if isinstance(image, Mapping) and isinstance(image.get("name"), str):
-                row["image"] = Path(image["name"]).name[:200]
+                row["image"] = Path(image["name"]).name
         stack.append(row)
     return {
         "pid": pid, "captured_at": captured.isoformat(),
         "identity_match": "pid_launch_and_time" if launched_at is not None and launch is not None else "pid_and_time",
         "exception": _public_fields(body.get("exception"), ("type", "signal")),
         "termination": _public_fields(body.get("termination"), ("namespace", "code", "indicator")),
-        "frames": stack, "frames_truncated": len(frames) > 10,
+        "frames": stack,
     }
 
 
 def collect_crashes(
     subject: Receipt | tuple[str, str], pid: int, *, directories: Sequence[Path],
-    limit: int = 3, max_files: int = 128,
+    limit: int | None = None, max_files: int | None = None,
 ) -> dict[str, JSONValue]:
     start, end = _interval(subject)
-    if not 1 <= limit <= 20 or not 1 <= max_files <= 512:
-        raise MacOSError("Use a report limit of 1..20 and a file limit of 1..512", code=ErrorCode.BAD_REQUEST)
+    if (limit is not None and not 1 <= limit) or (max_files is not None and not 1 <= max_files):
+        raise MacOSError("A report limit or file limit, when given, must be 1 or more", code=ErrorCode.BAD_REQUEST)
     process = subject.process if isinstance(subject, Receipt) else None
     launched = process.get("launched_at") if isinstance(process, Mapping) else None
     launched_at = float(launched) if isinstance(launched, (int, float)) and not isinstance(launched, bool) else None
     rows: list[JSONValue] = []
     entries_examined = files_read = bytes_read = malformed = unreadable = 0
     truncated = False
-    byte_budget = 8 * 1024 * 1024
     for directory_index, directory in enumerate(directories):
         try:
             with os.scandir(directory) as entries:
-                candidates = list(islice(entries, max_files - entries_examined + 1))
+                candidates = list(entries if max_files is None else islice(entries, max_files - entries_examined + 1))
         except FileNotFoundError:
             continue
         except OSError:
             unreadable += 1
             continue
-        allowed = max_files - entries_examined
-        if len(candidates) > allowed:
+        if max_files is not None and len(candidates) > max_files - entries_examined:
             truncated = True
-            candidates = candidates[:allowed]
+            candidates = candidates[:max_files - entries_examined]
         entries_examined += len(candidates)
         for entry in candidates:
             if not entry.name.endswith(".ips"):
                 continue
-            if byte_budget <= 0:
-                truncated = True
-                break
             try:
                 with os.fdopen(os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
                     if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                         continue
-                    cap = min(byte_budget, 2 * 1024 * 1024)
-                    raw = source.read(cap + 1)
+                    raw = source.read()
             except OSError:
                 unreadable += 1
                 continue
             files_read += 1
             bytes_read += len(raw)
-            byte_budget -= len(raw)
-            if len(raw) > cap:
-                truncated = True
-                continue
             try:
                 report = _decode_crash(raw, pid, start, end, launched_at)
             except (ValueError, TypeError, KeyError):
@@ -295,11 +283,11 @@ def collect_crashes(
                 continue
             if report is not None:
                 rows.append({"file": entry.name, **report})
-        if entries_examined == max_files or byte_budget <= 0:
-            truncated = truncated or directory_index + 1 < len(directories) or byte_budget <= 0
+        if entries_examined == max_files:
+            truncated = truncated or directory_index + 1 < len(directories)
             break
     rows.sort(key=lambda row: row["captured_at"], reverse=True)
-    truncated = truncated or len(rows) > limit
+    truncated = truncated or (limit is not None and len(rows) > limit)
     return {
         "kind": "crashes", "status": "partial" if truncated or malformed or unreadable else "ok",
         "pid": pid, "requested": {"start": start.isoformat(), "end": end.isoformat()},
@@ -310,9 +298,11 @@ def collect_crashes(
     }
 
 
-def collect_sample(pid: int, *, duration: int = 1, timeout: float = 5.0, max_bytes: int = 1024 * 1024) -> dict[str, JSONValue]:
-    if type(duration) is not int or not 1 <= duration <= 5:
-        raise MacOSError("Sample duration must be 1..5 seconds", code=ErrorCode.BAD_REQUEST)
+def collect_sample(
+    pid: int, *, duration: int = 1, timeout: float | None = None, max_bytes: int | None = None,
+) -> dict[str, JSONValue]:
+    if type(duration) is not int or duration < 1:
+        raise MacOSError("Sample duration must be a whole number of seconds, 1 or more", code=ErrorCode.BAD_REQUEST)
     raw = _read_command(["/usr/bin/sample", str(pid), str(duration), "10", "-mayDie", "-file", "/dev/stdout"],
                         timeout=timeout, max_bytes=max_bytes)
     lines = raw.stdout.decode("utf-8", errors="replace").splitlines()
@@ -326,11 +316,7 @@ def collect_sample(pid: int, *, duration: int = 1, timeout: float = 5.0, max_byt
         if collecting and line.startswith(("Total number", "Binary Images:")):
             break
         if collecting:
-            if len(graph) == 160:
-                truncated = True
-                break
-            graph.append(line[:1000])
-            truncated = truncated or len(line) > 1000
+            graph.append(line)
     error = raw.error
     if error is None and not collecting:
         error = MacOSError("Sample returned no call graph", code="diagnostic.parse").to_json()
@@ -339,7 +325,7 @@ def collect_sample(pid: int, *, duration: int = 1, timeout: float = 5.0, max_byt
         "pid": pid, "duration_s": duration, "interval_ms": 10,
         "queried_at": _utc_timestamp(time.time()), "call_graph": "\n".join(graph).strip(),
         "truncated": truncated, "returncode": raw.returncode,
-        "stderr": raw.stderr.decode("utf-8", errors="replace")[:2000], "error": error,
+        "stderr": raw.stderr.decode("utf-8", errors="replace"), "error": error,
     }
 
 
@@ -393,7 +379,7 @@ def inspection_findings(state: Mapping[str, JSONValue], receipt: Receipt | None)
                or node.get("subrole") in ("AXDialog", "AXSystemDialog") or node.get("modal") is True]
     result: dict[str, JSONValue] = {
         "blocked": True if blocking else False if complete else None,
-        "dialogs": [{key: node[key] for key in _CONTROL_FIELDS if key in node} for node in dialogs[:8]],
+        "dialogs": [{key: node[key] for key in _CONTROL_FIELDS if key in node} for node in dialogs],
         "ax_status": "complete" if complete else "partial" if controls else "unavailable",
     }
     if receipt is not None and receipt.outcome is Outcome.FAILED:
@@ -406,7 +392,7 @@ def inspection_findings(state: Mapping[str, JSONValue], receipt: Receipt | None)
             role = role.removesuffix("SearchKey").removeprefix("AX").replace(" ", "").casefold()
         nearby = [node for node in controls if not role or role in ("any", "anytype")
                   or str(node.get("role", "")).removeprefix("AX").casefold() == role]
-        result["nearby"] = [{key: node[key] for key in _CONTROL_FIELDS if key in node} for node in nearby[:8]]
+        result["nearby"] = [{key: node[key] for key in _CONTROL_FIELDS if key in node} for node in nearby]
         result["previous_observation"] = {"finished_at": receipt.finished_at, "observed": receipt.to_json()["observed"]}
     return result
 

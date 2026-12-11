@@ -433,3 +433,66 @@ def test_bad_form_inputs_stop_before_earlier_navigation(host: RouteHost, failure
     assert result.error["code"] == ErrorCode.BAD_REQUEST
     assert host.page == 0
     assert result.steps_run == ()
+
+
+def test_a_route_runs_as_long_as_its_steps_take_without_a_timeout(host: RouteHost) -> None:
+    """A route stopped at 30 s unless the caller passed a longer timeout;
+    here each look at the app's identity takes 4 s."""
+    record_navigation(host)
+    host.identity_delay = 4.0
+
+    result = host.route.run("navigate", app=_APP)
+
+    assert result.status == "done"
+    assert host.pressed_pages == [0, 1, 2]
+
+
+def test_a_recording_lasts_as_long_as_its_steps_take_without_a_timeout(host: RouteHost) -> None:
+    """A recording stopped at 30 s unless the caller passed a longer
+    timeout."""
+    host.identity_delay = 40.0
+
+    assert record_navigation(host).exists()
+
+
+def test_a_route_holds_any_number_of_steps(host: RouteHost) -> None:
+    """A recording refused its 65th step, and a definition past 64 steps
+    would not load."""
+    with host.route.record("long", app=_APP,
+                           entry=present(role="button", identifier="page-0"),
+                           goal=present(role="button", identifier="page-70")) as rec:
+        for page in range(70):
+            rec.press(role="button", identifier=f"next-{page}",
+                      postcondition=present(role="button", identifier=f"page-{page + 1}"))
+    host.page = 0
+    host.pressed_pages.clear()
+
+    result = host.route.run("long", app=_APP)
+
+    assert result.status == "done"
+    assert host.pressed_pages == list(range(70))
+
+
+def test_a_route_file_of_any_size_saves_and_loads(host: RouteHost) -> None:
+    """A definition past 1 MiB would neither save nor load."""
+    host.identity = host.identity._replace(name="Demo " + "x" * (1024 * 1024))
+    path = record_navigation(host)
+
+    result = host.route.run("navigate", app=_APP)
+
+    assert path.stat().st_size > 1024 * 1024
+    assert result.status == "done"
+
+
+def test_watching_lasts_until_the_person_stops_it_by_default(
+    host: RouteHost, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watch ended on its own after 300 s. Starting one needs a real
+    event tap, so this reads what `watch` is asked for."""
+    asked: dict[str, object] = {}
+    monkeypatch.setattr("macos_harness.watch.watch", lambda routes, name, **options: asked.update(options))
+
+    host.route.watch("navigate", app=_APP, entry=present(role="button", identifier="page-0"),
+                     goal=present(role="button", identifier="page-3"))
+
+    assert asked["timeout"] is None

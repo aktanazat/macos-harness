@@ -389,6 +389,27 @@ def test_build_executable_falls_back_to_show_bin_path_when_conventional_path_mis
     assert result == alt_binary
 
 
+def test_build_executable_failure_carries_the_whole_build_log(
+    isolated_native_paths: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed build kept the last 4,000 characters of swift's output, so
+    an early error was lost."""
+    manifest = isolated_native_paths / "Package.swift"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text("// swift-tools-version:5.9\n")
+    monkeypatch.setattr(agent_module.shutil, "which", lambda name: "/usr/bin/swift")
+    log = "error: the first error\n" + "x" * 5_000 + "\nerror: the last error"
+    monkeypatch.setattr(
+        agent_module.subprocess, "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=log),
+    )
+
+    with pytest.raises(agent_module.AgentUnavailableError) as caught:
+        agent_module._build_executable()
+
+    assert log in str(caught.value)
+
+
 # --- _resolve_executable: override / bundled / local-release order ----------
 
 

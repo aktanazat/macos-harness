@@ -1541,11 +1541,10 @@ def test_run_passes_argv_without_shell_new_session_and_redacts_source_and_args()
     assert receipt.observed["stdout"] == {
         "bytes": 2,
         "sha256": hashlib.sha256(b"ok").hexdigest(),
-        "truncated": False,
     }
 
 
-def test_run_output_flood_is_hashed_and_bounded_without_text_by_default() -> None:
+def test_run_output_flood_is_hashed_without_text_by_default() -> None:
     total = 3_000_000
     factory = PopenFactory([_flood_script(total)])
     _host, operations = _ops(spawn=factory)
@@ -1555,22 +1554,34 @@ def test_run_output_flood_is_hashed_and_bounded_without_text_by_default() -> Non
     stdout = receipt.observed["stdout"]
     assert stdout["bytes"] == total
     assert stdout["sha256"] == hashlib.sha256(b"x" * total).hexdigest()
-    assert stdout["truncated"] is True
     assert "text" not in stdout
 
 
-def test_run_capture_output_opts_into_bounded_text() -> None:
-    factory = PopenFactory([_flood_script(9000)])
+def test_run_capture_output_keeps_all_the_text() -> None:
+    """Captured output was cut to 8,000 characters."""
+    factory = PopenFactory([_flood_script(40_000)])
     _host, operations = _ops(spawn=factory)
 
     receipt = operations.run("return 1", capture_output=True)
 
     stdout = receipt.observed["stdout"]
-    assert stdout["bytes"] == 9000
-    assert stdout["sha256"] == hashlib.sha256(b"x" * 9000).hexdigest()
-    assert stdout["truncated"] is True
-    assert len(stdout["text"]) == 8000
-    assert stdout["text"] == "x" * 7988 + "…(truncated)"
+    assert stdout["bytes"] == 40_000
+    assert stdout["text"] == "x" * 40_000
+
+
+def test_run_without_a_timeout_lets_the_script_run_to_its_end() -> None:
+    """`run` stopped every script at 5 s unless the caller passed a longer
+    timeout; one now runs until it ends. Each clock reading here is 10 s
+    after the last, so any default deadline has passed by dispatch."""
+    readings = iter(range(0, 10**9, 10))
+    slow = "import sys, time\nsys.stdin.buffer.read()\ntime.sleep(0.3)\nsys.exit(0)\n"
+    factory = PopenFactory([slow])
+    _host, operations = _ops(spawn=factory, monotonic=lambda: float(next(readings)))
+
+    receipt = operations.run("return 1")
+
+    assert receipt.outcome is Outcome.DONE
+    assert receipt.observed["returncode"] == 0
 
 
 def test_run_secrets_stay_out_of_receipt_by_default() -> None:
@@ -1750,14 +1761,11 @@ def test_run_thread_start_failure_closes_pipes_and_keeps_a_terminal_receipt(
     [
         ("ok\x00bad", (), "source"),
         ("ok\udcffbad", (), "source"),
-        ("x" * 262_145, (), "source"),
-        ("return 1", tuple(f"a{i}" for i in range(257)), "args"),
-        ("return 1", ("y" * 65_537,), "args"),
         ("return 1", ("bad\x00arg",), "args"),
         ("return 1", ("bad\udcffarg",), "args"),
     ],
 )
-def test_run_rejects_invalid_or_oversized_input_before_spawn_or_reservation(
+def test_run_rejects_malformed_input_before_spawn_or_reservation(
     source: str, args: tuple[str, ...], detail: str
 ) -> None:
     factory = PopenFactory()
@@ -1777,6 +1785,19 @@ def test_run_rejects_invalid_or_oversized_input_before_spawn_or_reservation(
 
     assert receipt.outcome is Outcome.DONE
     assert receipt.replayed is False
+
+
+def test_run_sends_source_and_args_of_any_size() -> None:
+    """`run` refused a source over 262,144 characters, more than 256 args,
+    and an arg over 65,536 characters; only the OS bounds them now."""
+    factory = PopenFactory()
+    _host, operations = _ops(spawn=factory)
+    args = (*(f"a{i}" for i in range(256)), "y" * 65_537)
+
+    receipt = operations.run("x" * 262_145, args=args)
+
+    assert receipt.outcome is Outcome.DONE
+    assert factory.calls[0][0][-len(args):] == list(args)
 
 
 def test_run_rejects_invalid_language_before_spawn_or_reservation() -> None:
@@ -2383,20 +2404,15 @@ def test_click_rejects_more_than_a_triple_click_before_reserving_the_token() -> 
         operations.recall("quad")
 
 
-def test_type_rejects_oversized_or_malformed_text_before_reserving_the_token() -> None:
+def test_type_rejects_malformed_text_before_reserving_the_token() -> None:
     host, operations = _ops()
 
-    too_long = _failed(lambda: operations.type("a" * 4097, app="Demo", once="long"))
     malformed = _failed(lambda: operations.type("ab\udc80", app="Demo", once="lone"))
 
-    assert too_long.code == ErrorCode.BAD_REQUEST
-    assert too_long.receipt.error["details"] == {"parameter": "text", "length": 4097, "limit": 4096}
     assert malformed.code == ErrorCode.BAD_REQUEST
     assert malformed.receipt.error["details"]["parameter"] == "text"
     assert host.type_calls == []
     assert host.focus_sample_calls == 0
-    with pytest.raises(MacOSError, match="Unknown once token 'long'"):
-        operations.recall("long")
     with pytest.raises(MacOSError, match="Unknown once token 'lone'"):
         operations.recall("lone")
 
@@ -2615,6 +2631,21 @@ def test_other_runs_send_the_app_input_while_fill_reads_its_value_back(app_input
     assert receipt.outcome is Outcome.DONE
     assert host.input_free
     assert all(host.input_free)
+
+
+def test_type_sends_text_of_any_length_whole() -> None:
+    """`do.type` refused text over 4,096 characters; no macOS limit stood
+    behind that, so the text is typed whole."""
+    host, operations = _form_ops()
+    host.focused = True
+    host.selection = {"location": len(host.value), "length": 0}
+    host.keyboard_focus.extend([7, 7])
+    text = "a" * 5000
+
+    receipt = operations.type(text, app="Demo")
+
+    assert host.value == "doubleclick.net" + text
+    assert receipt.verified is True
 
 
 def test_type_is_verified_once_the_focused_field_shows_the_text() -> None:
@@ -3217,7 +3248,9 @@ def test_history_keeps_failures_in_completion_order_when_wall_time_moves_back() 
     assert operations.history() == (completed, failed.receipt)
 
 
-def test_history_eviction_does_not_release_a_once_token() -> None:
+def test_history_keeps_every_receipt_and_its_once_token() -> None:
+    """History kept only the latest 256 receipts; it keeps all of them,
+    and a once token still replays the receipt it first finished."""
     host, operations = _ops()
 
     def toggle() -> None:
@@ -3225,17 +3258,13 @@ def test_history_eviction_does_not_release_a_once_token() -> None:
 
     host.press_hook = toggle
     original = operations.press(app="Demo", identifier="save", once="retained")
-    for _ in range(256):
-        operations.expect(present(app="Demo", identifier="save"))
+    checks = [operations.expect(present(app="Demo", identifier="save")) for _ in range(300)]
 
-    recent = operations.history()
     replay = operations.press(app="Demo", identifier="save", once="retained")
 
-    assert len(recent) == 256
-    assert all(receipt.op == "expect" for receipt in recent)
+    assert operations.history() == (original, *checks)
     assert replay.to_json() == {**original.to_json(), "replayed": True}
     assert host.value is True
-    assert operations.history() == recent
 
 
 def test_exit_evidence_preserves_a_failed_press_and_its_original_identity() -> None:
@@ -3389,21 +3418,48 @@ def test_receipt_log_is_off_unless_enabled(monkeypatch: pytest.MonkeyPatch, tmp_
     assert not (tmp_path / "Library").exists()
 
 
-def test_receipt_log_rotates_before_passing_its_size_bound(
+def test_receipt_log_keeps_every_line_past_the_old_rotation_size(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    """The log moved itself aside at 5 MiB, and the next move dropped
+    those records; it keeps growing now."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv(receipt_log.ENV, "1")
     log = _receipt_log(tmp_path)
     log.parent.mkdir(parents=True)
-    with log.open("wb") as full:
-        full.truncate(receipt_log.MAX_BYTES)
+    earlier = b'{"op":"earlier"}\n' * (5 * 1024 * 1024 // 17 + 1)
+    log.write_bytes(earlier)
     _host, operations = _ops()
 
     operations.key("return", app="Demo")
 
-    assert log.with_name("receipts.jsonl.1").stat().st_size == receipt_log.MAX_BYTES
-    assert [json.loads(line)["op"] for line in log.read_text(encoding="utf-8").splitlines()] == ["key"]
+    assert not log.with_name("receipts.jsonl.1").exists()
+    written = log.read_bytes()
+    assert written.startswith(earlier)
+    assert json.loads(written[len(earlier):])["op"] == "key"
+
+
+def test_receipt_log_keeps_whole_labels_and_app_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Labels and app names were cut at 120 characters."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(receipt_log.ENV, "1")
+    host, operations = _ops()
+    title = "Save " + "x" * 200
+    app = "Demo " + "y" * 200
+    host.match["title"] = title
+
+    def toggle() -> None:
+        host.value = not bool(host.value)
+
+    host.press_hook = toggle
+    operations.press(app="Demo", identifier="save")
+    _failed(lambda: operations.press("Missing", app=app, role="button", timeout=0))
+
+    pressed, missed = (json.loads(line) for line in _receipt_log(tmp_path).read_text(encoding="utf-8").splitlines())
+    assert pressed["target"]["title"] == title
+    assert missed["app"] == app
 
 
 def test_receipt_log_rolls_back_a_short_write_without_losing_prior_records(

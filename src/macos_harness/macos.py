@@ -318,16 +318,6 @@ _STATE_ATTRIBUTES = (
     "AXPlaceholderValue", "AXEnabled", "AXFocused", "AXSelected", "AXFrame",
 )
 _AX_CROSS_APP_MESSAGING_TIMEOUT = 0.5
-# How many matches a wait with search text reads: enough for the tiebreak
-# (`MacOS._settle_tie`) to see every candidate a label search
-# plausibly finds -- "Allow" also finds "Don't Allow". Mirrors
-# `PressCoordinator.labelSearchLimit` in the native agent.
-_AX_LABEL_SEARCH_LIMIT = 20
-# What a wait that timed out in one app looks for instead (`_wait_clues`):
-# a few matches off screen or of another role, and the on-screen labels
-# it ranks against what the wait sought.
-_WAIT_CLUE_MATCHES = 5
-_WAIT_CLUE_LABELS = 200
 # How many apps a broad sweep asks at once whether they can answer
 # Accessibility (`MacOS._silent_pids`): enough that the few that never
 # answer cost one messaging timeout together instead of one each.
@@ -336,9 +326,9 @@ _AX_PROBE_WORKERS = 16
 # and a capture waits for its first window instead of failing at once.
 _LAUNCH_GRACE_SECONDS = 5.0
 _LAUNCH_WINDOW_TIMEOUT = 2.0
-# The most an `inspect` walks; a larger ask walks this much and says so.
-_INSPECT_MAX_NODES = 5000
-_INSPECT_MAX_DEPTH = 25
+# How long `launch` waits for a started app's window, and starting an app a
+# script addresses does when the script has no deadline of its own.
+_LAUNCH_SECONDS = 15.0
 # `wait_change` looks at a window this often, and a look counts as changed
 # once about 64 square points of it moved in brightness -- one short word
 # of body text; a blinking caret is about 20 -- or 2% of a watched region,
@@ -637,9 +627,6 @@ def _menu_label(text: str) -> str:
 
 # The title bar button `mac.do.window` presses for each action.
 _WINDOW_BUTTONS = {"close": "AXCloseButton", "minimize": "AXMinimizeButton", "zoom": "AXZoomButton"}
-# How many scrolls `mac.do.reveal` posts toward an element at most; each
-# aims the element's center at its scroll area's.
-_REVEAL_SCROLLS = 6
 
 # What `MacOS.menus` reads of each item, in one batch.
 _MENU_LISTING_ATTRIBUTES = (
@@ -788,9 +775,10 @@ _TYPE_CHUNK_UNITS = 20
 _TEXT_INPUT_ROLES = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
 # macOS has no gesture past a triple click.
 _MAX_CLICKS = 3
-# The longest raw input waits while another call sends input to the same
-# app: `do.type`'s 4096 characters into an inactive app take about 41s.
-_INPUT_WAIT = 60.0
+# Raw input to an app another call is sending input to waits until that
+# call's input ends, however long it runs: input to one app never mixes,
+# and none is refused while another call's runs.
+_INPUT_WAIT: float | None = None
 # An element click reads the frame again a display frame later and goes
 # only once two readings agree, waiting at most this long for a target
 # still sliding into place.
@@ -957,9 +945,8 @@ def _require_macos() -> None:
         ) from _IMPORT_ERROR
 
 
-def _truncate(value: str, limit: int = 160) -> str:
-    value = value.replace("\n", "\\n")
-    return value if len(value) <= limit else value[: limit - 1] + "…"
+def _one_line(value: str) -> str:
+    return value.replace("\n", "\\n")
 
 
 # What the AXError codes agents meet mean, so an error says what happened
@@ -1122,20 +1109,18 @@ def _with_pid(matches: SearchMatches, pid: int | None, owner: object) -> SearchM
     return matches
 
 
-def _search_gaps(matches: SearchMatches, max_nodes: int) -> tuple[str, dict[str, JSONValue]]:
+def _search_gaps(matches: SearchMatches, max_nodes: int | None) -> tuple[str, dict[str, JSONValue]]:
     """What an incomplete search left out, for a timeout to say: the apps
     a sweep searched only in part, the apps that did not answer, or the
     node budget that cut one app's walk short."""
     note = ""
     if matches.partial:
-        shown = ", ".join(matches.partial[:5])
-        more = len(matches.partial) - 5
         note += (
-            f"; searched only in part: {shown}"
-            + (f" and {more} more" if more > 0 else "")
-            + " (pass app= to search one of them alone, or a larger max_nodes)"
+            f"; searched only in part: {', '.join(matches.partial)}"
+            + " (pass app= to search one of them alone"
+            + (", or a larger max_nodes)" if max_nodes is not None else ")")
         )
-    elif not matches.unanswered and matches.visited >= max_nodes:
+    elif not matches.unanswered and max_nodes is not None and matches.visited >= max_nodes:
         note += f"; the search stopped at max_nodes={max_nodes}, so pass a larger max_nodes"
     if matches.unanswered:
         apps = "1 app" if matches.unanswered == 1 else f"{matches.unanswered} apps"
@@ -1545,7 +1530,7 @@ class MacOS:
         _live_macos_instances.add(self)
 
     def timeline(self) -> list[dict[str, JSONValue]]:
-        """Return recent receipted operations without observing the desktop."""
+        """Return every receipted operation without observing the desktop."""
         return [receipt.to_json() for receipt in self.do.history()]
 
     def _diagnostic_identity(self, app: str | int | Receipt) -> _AppIdentity:
@@ -1577,30 +1562,20 @@ class MacOS:
         return self._status_identity(self._diagnostic_identity(app))
 
     def inspect(
-        self, app: str | int | Receipt, *, max_depth: int = 12, max_nodes: int = 300,
+        self, app: str | int | Receipt, *, max_depth: int | None = None, max_nodes: int | None = None,
         include_values: bool = False, screenshot: bool = False,
     ) -> dict[str, JSONValue]:
-        """Collect a bounded, non-enhancing snapshot; values and capture are opt-in.
+        """Collect a non-enhancing snapshot; values and capture are opt-in.
 
-        ``max_nodes`` above 5000 or ``max_depth`` above 25 walks the cap
-        instead, and the result's ``capped`` says what was asked and used."""
+        Unset, ``max_depth`` and ``max_nodes`` walk the whole tree; given,
+        they bound it, and ``coverage`` says when they cut it."""
         from .diagnostics import inspection_findings
 
         self.do._check_owner()
-        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        if max_nodes is not None and (isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1):
             raise MacOSError("max_nodes must be a positive integer", code=ErrorCode.BAD_REQUEST)
-        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        if max_depth is not None and (isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0):
             raise MacOSError("max_depth must be a non-negative integer", code=ErrorCode.BAD_REQUEST)
-        capped: dict[str, JSONValue] = {
-            name: {"asked": asked, "used": cap}
-            for name, asked, cap in (
-                ("max_nodes", max_nodes, _INSPECT_MAX_NODES),
-                ("max_depth", max_depth, _INSPECT_MAX_DEPTH),
-            )
-            if asked > cap
-        }
-        max_nodes = min(max_nodes, _INSPECT_MAX_NODES)
-        max_depth = min(max_depth, _INSPECT_MAX_DEPTH)
         if not isinstance(include_values, bool) or not isinstance(screenshot, bool):
             raise MacOSError("include_values and screenshot must be booleans", code=ErrorCode.BAD_REQUEST)
         with self.do._dispatch_lock:
@@ -1627,8 +1602,6 @@ class MacOS:
             state["observed_at"] = _utc_timestamp(time.time())
             self._identify_observation(state)
             state.update(inspection_findings(state, app if isinstance(app, Receipt) else None))
-            if capped:
-                state["capped"] = capped
             return state
 
     def _identify_observation(self, state: dict[str, JSONValue]) -> None:
@@ -1690,9 +1663,10 @@ class MacOS:
     def logs(
         self, subject: Receipt | tuple[str, str], *, app: str | int | None = None,
         subsystem: str | None = None, category: str | None = None, level: str = "info",
-        limit: int = 200, timeout: float = 5.0, max_bytes: int = 1024 * 1024,
+        limit: int | None = None, timeout: float | None = None, max_bytes: int | None = None,
     ) -> dict[str, JSONValue]:
-        """Read bounded unified logs for an action or explicit UTC interval."""
+        """Read unified logs for an action or explicit UTC interval: every entry
+        unless ``limit``, ``timeout`` or ``max_bytes`` bounds it."""
         from .diagnostics import collect_logs
 
         self.do._check_owner()
@@ -1701,9 +1675,10 @@ class MacOS:
 
     def crashes(
         self, subject: Receipt | tuple[str, str], *, app: str | int | None = None,
-        limit: int = 3, max_files: int = 128,
+        limit: int | None = None, max_files: int | None = None,
     ) -> dict[str, JSONValue]:
-        """Look up bounded modern crash reports; absence is only this lookup's result."""
+        """Look up modern crash reports, every one unless ``limit`` or
+        ``max_files`` bounds it; absence is only this lookup's result."""
         from .diagnostics import collect_crashes
 
         self.do._check_owner()
@@ -1712,10 +1687,10 @@ class MacOS:
                                             Path("/Library/Logs/DiagnosticReports")))
 
     def sample(
-        self, app: str | int | Receipt, *, duration: int = 1, timeout: float = 5.0,
-        max_bytes: int = 1024 * 1024,
+        self, app: str | int | Receipt, *, duration: int = 1, timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> dict[str, JSONValue]:
-        """Collect a bounded call graph explicitly, without diagnosing a hang from it."""
+        """Collect a call graph explicitly, without diagnosing a hang from it."""
         from .diagnostics import collect_sample
 
         self.do._check_owner()
@@ -2231,7 +2206,7 @@ class MacOS:
                 # nobody sees: the one with a window is the app meant,
                 # unless a windowless twin is in front.
                 return next(match for match in matches if match[1]["pid"] == windowed[0])
-            names = ", ".join(self._describe_match(info) for info in ranked[:8])
+            names = ", ".join(self._describe_match(info) for info in ranked)
             # Only partial matches usually means the app itself is not
             # running and the name hit its helpers ("Passwords" finding
             # PasswordsMenuBarExtra): picking a pid would act on the wrong
@@ -2687,8 +2662,8 @@ class MacOS:
         self,
         root: Any,
         *,
-        max_depth: int,
-        max_nodes: int,
+        max_depth: int | None,
+        max_nodes: int | None,
         include_menu_bar: bool,
         attributes: Iterable[str] = _AX_ATTRIBUTES,
         extra_attributes: Iterable[str] = (),
@@ -2723,16 +2698,19 @@ class MacOS:
 
         batch_attributes, value_attributes = _guarded_reads(requested_attributes)
 
-        def visit(element: Any, depth: int) -> None:
-            nonlocal node_cut, depth_cut, read_cut, read_failure, children_cut
+        # Depth-first in document order, on an explicit stack so a tree of
+        # any depth walks without running out of Python's recursion.
+        pending: list[tuple[Any, int]] = [(root, 0)]
+        while pending:
+            element, depth = pending.pop()
             if element in seen:
-                return
-            if depth > max_depth:
+                continue
+            if max_depth is not None and depth > max_depth:
                 depth_cut = True
-                return
-            if len(nodes) >= max_nodes:
+                continue
+            if max_nodes is not None and len(nodes) >= max_nodes:
                 node_cut = True
-                return
+                continue
             seen.add(element)
 
             raw, failures = self._read_guarded(element, batch_attributes, value_attributes)
@@ -2749,11 +2727,11 @@ class MacOS:
             children_cut = children_cut or "AXChildren" in failures
             role = raw.get("AXRole")
             if role == "AXMenuBar" and not include_menu_bar:
-                return
+                continue
             # AppKit keeps a closed menu in the tree, items and all, though
             # none of it is on screen.
             if skip_closed_menus and role == "AXMenu" and self._closed_menu(element):
-                return
+                continue
             index = self._remember_element(element)
             non_finite: list[str] = []
             node: dict[str, Any] = {
@@ -2796,11 +2774,9 @@ class MacOS:
             if isinstance(children, Iterable) and not isinstance(
                 children, (str, bytes, dict)
             ):
-                for child in children:
-                    if self._is_ax_element(child):
-                        visit(child, depth + 1)
+                elements = [child for child in children if self._is_ax_element(child)]
+                pending.extend((child, depth + 1) for child in reversed(elements))
 
-        visit(root, 0)
         return _TreeSnapshot(nodes, node_cut, depth_cut, read_cut, read_failure, children_cut)
 
     def _closed_menu(self, menu: object) -> bool:
@@ -2819,7 +2795,7 @@ class MacOS:
             parts = [str(node["element_index"]), str(node.get("role") or "AXUnknown")]
             for key in ("subrole", "title", "description", "value"):
                 if key in node:
-                    encoded = json.dumps(_truncate(str(node[key])), ensure_ascii=False)
+                    encoded = json.dumps(_one_line(str(node[key])), ensure_ascii=False)
                     parts.append(f"{key}={encoded}")
             if "frame" in node:
                 frame = node["frame"]
@@ -2830,13 +2806,11 @@ class MacOS:
             if node.get("settable"):
                 parts.append(f"settable={','.join(node['settable'])}")
             if node.get("actions"):
-                actions = ",".join(
-                    _truncate(str(action), 80) for action in node["actions"]
-                )
+                actions = ",".join(_one_line(str(action)) for action in node["actions"])
                 parts.append(f"actions={actions}")
             lines.append("  " * int(node["depth"]) + " ".join(parts))
         if truncated:
-            lines.append("… tree truncated by max_nodes or max_depth")
+            lines.append("… tree incomplete: a max_nodes or max_depth given cut it, or part did not read")
         return "\n".join(lines)
 
     def get_app_state(
@@ -2844,8 +2818,8 @@ class MacOS:
         app: str | int,
         *,
         screenshot: bool = False,
-        max_depth: int = 25,
-        max_nodes: int = 5000,
+        max_depth: int | None = None,
+        max_nodes: int | None = None,
         window_index: int = 0,
         include_menu_bar: bool = False,
         extra_attributes: Iterable[str] = (),
@@ -2906,7 +2880,7 @@ class MacOS:
         query: str | None = None,
         window_id: int | None = None,
         diff: bool = True,
-        max_nodes: int = 2000,
+        max_nodes: int | None = None,
     ) -> AppState:
         """One window of ``app`` as compact text, a line per control:
         ``[12] button "All Clear"``. The focused window unless
@@ -2934,15 +2908,14 @@ class MacOS:
         self._ensure_accessibility()
         if query is not None and not isinstance(query, str):
             raise MacOSError("query must be a string", code=ErrorCode.BAD_REQUEST)
-        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+        if max_nodes is not None and (isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1):
             raise MacOSError("max_nodes must be a positive integer", code=ErrorCode.BAD_REQUEST)
         _, info = self._resolve_app(app)
         pid = int(info["pid"])
         window = self._state_window(pid, window_id)
         frame, _ = self._window_geometry(window)
         snapshot = self._snapshot_tree(
-            # Chromium trees run deeper than native ones: Slack's reaches 28.
-            window, max_depth=50, max_nodes=max_nodes, include_menu_bar=False,
+            window, max_depth=None, max_nodes=max_nodes, include_menu_bar=False,
             attributes=_STATE_ATTRIBUTES, include_actions=False, include_settable=False,
             skip_closed_menus=True,
         )
@@ -2980,7 +2953,7 @@ class MacOS:
             notes.append(
                 f"[Tree incomplete: stopped at max_nodes={max_nodes}; pass a larger max_nodes, "
                 "or use mac.see for what is missing.]" if snapshot.node_cut else
-                "[Tree incomplete: part of the window did not answer or nests too deep; "
+                "[Tree incomplete: part of the window did not answer; "
                 "use mac.see for what is missing.]"
             )
         look = [(line.id, line.render(), out) for line, out in zip(lines, offscreen, strict=True)]
@@ -3127,7 +3100,7 @@ class MacOS:
             )
         if isinstance(element_index, SearchMatches):
             if len(element_index) != 1:
-                listed = "; ".join(self._match_summary(match) for match in element_index[:5])
+                listed = "; ".join(self._match_summary(match) for match in element_index)
                 raise MacOSError(
                     f"Expected one element but got a search result with "
                     f"{len(element_index)} matches; pass matches[0], or narrow "
@@ -3410,7 +3383,7 @@ class MacOS:
         immediate_descendants_only: bool,
         attributes: Iterable[str],
         include_actions: bool,
-        max_nodes: int,
+        max_nodes: int | None,
         reset_elements: bool,
         messaging_timeout: float | None,
         enhance: bool,
@@ -3430,7 +3403,9 @@ class MacOS:
             "immediate_descendants_only": bool(immediate_descendants_only),
             "attributes": [str(item) for item in attributes],
             "include_actions": bool(include_actions),
-            "max_nodes": int(max_nodes),
+            # None leaves the node budget to the agent, whose own ceiling
+            # a cut walk reports through ``complete``.
+            "max_nodes": max_nodes,
             "reset_elements": bool(reset_elements),
             "messaging_timeout": messaging_timeout,
             "enhance": bool(enhance),
@@ -3454,7 +3429,7 @@ class MacOS:
         direction: str,
         immediate_descendants_only: bool,
         attributes: Iterable[str],
-        max_nodes: int,
+        max_nodes: int | None,
         timeout: float,
         deadline: _Deadline,
         single_attempt: bool,
@@ -3488,7 +3463,7 @@ class MacOS:
             "immediate_descendants_only": bool(immediate_descendants_only),
             "attributes": [str(item) for item in attributes],
             "include_actions": True,
-            "max_nodes": int(max_nodes),
+            "max_nodes": max_nodes,
             "reset_elements": True,
             "messaging_timeout": None,
             "enhance": True,
@@ -3608,7 +3583,7 @@ class MacOS:
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _AX_ATTRIBUTES,
         include_actions: bool = True,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         reset_elements: bool = True,
         messaging_timeout: float | None = None,
         enhance: bool = True,
@@ -3618,15 +3593,15 @@ class MacOS:
         ``text`` is the app's own substring search. ``title``,
         ``identifier`` and ``description`` are exact: a match must carry
         that attribute with exactly that value. With any of them set the
-        app's search is asked for up to ``max_nodes`` candidates, which
-        are then judged here, so ``max_nodes`` bounds that path too. The
-        result's ``complete`` says whether it holds every match in scope.
+        app's search is asked for every candidate, or up to ``max_nodes``
+        when given, which are then judged here. The result's ``complete``
+        says whether it holds every match in scope.
         """
         exact = _ExactSelector.parse(
             title=title, identifier=identifier, description=description
         )
         attributes = tuple(str(item) for item in attributes)
-        if exact.active and max_nodes <= 0:
+        if exact.active and max_nodes is not None and max_nodes <= 0:
             raise MacOSError(
                 "AX search max_nodes must be positive with an exact selector",
                 code=ErrorCode.BAD_REQUEST,
@@ -3728,10 +3703,10 @@ class MacOS:
             ), pid, self)
         # With an exact selector or a role Apple has no search key for,
         # the app's search only narrows; the judgement happens here, so
-        # ask for every candidate the walk bound allows and apply
+        # ask for every candidate (or the ``max_nodes`` given) and apply
         # ``limit`` after judging.
         judged = tuple(dict.fromkeys((*exact.attributes, *(() if role is None else ("AXRole",)))))
-        requested_limit = max_nodes if judged else int(limit)
+        requested_limit = (-1 if max_nodes is None else max_nodes) if judged else int(limit)
         predicate: dict[str, Any] = {
             "AXSearchKey": search_key if role is None else "AXAnyTypeSearchKey",
             "AXVisibleOnly": bool(visible_only),
@@ -3877,7 +3852,7 @@ class MacOS:
         immediate_descendants_only: bool,
         attributes: Iterable[str],
         include_actions: bool,
-        max_nodes: int,
+        max_nodes: int | None,
     ) -> SearchMatches:
         """Search a small ordinary AX tree when optimized search is unavailable.
 
@@ -3891,7 +3866,7 @@ class MacOS:
         own; only matches get handles, as on the optimized path, so a search
         that keeps earlier handles grows the registry by what it returns.
         """
-        if max_nodes <= 0:
+        if max_nodes is not None and max_nodes <= 0:
             raise MacOSError(
                 "AX fallback max_nodes must be positive",
                 code=ErrorCode.BAD_REQUEST,
@@ -3904,8 +3879,8 @@ class MacOS:
                 code=ErrorCode.UNSUPPORTED_OP,
                 details={"search_key": search_key},
             )
-        result_limit = max_nodes if limit < 0 else int(limit)
-        if result_limit <= 0:
+        result_limit = None if limit < 0 else int(limit)
+        if result_limit == 0:
             return SearchMatches(complete=False, visited=0)
 
         needle = text.casefold() if text is not None else None
@@ -3924,8 +3899,7 @@ class MacOS:
         try:
             snapshot = self._snapshot_tree(
                 root,
-                # Chromium trees run deeper than native ones: Slack's reaches 28.
-                max_depth=1 if immediate_descendants_only else 50,
+                max_depth=1 if immediate_descendants_only else None,
                 max_nodes=max_nodes,
                 include_menu_bar=True,
                 attributes=traversal_attributes,
@@ -3964,7 +3938,7 @@ class MacOS:
                 text_matches = needle is not None and value not in (None, "") and needle in str(value).casefold()
             if not text_matches:
                 continue
-            if len(matches) >= result_limit:
+            if result_limit is not None and len(matches) >= result_limit:
                 cut = True
                 break
             element = walked[int(node["element_index"])]
@@ -4085,17 +4059,17 @@ class MacOS:
         identifier: str | None = None,
         description: str | None = None,
         visible_only: bool = True,
-        limit: int = 20,
+        limit: int | None = None,
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _AX_SAFE_ATTRIBUTES,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
     ) -> SearchMatches:
         """Search selected running AX trees without activation.
 
         The result is ``complete`` only when every app was searched to
-        completion and ``limit`` did not stop the sweep early. A broad
+        completion and a ``limit`` given did not stop the sweep early. A broad
         sweep for what is on screen (`_on_screen_only`, no ``apps``)
         counts an app it cannot search as a gap only while the app has a
         window on screen; what such an app draws outside its windows -- a
@@ -4120,13 +4094,13 @@ class MacOS:
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "direction", "value": direction},
             )
-        if max_nodes <= 0:
+        if max_nodes is not None and max_nodes <= 0:
             raise MacOSError(
                 "AX fallback max_nodes must be positive",
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "max_nodes", "value": max_nodes},
             )
-        if limit <= 0:
+        if limit is not None and limit <= 0:
             raise MacOSError(
                 "Cross-app AX search limit must be positive",
                 code=ErrorCode.BAD_REQUEST,
@@ -4162,7 +4136,7 @@ class MacOS:
                 matches.unanswered += 1
 
         for info in infos:
-            remaining = limit - len(matches)
+            remaining = None if limit is None else limit - len(matches)
             if remaining == 0:
                 # Apps after this one were never searched.
                 matches.complete = False
@@ -4180,7 +4154,7 @@ class MacOS:
                     identifier=identifier,
                     description=description,
                     visible_only=visible_only,
-                    limit=remaining,
+                    limit=-1 if remaining is None else remaining,
                     direction=direction,
                     immediate_descendants_only=immediate_descendants_only,
                     attributes=attributes,
@@ -4226,18 +4200,19 @@ class MacOS:
         identifier: str | None = None,
         description: str | None = None,
         visible_only: bool = True,
-        limit: int = 20,
+        limit: int | None = None,
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _AX_SAFE_ATTRIBUTES,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
     ) -> SearchMatches:
         """Search once under the scope rules `ax_wait` polls with.
 
         ``app`` -- or, with no scope, ``element_index`` or the last app --
         is one `ax_search`. ``all_apps=True`` or ``apps`` is one
         `ax_search_all`, whose matches name their owner under ``"app"``.
+        Unset, ``limit`` and ``max_nodes`` cut nothing.
         """
         exact = _ExactSelector.parse(
             title=title, identifier=identifier, description=description
@@ -4255,7 +4230,7 @@ class MacOS:
                 identifier=identifier,
                 description=description,
                 visible_only=visible_only,
-                limit=limit,
+                limit=-1 if limit is None else limit,
                 direction=direction,
                 immediate_descendants_only=immediate_descendants_only,
                 attributes=attributes,
@@ -4315,16 +4290,16 @@ class MacOS:
         matches: SearchMatches,
         *,
         text: str | None,
-        limit: int,
+        limit: int | None,
         strict: bool,
         actionable: bool,
     ) -> dict[str, JSONValue] | None:
         """The one match a tie of several settles on, when the search
         shows no other can be.
 
-        Only a search that stopped short of ``limit`` (an unread match
-        could tie too) and, under an exact selector (``strict``), a
-        complete one can settle a tie. ``text`` is a substring search, so
+        Only a search no ``limit`` stopped (an unread match could tie
+        too) and, under an exact selector (``strict``), a complete one
+        can settle a tie. ``text`` is a substring search, so
         "Allow" also finds "Don't Allow": the one title or description
         equal to ``text`` -- whole and case-sensitive, like ``title=`` --
         wins first. For an action (``actionable``), the one enabled match
@@ -4334,7 +4309,7 @@ class MacOS:
         so a disabled "Allow" is never traded for an enabled "Don't
         Allow". Anything else stays ambiguous.
         """
-        if len(matches) >= limit or (strict and not matches.complete):
+        if (limit is not None and len(matches) >= limit) or (strict and not matches.complete):
             return None
         candidates = list(matches)
         if text:
@@ -4368,7 +4343,7 @@ class MacOS:
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _AX_SAFE_ATTRIBUTES,
         include_actions: bool = False,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         enhance: bool = True,
         timeout: float = 5.0,
         interval: float = 0.1,
@@ -4418,10 +4393,10 @@ class MacOS:
         from ._ax_changes import AppChanges
 
         # Text is a substring search, so a wait for "Allow" also finds
-        # "Don't Allow": reading up to _AX_LABEL_SEARCH_LIMIT matches lets
-        # `_settle_tie` settle that tie from this one search. Without
-        # text, a second match already proves ambiguity.
-        limit = _AX_LABEL_SEARCH_LIMIT if text else 2
+        # "Don't Allow": reading every match lets `_settle_tie` settle
+        # that tie from this one search. Without text, a second match
+        # already proves ambiguity.
+        limit = None if text else 2
         deadline = time.monotonic() + timeout
         polls = 0
         with AppChanges(interval) as changes:
@@ -4454,7 +4429,7 @@ class MacOS:
                             identifier=identifier,
                             description=description,
                             visible_only=visible_only,
-                            limit=limit,
+                            limit=-1 if limit is None else limit,
                             direction=direction,
                             immediate_descendants_only=immediate_descendants_only,
                             attributes=attributes,
@@ -4552,7 +4527,7 @@ class MacOS:
         identifier: str | None,
         description: str | None,
         visible_only: bool,
-        max_nodes: int,
+        max_nodes: int | None,
         enhance: bool,
     ) -> tuple[str, dict[str, JSONValue]]:
         """What a wait in one app that found nothing could see instead, for
@@ -4574,14 +4549,13 @@ class MacOS:
             identifier: str | None = None,
             description: str | None = None,
             visible_only: bool,
-            limit: int,
             attributes: tuple[str, ...],
         ) -> SearchMatches:
             try:
                 return self.ax_search(
                     app=app, search_key=search_key, text=text, title=title,
                     identifier=identifier, description=description,
-                    visible_only=visible_only, limit=limit, attributes=attributes,
+                    visible_only=visible_only, attributes=attributes,
                     include_actions=False, max_nodes=max_nodes,
                     enhance=enhance, reset_elements=False,
                 )
@@ -4592,8 +4566,7 @@ class MacOS:
         if sought and (visible_only or search_key != "AXAnyTypeSearchKey"):
             wider = search(
                 text=text, title=title, identifier=identifier, description=description,
-                visible_only=False, limit=_WAIT_CLUE_MATCHES,
-                attributes=("AXRole", "AXTitle", "AXDescription", "AXFrame"),
+                visible_only=False, attributes=("AXRole", "AXTitle", "AXDescription", "AXFrame"),
             )
             if wider:
                 clues["elsewhere"] = [
@@ -4617,17 +4590,15 @@ class MacOS:
                 ("AXAnyTypeSearchKey", ("AXRole", "AXTitle", "AXDescription")),
                 ("AXStaticTextSearchKey", ("AXRole", "AXValue")),
             ):
-                for match in search(
-                    search_key=key, visible_only=True, limit=_WAIT_CLUE_LABELS, attributes=attributes
-                ):
+                for match in search(search_key=key, visible_only=True, attributes=attributes):
                     for field in ("title", "description", "value"):
                         label = match.get(field)
                         if isinstance(label, str) and label.strip():
-                            labels.setdefault(label.strip()[:80], str(match.get("role")))
+                            labels.setdefault(label.strip(), str(match.get("role")))
             folded = {label.casefold(): label for label in labels}
             nearest = [
                 folded[label]
-                for label in difflib.get_close_matches(sought.casefold(), folded, n=5, cutoff=0.5)
+                for label in difflib.get_close_matches(sought.casefold(), folded, n=max(len(folded), 1), cutoff=0.5)
             ]
             if nearest:
                 clues["nearest"] = [{"role": labels[label], "label": label} for label in nearest]
@@ -4651,7 +4622,7 @@ class MacOS:
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _AX_SAFE_ATTRIBUTES,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         enhance: bool = True,
         timeout: float = 5.0,
         interval: float = 0.1,
@@ -4777,7 +4748,7 @@ class MacOS:
         direction: str = "next",
         immediate_descendants_only: bool = False,
         attributes: Iterable[str] = _AX_SAFE_ATTRIBUTES,
-        max_nodes: int = 5000,
+        max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
         _deadline: _Deadline | None = None,
@@ -5119,10 +5090,11 @@ class MacOS:
         return read_index(self, app, refresh=refresh).to_json()
 
     def menu_search(
-        self, text: str, *, app: str | int, limit: int = 10, refresh: bool = False
+        self, text: str, *, app: str | int, limit: int | None = None, refresh: bool = False
     ) -> list[dict[str, JSONValue]]:
-        """The ``limit`` items of ``app``'s menus that best match ``text``,
-        from `menu_index`: an exact title or path first, then a title
+        """Every item of ``app``'s menus that matches ``text``, or the best
+        ``limit`` when given, from `menu_index`, best first: an exact title
+        or path first, then a title
         ``text`` starts, then one holding all its words, then a path that
         does. Each is found again in the menu bar now and carries its
         ``enabled`` from there; a cached index that finds nothing, or an
@@ -5183,8 +5155,8 @@ class MacOS:
         pid = int(info["pid"])
         snapshot = self._snapshot_tree(
             self._application_element(pid, enhance=False),
-            max_depth=_INSPECT_MAX_DEPTH,
-            max_nodes=_INSPECT_MAX_NODES,
+            max_depth=None,
+            max_nodes=None,
             include_menu_bar=False,
             extra_attributes=("AXStackingIdentifier",),
             include_settable=False,
@@ -5780,14 +5752,15 @@ class MacOS:
         """Scroll element ``node`` into view -- by its own
         AXScrollToVisible when it has one, then by scrolling ``area``,
         its scroll area, toward it until its center is inside -- and
-        return its frame once it is; None when it never got there."""
+        return its frame once it is; None when it has no scroll area, a
+        scroll stopped moving it, or the deadline passed first."""
         if "AXScrollToVisible" in self._actions(self._element(node)):
             self.perform_action(node, "AXScrollToVisible")
         view = area if area is not None else self._remember_element(
             self._copy_attribute(self._element(node), "AXWindow")
         )
         frame = self.get(node, "AXFrame")
-        for _ in range(_REVEAL_SCROLLS):
+        while True:
             bounds = self.get(view, "AXFrame")
             center = (frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2)
             middle = (bounds["x"] + bounds["width"] / 2, bounds["y"] + bounds["height"] / 2)
@@ -5807,7 +5780,6 @@ class MacOS:
             if moved == frame:
                 return None
             frame = moved
-        return None
 
     def capture_screenshot(
         self,
@@ -6575,7 +6547,7 @@ class MacOS:
         try:
             snapshot = self._snapshot_tree(
                 self._application_element(pid, enhance=False),
-                max_depth=25, max_nodes=2000, include_menu_bar=False,
+                max_depth=None, max_nodes=None, include_menu_bar=False,
                 attributes=_AX_LOOK_ATTRIBUTES, include_actions=False,
                 include_settable=False, skip_closed_menus=True,
             )
@@ -7328,7 +7300,7 @@ class MacOS:
         return app
 
     def launch(
-        self, app: str, *, timeout: float = 15.0, window: bool = True
+        self, app: str, *, timeout: float = _LAUNCH_SECONDS, window: bool = True
     ) -> dict[str, JSONValue]:
         """Start ``app`` without bringing it forward; return once it shows a window.
 
@@ -7419,7 +7391,7 @@ class MacOS:
         }
 
     def relaunch(
-        self, app: str | int, *, timeout: float = 15.0, window: bool = True
+        self, app: str | int, *, timeout: float = _LAUNCH_SECONDS, window: bool = True
     ) -> dict[str, JSONValue]:
         """Quit ``app`` and start the same bundle again, or start it if closed.
 
@@ -7618,11 +7590,12 @@ class MacOS:
             )
         return int(self._launch_services(bundle, timeout=timeout, documents=documents).processIdentifier())
 
-    def _script_through_door(self, source: str, *, timeout: float) -> None:
+    def _script_through_door(self, source: str, *, timeout: float | None) -> None:
         """Before ``source`` runs on a Mac that keeps the agents' screen,
         start each app it addresses that is not running through
         agent-display (`_open_application`), where AppleScript would start
-        it on the person's screen; refuse a script that brings forward an
+        it on the person's screen, within the script's ``timeout`` or, with
+        none, `_LAUNCH_SECONDS`; refuse a script that brings forward an
         app agents do not own, or starts an app with a shell ``open``."""
         if not _door():
             return
@@ -7651,7 +7624,10 @@ class MacOS:
                     self._require_agents_app(int(app.processIdentifier()), "bringing it forward")
         for url, app in zip(targets, running, strict=True):
             if app is None:
-                self._open_application(url, timeout=timeout, window=_has_windows(Path(str(url.path()))))
+                self._open_application(
+                    url, timeout=_LAUNCH_SECONDS if timeout is None else timeout,
+                    window=_has_windows(Path(str(url.path()))),
+                )
 
     @staticmethod
     def _general_pasteboard() -> Board:
@@ -8338,11 +8314,11 @@ class MacOS:
     # --- Apple Events escape hatch --------------------------------------
 
     def script(
-        self, source: str, *, language: str = "AppleScript", timeout: float = 15.0
+        self, source: str, *, language: str = "AppleScript", timeout: float | None = None
     ) -> str:
-        """Run ``source`` with osascript and return what it printed; stop it
-        after ``timeout`` seconds, since a script that waits on an app's
-        dialog or a permission prompt never returns on its own."""
+        """Run ``source`` with osascript and return what it printed. It runs
+        until it ends; pass ``timeout`` to stop one that may wait on an
+        app's dialog or a permission prompt."""
         self._script_through_door(source, timeout=timeout)
         self._pictures_acted()
         try:

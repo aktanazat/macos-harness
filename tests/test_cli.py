@@ -419,7 +419,13 @@ class _FakeMac:
 
     def get_app_state(self, app: object, **budget: object) -> dict[str, object]:
         _FakeMac.asked = {"app": app, **budget}
-        return {"nodes": [], "coverage": {"complete": False, "node_cut": True}}
+        cut = budget["max_nodes"] is not None
+        return {"nodes": [], "coverage": {"complete": not cut, "node_cut": cut}}
+
+    def menu_search(
+        self, text: str, *, app: object, limit: int | None, refresh: bool
+    ) -> list[dict[str, object]]:
+        return [{"path": f"Window > {text} {index}"} for index in range(12)][:limit]
 
 
 @pytest.fixture
@@ -451,14 +457,64 @@ def test_apps_with_no_match_says_so(fake_mac, capsys: pytest.CaptureFixture[str]
     assert "contains 'Xcode'" in err
 
 
-def test_state_reads_a_small_tree_and_says_where_it_stopped(
-    fake_mac, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """`state` printed 48,550 characters by default; agents chose 100-420 nodes."""
+def test_state_reads_the_whole_tree_unless_bounded(fake_mac, capsys: pytest.CaptureFixture[str]) -> None:
+    """`state` stopped at 400 nodes and depth 25 by default; a bound given
+    still cuts it, and says where."""
     assert cli.main(["state", "Finder"]) == 0
+    assert (_FakeMac.asked["max_nodes"], _FakeMac.asked["max_depth"]) == (None, None)
+    assert capsys.readouterr().err == ""
 
-    assert _FakeMac.asked["max_nodes"] == 400
-    assert "--max-nodes 400" in capsys.readouterr().err
+    assert cli.main(["state", "Finder", "--max-nodes", "5"]) == 0
+    assert "--max-nodes 5" in capsys.readouterr().err
+
+
+def test_menus_prints_every_match_by_default(fake_mac, capsys: pytest.CaptureFixture[str]) -> None:
+    """`menus APP TEXT` printed the ten best matches."""
+    assert cli.main(["menus", "Finder", "Untitled"]) == 0
+
+    assert len(capsys.readouterr().out.splitlines()) == 12
+
+
+class _FakeData:
+    """`AppData` as the `files` and `shortcuts` commands use it: 1,500
+    indexed files, and a shortcut that runs past any timeout given it."""
+
+    def find_files(self, query: object = None, *, limit: int | None, **terms: object) -> dict[str, object]:
+        paths = [f"/Users/demo/report-{index}.pdf" for index in range(1_500)]
+        return {"query": "", "paths": paths[:limit], "total": len(paths), "seconds": 0.0}
+
+    def run_shortcut(self, name: str, *, timeout: float | None, **options: object) -> dict[str, object]:
+        if timeout is not None:
+            raise cli.MacOSError(f"Shortcut {name!r} was still running", code="timeout")
+        return {"name": name, "exit_status": 0}
+
+
+def test_files_prints_every_match_by_default(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """`files` printed 1,000 paths and asked for a larger --limit."""
+    monkeypatch.setattr("macos_harness.data.AppData", _FakeData)
+
+    assert cli.main(["files", "--name", "report"]) == 0
+
+    out, err = capsys.readouterr()
+    assert (len(out.splitlines()), err) == (1_500, "")
+
+
+def test_shortcuts_runs_a_shortcut_until_it_ends(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """`shortcuts NAME` stopped the shortcut at 60 s."""
+    monkeypatch.setattr("macos_harness.data.AppData", _FakeData)
+
+    assert cli.main(["shortcuts", "Export Everything"]) == 0
+
+    assert json.loads(capsys.readouterr().out)["exit_status"] == 0
+
+
+def test_stdin_unknown_name_lists_every_near_call() -> None:
+    """The error listed the three nearest calls, though more were as near."""
+    lines = _stdin_stderr_lines('mac.ax.wait_for("Save")\n')
+    listed = lines.index("Nearest calls:")
+
+    called = {line.strip().split("(")[0] for line in lines[listed + 1 :]}
+    assert called == {"mac.ax.wait", "mac.wait_for_window", "mac.ax.wait_gone", "mac.data.wait_file", "mac.ax_wait_gone"}
 
 
 def test_run_traceback_names_the_saved_file_and_line(tmp_path: Path) -> None:

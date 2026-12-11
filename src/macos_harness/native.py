@@ -63,10 +63,11 @@ _RECV_CHUNK = 65536
 #: spawned agent process itself takes to come up, not just network I/O.
 _DEFAULT_CONNECT_TIMEOUT = 10.0
 
-#: Default timeout for every request made *after* a successful handshake.
-#: The agent is already known to be up and answering by then, so this can
-#: stay tight without being mistaken for slow process startup.
-_DEFAULT_REQUEST_TIMEOUT = 5.0
+#: Default timeout for every request made *after* a successful handshake:
+#: none. The agent is known to be up and answering by then, so a request
+#: waits as long as its work takes; the agent exiting closes the socket,
+#: which ends the wait.
+_DEFAULT_REQUEST_TIMEOUT: float | None = None
 
 
 class NativeProtocolError(MacOSError):
@@ -261,9 +262,10 @@ class NativeClient:
     and refuses to proceed if the agent's protocol major version does
     not match ``PROTOCOL_VERSION`` or its pid does not match
     ``expected_pid``. The handshake itself runs with ``connect_timeout``;
-    every request afterward uses the tighter ``request_timeout`` instead
-    — the agent is already known to be up by then, so a slow *response*
-    is no longer indistinguishable from a slow *process start*.
+    every request afterward waits as long as ``request_timeout`` allows,
+    by default as long as its work takes -- the agent is already known to
+    be up by then, so a slow *response* is no longer indistinguishable
+    from a slow *process start*.
 
     ``expected_pid`` binds the handshake to one exact agent process: the
     ping's ``pid`` field must equal it exactly (as a real, non-boolean
@@ -288,7 +290,7 @@ class NativeClient:
         *,
         sock: socket.socket,
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
-        request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
+        request_timeout: float | None = _DEFAULT_REQUEST_TIMEOUT,
         expected_pid: int,
     ) -> None:
         self._preconnected: socket.socket | None = sock

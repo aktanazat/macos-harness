@@ -516,6 +516,41 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Nothing the harness reads, runs or waits on stops at a size or time
+  the caller did not set. Unset, these now cut nothing: `ax.query` and
+  `query_all` (20 matches, 5,000 nodes), `max_nodes` on `ax.wait`,
+  `wait_gone`, `press` and `do.press` (5,000), the matches a text wait
+  reads to settle a tie (20), the fallback walk (depth 50), `state`
+  (2,000 nodes, depth 50), `get_app_state` (5,000 nodes, depth 25),
+  `inspect` (300 nodes, depth 12, and 5,000/25 even when asked for
+  more), `notifications` and `wait_change(by="ax")` (5,000/25 and
+  2,000/25), `menu_search` (10), `logs` (200 rows, 1 MiB, 5 s, and
+  messages cut at 4,000 characters), `crashes` (3 reports, 128 files,
+  8 MiB in all, 2 MiB a report, 10 frames), `sample` (5 s, 1 MiB, one to
+  five seconds long, 160 lines of 1,000 characters), `data.find_files`
+  (1,000 paths, 10 s), `data.run_shortcut` (60 s), `data.shortcuts` and
+  `read_defaults` (30 s), `mac.script` (15 s), `do.run` (5 s, its source,
+  argument and captured-output size caps), `do.type` (refused past 4,096
+  characters), `do.history` and `timeline` (the latest 256),
+  `route.record` and `run` (30 s), `route.watch` (300 s, 64 steps,
+  4,096 characters a typing step, 16 characters a key, a control six
+  levels above a click, menus 16 deep), routes (64 steps, 1 MiB), raw
+  input waiting out another run's input to the same app (60 s), each
+  native-agent request (5 s), `do.reveal` (6 scrolls), the display list
+  (32 displays), and the CLI's `state` (400 nodes, depth 25), `menus`
+  (10), `files` (1,000) and `shortcuts` (60 s). Errors and clues name every item they
+  found; labels, values, log text and build output print whole; `state`
+  keeps its ids and looks for every window; the receipt log no longer
+  rotates at 5 MiB. A limit passed still applies, and a result it cut
+  says so (`complete`, `truncated`, `coverage`). Fields only a removed
+  cap could set are gone: `inspect`'s `capped`, a crash row's
+  `frames_truncated`, a log row's `message_truncated`, and `do.run`
+  output's `truncated`. Condition waits keep their defaults (`timeout`
+  on `wait`, `press`, `expect` and the `do` verbs): they decide when "not
+  there" is the answer. The native agent still caps a search at 5,000
+  nodes and a label tie at 20 matches; a cut search says so through
+  `complete`.
+
 - A `mac.do` input given a `postcondition` takes no picture of its window
   before it: the receipt already proves the effect. On Calculator in a VM
   a checked `do.press` went from 171-291 ms to 88-169 ms (median of 10-20),

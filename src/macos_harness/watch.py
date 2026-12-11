@@ -30,7 +30,7 @@ import objc
 
 from .errors import AccessibilityPermissionError, ErrorCode, MacOSError
 from .macos import _KEYCODES, _SECURE_SUBROLE, MacOS, _secure_input_holder
-from .ops import _MAX_TYPE_CHARS, _Deadline
+from .ops import _Deadline
 from .receipts import (
     Equals,
     ErrorPayload,
@@ -69,8 +69,6 @@ _SAMPLE_S = 0.01
 # operations' own default wait covers an app still drawing either.
 _CHECK_S = 5.0
 _CLICK_SLOP = 4.0
-_CLIMB = 6
-_MAX_STEPS = 64
 _STOP_KEY = _KEYCODES["."]
 _STOP_FLAGS = AS.kCGEventFlagMaskControl | AS.kCGEventFlagMaskAlternate | AS.kCGEventFlagMaskCommand
 _MODIFIERS = (
@@ -191,6 +189,18 @@ def _pid(element: _Element) -> int | None:
 def _point(event: _Event) -> tuple[float, float]:
     location = AS.CGEventGetLocation(event)
     return float(location.x), float(location.y)
+
+
+def _event_text(event: _Event) -> str:
+    """All the text a key event carries. The read fills only the buffer it
+    is given and says how much it filled, so a full one is read again at
+    twice the size."""
+    size = 16
+    while True:
+        length, chars = AS.CGEventKeyboardGetUnicodeString(event, size, None, None)
+        if length < size:
+            return str(chars[:length]) if chars else ""
+        size *= 2
 
 
 def _focused(target: _Locator) -> Equals:
@@ -367,9 +377,6 @@ class _Watcher:
 
     def _act(self, verb: _Verb, *, target: _Locator | None = None, text: str = "",
              anchor: _Locator | None) -> None:
-        if len(self.seen) >= _MAX_STEPS:
-            self._fail(f"a route holds at most {_MAX_STEPS} steps")
-            return
         if self.seen and self.seen[-1].after is None:
             last = self.seen[-1]
             if anchor is not None:
@@ -531,8 +538,7 @@ class _Watcher:
                     self._field = None
                 return
             if keycode not in _EDIT_KEYS:
-                length, chars = AS.CGEventKeyboardGetUnicodeString(event, 16, None, None)
-                text = str(chars[:length]) if chars else ""
+                text = _event_text(event)
                 # A key with Option set whose text is still the key's own
                 # letter types that letter in some apps and an accent in others.
                 if (not text or ("alt" in held and text.lower() == _KEY_NAMES.get(keycode))
@@ -601,8 +607,7 @@ class _Watcher:
         return focused == self._field
 
     def _type(self, text: str, focused: _Element, typing: _Seen | None) -> None:
-        if (typing is not None and self._field == focused
-                and len(typing.text) + len(text) <= _MAX_TYPE_CHARS):
+        if typing is not None and self._field == focused:
             typing.text += text
             return
         target = self._locate(focused)
@@ -698,7 +703,7 @@ class _Watcher:
         return element
 
     def _control(self, element: _Element) -> tuple[_Kind, _Element] | None:
-        for _ in range(_CLIMB):
+        while True:
             values = MacOS._copy_attributes(element, ("AXRole", "AXParent", "AXEnabled", "AXChildren"))
             role = values.get("AXRole")
             if role == "AXMenuItem" and values.get("AXEnabled") is not False and not values.get("AXChildren"):
@@ -719,14 +724,13 @@ class _Watcher:
             element = values.get("AXParent")
             if element is None:
                 return None
-        return None
 
     def _menu_trail(self, item: _Element) -> tuple[list[str | None], str | None]:
         """The titles from ``item`` up through its menus, and the role of
         what holds the outermost menu: "AXMenuBar" for the app's menu bar."""
         titles: list[str | None] = []
         element = item
-        for _ in range(16):
+        while True:
             values = MacOS._copy_attributes(element, ("AXRole", "AXTitle", "AXParent"))
             role = values.get("AXRole")
             if role in ("AXMenuItem", "AXMenuBarItem"):
@@ -737,7 +741,6 @@ class _Watcher:
             element = values.get("AXParent")
             if element is None:
                 return titles, None
-        return titles, None
 
     def _secure(self, element: _Element) -> bool:
         return MacOS._copy_attribute(element, "AXSubrole") == _SECURE_SUBROLE
@@ -850,7 +853,7 @@ class RouteWatch:
 
 
 def watch(routes: Routes, name: str, *, app: str, entry: Postcondition, goal: Postcondition,
-          timeout: float) -> RouteWatch:
+          timeout: float | None) -> RouteWatch:
     ops = routes._host.do
     ops._check_owner()
     routes._path(name, app)

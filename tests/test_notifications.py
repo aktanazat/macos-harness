@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from test_macos import _bounded_tree
 
 import macos_harness.macos as macos_module
 from macos_harness.errors import ErrorCode, MacOSError
@@ -261,3 +262,34 @@ def test_notifications_raise_when_notification_center_did_not_read_in_full(
 
     assert raised.value.code == ErrorCode.AX_ERROR
     assert {key: raised.value.details[key] for key in cut} == cut
+
+
+@pytest.mark.parametrize(("groups", "rows"), [(30, 0), (0, 5_100)], ids=["deeper-than-25", "past-5000-nodes"])
+def test_notifications_reads_notification_center_however_deep_or_large(
+    monkeypatch: pytest.MonkeyPatch, groups: int, rows: int,
+) -> None:
+    """Notification Center was read to depth 25 and 5,000 nodes, so a
+    banner past either failed the read as cut short."""
+    mac = MacOS()
+    root = object()
+    nest = [object() for _ in range(groups)]
+    texts = [object() for _ in range(rows)]
+    banner = object()
+    parents = [root, *nest]
+    children: dict[object, list[object]] = {parent: [child] for parent, child in zip(parents, nest)}
+    children[parents[-1]] = [*texts, banner]
+    data = {
+        root: {"AXRole": "AXApplication"},
+        **{group: {"AXRole": "AXGroup"} for group in nest},
+        **{text: {"AXRole": "AXStaticText", "AXValue": "earlier"} for text in texts},
+        banner: {
+            "AXRole": "AXGroup", "AXSubrole": "AXNotificationCenterBanner",
+            "AXDescription": "Script Editor, Build done",
+        },
+    }
+    _bounded_tree(monkeypatch, mac, root, children, data)
+    monkeypatch.setattr(mac, "_resolve_app", lambda query: (None, {"name": "Notification Center", "pid": _CENTER}))
+
+    notes = mac.notifications()
+
+    assert len(notes) == 1

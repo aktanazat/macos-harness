@@ -145,7 +145,7 @@ def _point_at_nearest(exc: AttributeError, namespace: Mapping[str, object]) -> N
     )
     nearest = [
         _call_text(label, surfaces[label], name)
-        for score, _elsewhere, label, name in ranked[:3]
+        for score, _elsewhere, label, name in ranked
         if -score >= 0.6
     ]
     if nearest:
@@ -381,8 +381,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     state.add_argument("app", type=_app_query)
     state.add_argument("--screenshot", action="store_true")
-    state.add_argument("--max-depth", type=int, default=25)
-    state.add_argument("--max-nodes", type=int, default=400)
+    state.add_argument("--max-depth", type=int, help="stop the walk this deep; unset reads the whole tree")
+    state.add_argument("--max-nodes", type=int, help="stop the walk at this many nodes; unset reads them all")
     state.add_argument("--include-menu-bar", action="store_true")
     sdef = subparsers.add_parser(
         "sdef", parents=[errors],
@@ -395,7 +395,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     menus.add_argument("app", type=_app_query, help="a running app's name, bundle ID, or pid")
     menus.add_argument("text", nargs="?", help="only the best matches for this text")
-    menus.add_argument("--limit", type=int, default=10, help="how many matches TEXT returns")
+    menus.add_argument("--limit", type=int, help="how many matches TEXT returns; unset, every match")
     menus.add_argument(
         "--refresh", action="store_true", help="read the menus again instead of the cached index"
     )
@@ -422,7 +422,7 @@ def _build_parser() -> argparse.ArgumentParser:
     files.add_argument("--kind", help="a content type, such as com.adobe.pdf or public.image")
     files.add_argument("--content", help="a word in the file's text")
     files.add_argument("--onlyin", action="append", help="search only this folder; repeat for more")
-    files.add_argument("--limit", type=int, default=1000)
+    files.add_argument("--limit", type=int, help="list at most this many paths; unset, every match")
     file_info = subparsers.add_parser(
         "file-info", parents=[errors], help="print one file's Spotlight metadata as JSON"
     )
@@ -435,7 +435,7 @@ def _build_parser() -> argparse.ArgumentParser:
     shortcuts.add_argument("--input", action="append", help="an input file; repeat for more")
     shortcuts.add_argument("--output", help="write the shortcut's result here")
     shortcuts.add_argument("--output-type", help="the result's content type")
-    shortcuts.add_argument("--timeout", type=float, default=60.0)
+    shortcuts.add_argument("--timeout", type=float, help="stop the shortcut after this many seconds")
     subparsers.add_parser(
         "spare",
         help="as this shell's coprocess, keep a loaded process ready for its next step",
@@ -612,10 +612,17 @@ def main(argv: list[str] | None = None) -> int:
                     include_menu_bar=args.include_menu_bar,
                 )
             print(json.dumps(state, indent=2, ensure_ascii=False))
-            if not state["coverage"]["complete"]:
+            coverage = state["coverage"]
+            if not coverage["complete"]:
+                given = " or ".join(
+                    f"--{flag} {value}"
+                    for flag, value in (("max-nodes", args.max_nodes), ("max-depth", args.max_depth))
+                    if value is not None
+                )
                 print(
-                    f"macos-harness: the tree stopped at --max-nodes {args.max_nodes} or "
-                    f"--max-depth {args.max_depth}; raise them to read further",
+                    f"macos-harness: the tree stopped at {given}; raise it to read further"
+                    if given and (coverage.get("node_cut") or coverage.get("depth_cut"))
+                    else "macos-harness: part of the tree did not answer, so it is incomplete",
                     file=sys.stderr,
                 )
             result = 0

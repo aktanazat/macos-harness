@@ -1949,14 +1949,6 @@ def test_ax_press_takes_the_one_exact_label_among_substring_matches(field) -> No
             id="no-exact-label",
         ),
         pytest.param(
-            lambda *, limit, **kwargs: _found(
-                _dialog_button(0, "title", "Allow"),
-                *(_dialog_button(index, "title", f"Don't Allow {index}") for index in range(1, limit)),
-            ),
-            {},
-            id="search-filled-its-limit",
-        ),
-        pytest.param(
             lambda **kwargs: _found(
                 _dialog_button(1, "title", "Allow"),
                 _dialog_button(2, "title", "Don't Allow"),
@@ -1968,9 +1960,8 @@ def test_ax_press_takes_the_one_exact_label_among_substring_matches(field) -> No
     ),
 )
 def test_ax_press_stays_ambiguous_unless_one_exact_label_is_proven(sweep, selectors) -> None:
-    """Two exact labels, none, a search that filled its limit (an unread
-    match could be a second "Allow"), or an exact selector's incomplete
-    search leave the tie unsettled, and nothing is pressed."""
+    """Two exact labels, none, or an exact selector's incomplete search
+    leave the tie unsettled, and nothing is pressed."""
     mac = _ScriptedAX(sweep=sweep)
 
     with pytest.raises(MacOSError, match=r"AX wait found \d+ matches") as caught:
@@ -3852,7 +3843,8 @@ def test_see_names_the_call_that_opens_a_window_for_a_running_app_with_none(
 
 def test_a_script_that_never_returns_is_stopped_naming_the_app_it_addressed(monkeypatch) -> None:
     """A script waiting on a dialog or a permission prompt hung the whole
-    step until the agent's own timeout killed it."""
+    step until the agent's own timeout killed it; a timeout given stops
+    it and says where to look."""
 
     def hang(command, **options):
         raise subprocess.TimeoutExpired(command, options["timeout"])
@@ -3860,7 +3852,7 @@ def test_a_script_that_never_returns_is_stopped_naming_the_app_it_addressed(monk
     monkeypatch.setattr(macos_module.subprocess, "run", hang)
 
     with pytest.raises(MacOSError) as caught:
-        MacOS().script('tell application "Sona" to activate')
+        MacOS().script('tell application "Sona" to activate', timeout=15)
 
     assert caught.value.code == ErrorCode.TIMEOUT
     assert "within 15s" in str(caught.value)
@@ -4327,3 +4319,317 @@ def test_waking_an_app_marks_it_for_the_companion_before_continuing_it(tmp_path)
     finally:
         app.kill()
         app.wait()
+
+
+def _deep_and_wide(depth: int, rows: int) -> tuple[object, dict, dict]:
+    """A window ``depth`` groups deep over ``rows`` static texts, each
+    reading "Track N", for `_bounded_tree`."""
+    root = object()
+    groups = [object() for _ in range(depth)]
+    tracks = [object() for _ in range(rows)]
+    parents = [root, *groups]
+    children: dict[object, list[object]] = {parent: [child] for parent, child in zip(parents, groups)}
+    children[parents[-1]] = tracks
+    data = {
+        root: {"AXRole": "AXWindow"},
+        **{group: {"AXRole": "AXGroup"} for group in groups},
+        **{track: {"AXRole": "AXStaticText", "AXValue": f"Track {index}"} for index, track in enumerate(tracks)},
+    }
+    return root, children, data
+
+
+@pytest.mark.parametrize(
+    ("depth", "rows", "bounds"),
+    [
+        pytest.param(0, 25, {}, id="matches-past-20"),
+        pytest.param(0, 5_100, {"limit": 10_000}, id="nodes-past-5000"),
+        pytest.param(60, 1, {}, id="deeper-than-50"),
+    ],
+)
+def test_ax_query_reads_every_match_and_node_unless_bounded(monkeypatch, depth, rows, bounds) -> None:
+    """A query stopped at 20 matches and 5,000 nodes, and its walk at
+    depth 50, though nobody asked; unset, nothing cuts it."""
+    mac = MacOS()
+    root, children, data = _deep_and_wide(depth, rows)
+    _bounded_tree(monkeypatch, mac, root, children, data)
+
+    found = mac.ax.query("Track", app="Spotify", include_actions=False, **bounds)
+
+    assert len(found) == rows
+    assert found.complete is True
+
+
+def test_an_exact_selector_judges_every_candidate_the_app_finds(monkeypatch) -> None:
+    """With an exact selector the app was asked for at most 5,000
+    candidates, so a window holding more read as incomplete."""
+    mac = MacOS()
+    root, window = object(), object()
+    rows = [object() for _ in range(5_100)]
+    children = {root: [window], window: rows}
+    data = {
+        root: {"AXRole": "AXApplication"},
+        window: {"AXRole": "AXWindow"},
+        **{row: {"AXRole": "AXButton", "AXTitle": "Row"} for row in rows},
+    }
+    _bounded_tree(monkeypatch, mac, root, children, data)
+    _app_search(monkeypatch, children, data)
+
+    found = mac.ax.query(title="Row", app="Demo", limit=10_000, include_actions=False)
+
+    assert len(found) == 5_100
+    assert found.complete is True
+
+
+def test_a_sweep_returns_every_match_across_apps_by_default() -> None:
+    """A cross-app search stopped at 20 matches in all."""
+
+    def search(*, app_pid, limit, **kwargs):
+        buttons = [{"element_index": app_pid * 100 + index, "role": "AXButton", "title": "Allow"} for index in range(10)]
+        return _found(*(buttons if limit < 0 else buttons[:limit]))
+
+    mac = _ScriptedAX(apps={"Finder": 1, "Mail": 2, "Notes": 3}, search=search)
+
+    found = mac.ax.query_all("Allow")
+
+    assert len(found) == 30
+    assert found.complete is True
+
+
+def test_a_text_press_reads_every_match_to_settle_a_tie() -> None:
+    """A text search read 20 matches, so with more on screen the one exact
+    "Allow" stayed ambiguous: an unread match could have been another."""
+    buttons = [
+        _dialog_button(0, "title", "Allow"),
+        *(_dialog_button(index, "title", f"Don't Allow {index}") for index in range(1, 25)),
+    ]
+    mac = _ScriptedAX(sweep=lambda *, limit, **kwargs: _found(*buttons[:limit]))
+
+    match = mac.ax.press("Allow", role="button", all_apps=True)
+
+    assert match["title"] == "Allow"
+    assert mac.pressed == [(0, "AXPress")]
+
+
+def test_an_unknown_role_names_every_close_role() -> None:
+    """An unknown role suggested at most three roles."""
+    mac = MacOS()
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.query_all("Save", role="butto")
+
+    suggested = str(caught.value).split("did you mean ", 1)[1].split("?", 1)[0]
+    assert suggested.split(", ") == ["AXButton", "AXMenuButton", "AXRadioButton", "AXPopUpButton"]
+
+
+def test_a_script_runs_until_it_ends_without_a_timeout(monkeypatch) -> None:
+    """`script` stopped every script at 15 s unless the caller passed a
+    longer timeout; this one outlasts any timeout it is given."""
+
+    def run(command, **options):
+        if options["timeout"] is not None:
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        return subprocess.CompletedProcess(command, 0, stdout="done\n", stderr="")
+
+    monkeypatch.setattr(macos_module.subprocess, "run", run)
+
+    assert MacOS().script('tell application "Sona" to activate') == "done"
+
+
+def test_app_state_text_shows_whole_labels_and_actions() -> None:
+    """Labels past 160 characters and actions past 80 were cut in the
+    state's text."""
+    title = "Save " + "x" * 300
+    action = "Name:" + "y" * 100
+
+    text = MacOS._render_tree(
+        [{"element_index": 0, "depth": 0, "role": "AXButton", "title": title, "actions": [action]}]
+    )
+
+    assert text == f'0 AXButton title="{title}" actions={action}'
+
+
+def test_resolve_app_ambiguous_names_every_match(monkeypatch) -> None:
+    """An ambiguous name listed eight of its matches."""
+    mac = MacOS()
+    helpers = [_FakeRunningApp(pid, name="Helper") for pid in range(11, 21)]
+
+    class _FakeWorkspace:
+        @staticmethod
+        def sharedWorkspace() -> type[_FakeWorkspace]:
+            return _FakeWorkspace
+
+        @staticmethod
+        def runningApplications() -> list[_FakeRunningApp]:
+            return helpers
+
+    class _FakeRunningApplication:
+        runningApplicationWithProcessIdentifier_ = staticmethod(lambda pid: None)
+
+    monkeypatch.setattr(macos_module, "NSWorkspace", _FakeWorkspace)
+    monkeypatch.setattr(macos_module, "NSRunningApplication", _FakeRunningApplication)
+    monkeypatch.setattr(mac, "_frontmost_app", lambda: None)
+    monkeypatch.setattr(mac, "windows", lambda app: [])
+
+    with pytest.raises(MacOSError) as caught:
+        mac._resolve_app("Helper")
+
+    assert all(f"({pid}" in str(caught.value) for pid in range(11, 21))
+
+
+def test_ax_element_lists_every_match_of_a_search_result() -> None:
+    """Where one element is expected, a search result listed five of its
+    matches."""
+    mac = MacOS()
+    matches = _found(*({"element_index": index, "role": "AXButton", "title": f"Row {index}"} for index in range(7)))
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.raw(matches)
+
+    assert all(f"'Row {index}'" in str(caught.value) for index in range(7))
+
+
+def _labels_app(monkeypatch, labels: dict[str, bool]) -> MacOS:
+    """An app whose window shows a static text per ``labels`` key, off
+    screen where its value is True, searched as the app's own search does."""
+    mac = MacOS()
+    root, window = object(), object()
+    texts = {object(): (label, offscreen) for label, offscreen in labels.items()}
+    children = {root: [window], window: list(texts)}
+    data = {
+        root: {"AXRole": "AXApplication"},
+        window: {"AXRole": "AXWindow", "AXTitle": "Calendar"},
+        **{
+            text: {"AXRole": "AXStaticText", "AXValue": label, "offscreen": offscreen}
+            for text, (label, offscreen) in texts.items()
+        },
+    }
+    _bounded_tree(monkeypatch, mac, root, children, data)
+    _app_search(monkeypatch, children, data)
+    return mac
+
+
+def test_ax_wait_timeout_names_every_match_off_screen(monkeypatch) -> None:
+    """A timed-out wait named at most five of the matches off screen."""
+    mac = _labels_app(monkeypatch, {f"Planning call {index}": True for index in range(7)})
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.wait("Planning call", app="Demo", timeout=0)
+
+    assert len(caught.value.details["elsewhere"]) == 7
+
+
+def test_ax_wait_timeout_names_every_near_label(monkeypatch) -> None:
+    """A timed-out wait named the five labels nearest its text."""
+    mac = _labels_app(monkeypatch, {f"Upcoming meetings {index}": False for index in range(7)})
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.wait("Upcomng meetings", app="Demo", timeout=0)
+
+    assert len(caught.value.details["nearest"]) == 7
+
+
+def test_ax_wait_timeout_ranks_labels_past_the_first_200(monkeypatch) -> None:
+    """A timed-out wait ranked only the first 200 labels on screen."""
+    mac = _labels_app(monkeypatch, {f"Item {index}": False for index in range(250)} | {"Upcoming meetings": False})
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.wait("Upcomng meetings", app="Demo", timeout=0)
+
+    assert caught.value.details["nearest"] == [{"role": "AXStaticText", "label": "Upcoming meetings"}]
+
+
+def test_ax_wait_timeout_names_a_near_label_whole(monkeypatch) -> None:
+    """A timed-out wait cut each near label at 80 characters."""
+    label = "Upcoming meetings for the planning week, with every team lead and the design review board"
+    mac = _labels_app(monkeypatch, {label: False})
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.wait(label.replace("Upcoming", "Upcomng"), app="Demo", timeout=0)
+
+    assert caught.value.details["nearest"] == [{"role": "AXStaticText", "label": label}]
+
+
+def test_a_timed_out_sweep_names_every_app_it_searched_in_part() -> None:
+    """A timed-out wait named five of the apps it searched in part, then a
+    count of the rest."""
+    apps = [f"App {index}" for index in range(7)]
+
+    def sweep(**kwargs):
+        matches = _found(complete=False)
+        matches.partial.extend(apps)
+        return matches
+
+    mac = _ScriptedAX(sweep=sweep)
+
+    with pytest.raises(MacOSError) as caught:
+        mac.ax.wait("Allow", all_apps=True, timeout=0)
+
+    assert all(app in str(caught.value) for app in apps)
+
+
+def test_type_waits_for_another_runs_input_however_long_it_takes(monkeypatch, hold_app_input) -> None:
+    """Raw input gave up once another run had sent the app input for 60 s.
+    Each clock reading here is 30 s after the last."""
+    mac = MacOS()
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=7)
+    readings = iter(range(0, 10**9, 30))
+    monkeypatch.setattr(macos_module.time, "monotonic", lambda: float(next(readings)))
+    holder = hold_app_input(42)
+    failures: list[MacOSError] = []
+
+    def typing() -> None:
+        try:
+            mac.type("hi", app="Spotify")
+        except MacOSError as exc:
+            failures.append(exc)
+
+    thread = threading.Thread(target=typing)
+    thread.start()
+    thread.join(0.3)
+    sent_while_held = list(posted)
+    assert holder.stdin is not None
+    holder.stdin.close()
+    thread.join(5)
+
+    assert failures == []
+    assert sent_while_held == []
+    assert [event["text"] for event, _ in posted if event["down"]] == ["h", "i"]
+
+
+@pytest.mark.parametrize(
+    ("depth", "rows"),
+    [pytest.param(3_000, 1, id="deeper-than-recursion"), pytest.param(0, 5_100, id="past-5000-nodes")],
+)
+def test_app_state_reads_the_whole_tree_by_default(monkeypatch, depth, rows) -> None:
+    """`get_app_state` stopped at depth 25 and 5,000 nodes unless asked for
+    more; unset, it reads every node at any depth."""
+    root, children, data = _deep_and_wide(depth, rows)
+
+    state = _app_state(monkeypatch, root, children, data)
+
+    assert state["coverage"]["complete"] is True
+    assert len(state["nodes"]) == 1 + depth + rows
+
+
+@pytest.mark.parametrize(
+    ("depth", "rows"),
+    [pytest.param(60, 1, id="deeper-than-50"), pytest.param(0, 2_100, id="past-2000-nodes")],
+)
+def test_state_lists_every_control_by_default(monkeypatch, tmp_path, depth, rows) -> None:
+    """`state` stopped at 2,000 nodes and depth 50 and called the window
+    incomplete; unset, it lists every control."""
+    mac = MacOS()
+    root, children, data = _deep_and_wide(depth, rows)
+    _bounded_tree(monkeypatch, mac, root, children, data)
+    monkeypatch.setattr(mac, "_resolve_app", lambda app: (None, {"name": "Demo", "pid": 42}))
+    monkeypatch.setattr(mac, "_state_window", lambda pid, window_id: root)
+    monkeypatch.setattr(
+        mac, "_window_geometry", lambda window: ({"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}, False)
+    )
+    monkeypatch.setattr(mac, "_memory_place", lambda pid: (tmp_path, None, pid, 1.0))
+    monkeypatch.setattr(mac, "_ax_window_id", lambda window: 100)
+
+    text = str(mac.state("Demo"))
+
+    assert "Tree incomplete" not in text
+    assert text.count('"Track ') == rows
