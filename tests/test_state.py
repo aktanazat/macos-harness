@@ -7,6 +7,8 @@ handed to another control."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -67,9 +69,8 @@ def _toolbar(*buttons: str, outside: str = "") -> list[dict[str, object]]:
 def _look(tmp_path, nodes, window: str = "window") -> list[tuple[int, str]]:
     """A printed look, remembered as `MacOS.state` remembers it."""
     with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
-        lines, offscreen, memory.next_id, slots = build_lines(
-            nodes, memory.ids, memory.next_id, _WINDOW, memory.slots.get(window, {}), window,
-        )
+        held = memory.window(window)
+        lines, offscreen, memory.next_id, slots = build_lines(nodes, held.ids, memory.next_id, _WINDOW, held.slots, window)
         look = [(line.id, line.render(), out) for line, out in zip(lines, offscreen, strict=True)]
         memory.remember(window, look, slots)
     return [(element_id, text) for element_id, text, _ in look]
@@ -366,7 +367,7 @@ def test_what_text_showed_in_every_window_is_kept(tmp_path) -> None:
             memory.remember_text(f"window-{index}", {"1": {"text": f"line {index}"}})
 
     with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
-        assert memory.texts["window-0"] == {"1": {"text": "line 0"}}
+        assert memory.window("window-0").texts == {"1": {"text": "line 0"}}
 
 
 def test_every_id_survives_a_save(tmp_path) -> None:
@@ -376,7 +377,7 @@ def test_every_id_survives_a_save(tmp_path) -> None:
     first = next(element_id for element_id, line in look if '"Button 0"' in line)
 
     with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
-        assert first in memory.ids.values()
+        assert first in memory.window("window").ids.values()
 
 
 def test_a_read_still_sees_its_windows_newest_read_after_many_windows() -> None:
@@ -389,3 +390,62 @@ def test_a_read_still_sees_its_windows_newest_read_after_many_windows() -> None:
         reads.latest((4512, f"window-{index}"), {1: "other"}, complete=True)
 
     assert first() == ({1: "new"}, True)
+
+
+def _count_reads(monkeypatch) -> list[tuple[Path, int]]:
+    """Every file `Path.read_text` reads from now on, with its length."""
+    reads: list[tuple[Path, int]] = []
+    read_text = Path.read_text
+
+    def counted(path: Path, *args: object, **kwargs: object) -> str:
+        text = read_text(path, *args, **kwargs)
+        reads.append((path, len(text)))
+        return text
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    return reads
+
+
+def test_a_look_reads_only_its_own_window_however_many_were_seen(tmp_path, monkeypatch) -> None:
+    """Each look read the whole memory, every window the agent had seen, so
+    every call slowed as an agent saw more windows."""
+    windows = {number: _inbox(f"Sender {number}", "Bob", inside=2) for number in range(1, 1_001)}
+    mac = _Mail(tmp_path, windows)
+    for number in windows:
+        mac.state("Mail", window_id=number)
+    stored = sum(path.stat().st_size for path in tmp_path.rglob("*") if path.is_file())
+    reads = _count_reads(monkeypatch)
+
+    mac.state("Mail", window_id=500)
+
+    windows_read = [path for path, _ in reads if path.parent.name == "windows"]
+    assert len(windows_read) == 1
+    assert sum(size for _, size in reads) * 100 < stored
+
+
+def test_an_id_finds_its_window_by_one_record(tmp_path, monkeypatch) -> None:
+    """Finding the window an id came from read every id the agent held."""
+    windows = {number: _inbox(f"Sender {number}", "Bob", inside=2) for number in range(1, 1_001)}
+    mac = _Mail(tmp_path, windows)
+    sender = _id(str(mac.state("Mail", window_id=1)), '"Sender 1"')
+    for number in range(2, 1_001):
+        mac.state("Mail", window_id=number)
+    reads = _count_reads(monkeypatch)
+
+    with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
+        window = memory.window_of(sender)
+
+    assert window == "1"
+    assert len([path for path, _ in reads if path.parent.name == "windows"]) == 1
+
+
+def test_ids_continue_after_those_an_older_harness_handed_out(tmp_path) -> None:
+    """An older harness kept one file a process; its ids must not name
+    other controls now, so new ids start after its last."""
+    agent = hashlib.sha256(b"agent").hexdigest()[:16]
+    (tmp_path / agent).mkdir()
+    (tmp_path / agent / "4512-1.500000.json").write_text(json.dumps({"next_id": 40, "ids": {"old/x#0": 39}}))
+
+    look = _look(tmp_path, _toolbar("Archive"))
+
+    assert min(element_id for element_id, _ in look) == 40

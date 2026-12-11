@@ -562,6 +562,13 @@ follows [Semantic Versioning](https://semver.org/).
   outside 0.01–6 s. Requests and replies of any size now cross its
   socket; both ends refused a line past 8 MiB.
 
+- `mac.state` and `mac.text` keep an agent's ids and looks a file per
+  window, with a fixed-width record per id naming its window, instead of
+  one file read and rewritten whole on every call. Now that the memory
+  keeps every window, a call reads only the windows it touches: with
+  1,000 windows seen, a look reads one. The receipt log is only ever
+  appended to, so its length costs a receipt nothing.
+
 - A `mac.do` input given a `postcondition` takes no picture of its window
   before it: the receipt already proves the effect. On Calculator in a VM
   a checked `do.press` went from 171-291 ms to 88-169 ms (median of 10-20),

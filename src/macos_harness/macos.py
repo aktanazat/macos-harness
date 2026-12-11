@@ -2961,11 +2961,11 @@ class MacOS:
         # a control that moved, which `build_lines` would take as relabelled.
         complete = not (snapshot.node_cut or snapshot.depth_cut or snapshot.children_cut)
         with Memory.locked(*place) as memory:
+            held = memory.window(window_key)
             lines, offscreen, memory.next_id, slots = build_lines(
-                snapshot.nodes, memory.ids, memory.next_id, frame, memory.slots.get(window_key, {}) if complete else {},
-                window_key,
+                snapshot.nodes, held.ids, memory.next_id, frame, held.slots if complete else {}, window_key,
             )
-            previous = memory.looks.get(window_key)
+            previous = held.look
             seen = memory.seen(window_key)
         header = f"{info['name']} window {json.dumps(title, ensure_ascii=False)}" + (
             f" (window_id {number})" if number is not None else ""
@@ -3065,7 +3065,7 @@ class MacOS:
 
     def _memory_place(self, pid: int) -> tuple[Path, str | None, int, float]:
         """Where `Memory.locked` keeps this agent's (``agent_id``) ids and
-        last looks at the windows of ``pid``: a file a launch of the app."""
+        last looks at the windows of ``pid``: a directory a launch of the app."""
         identity = self._overlay.identity
         agent_id = identity.agent_id if identity is not None else None
         return Path(user_temp_dir()) / "macos-harness-state", agent_id, pid, _process_start_time(pid)
@@ -3102,7 +3102,7 @@ class MacOS:
         pid = int(info["pid"])
         place = self._memory_place(pid)
         with Memory.locked(*place) as memory:
-            seen = memory.texts.get(str(number), {})
+            seen = memory.window(str(number)).texts
 
         def remember(shown: Mapping[str, Match]) -> None:
             with Memory.locked(*place) as memory:

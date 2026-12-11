@@ -3493,6 +3493,35 @@ def test_receipt_log_keeps_whole_labels_and_app_names(
     assert missed["app"] == app
 
 
+def test_a_receipt_appends_to_a_log_of_any_length_without_reading_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """With no rotation the log grows for good, so a receipt must cost one
+    appended line however long it is: no line of it is read."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(receipt_log.ENV, "1")
+    log = _receipt_log(tmp_path)
+    log.parent.mkdir(parents=True)
+    log.write_bytes(b'{"op":"earlier"}\n' * 200_000)
+    modes: list[int] = []
+    real_open = os.open
+
+    def watched(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        if Path(str(path)) == log:
+            modes.append(flags & os.O_ACCMODE)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(receipt_log.os, "open", watched)
+    _host, operations = _ops()
+
+    operations.key("return", app="Demo")
+
+    assert modes == [os.O_WRONLY]
+    with log.open("rb") as written:
+        written.seek(-4096, os.SEEK_END)
+        assert json.loads(written.read().splitlines()[-1])["op"] == "key"
+
+
 def test_receipt_log_rolls_back_a_short_write_without_losing_prior_records(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

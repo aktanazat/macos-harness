@@ -433,35 +433,80 @@ def project(lines: Sequence[Line], query: str) -> list[Line] | None:
     return [line for i, line in enumerate(lines) if i in keep]
 
 
-class Memory:
-    """One agent's ids and last looks for one process, kept as a file in
-    the user's temporary directory, with the lines of each window it saw
-    outside its last whole look there (``glances``) and the lines
-    `MacOS.text` last showed it (``texts``). `Memory.locked` opens it."""
+# One id's record in ``ids.idx``: its window's digest and a newline.
+_RECORD = 33
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+
+def _digest(window: str) -> str:
+    return hashlib.blake2b(window.encode(), digest_size=16).hexdigest()
+
+
+def _replace(path: Path, text: str) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, suffix=".tmp") as handle:
+        handle.write(text)
+    os.replace(handle.name, path)
+
+
+@dataclass
+class _Window:
+    """One window's part of an agent's memory: its controls' ids by key,
+    its last whole look and that look's slots, the lines of it seen outside
+    that look (``glances``), and what `MacOS.text` last showed of it
+    (``texts``)."""
+
+    key: str
+    ids: dict[str, int]
+    look: Look | None
+    slots: Slots
+    glances: dict[int, str]
+    texts: dict[str, JSONValue]
+
+    @classmethod
+    def read(cls, key: str, saved: Mapping[str, JSONValue]) -> _Window:
+        look = saved.get("look")
+        return cls(
+            key,
+            {str(name): int(element_id) for name, element_id in dict(saved.get("ids") or {}).items()},
+            None if look is None else [(int(i), str(line), bool(out)) for i, line, out in look],
+            {slot: (int(i), str(part)) for slot, (i, part) in dict(saved.get("slots") or {}).items()},
+            {int(i): str(line) for i, line in dict(saved.get("glances") or {}).items()},
+            dict(saved.get("texts") or {}),
+        )
+
+    def text(self) -> str:
+        # json.dump writes token by token: twice as slow on a big window.
+        return json.dumps({
+            "window": self.key, "ids": self.ids, "look": self.look, "slots": self.slots,
+            "glances": self.glances, "texts": self.texts,
+        })
+
+
+class Memory:
+    """One agent's ids and last looks for one process, kept in the user's
+    temporary directory a file per window, so a call reads only the windows
+    it touches however many the agent has seen. A window's file holds its
+    `_Window`; ``next_id`` holds the next free id, and ``ids.idx`` each id's
+    window, a fixed-width record per id read by seeking to it.
+    `Memory.locked` opens it."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        (directory / "windows").mkdir(parents=True, exist_ok=True)
         try:
-            saved = json.loads(path.read_text())
+            self.next_id = int((directory / "next_id").read_text())
         except (OSError, ValueError):
-            saved = {}
-        self.ids: dict[str, int] = dict(saved.get("ids", {}))
-        self.next_id: int = int(saved.get("next_id", 1))
-        self.looks: dict[str, Look] = {
-            window: [(int(i), str(line), bool(out)) for i, line, out in look]
-            for window, look in saved.get("looks", {}).items()
-        }
-        self.slots: dict[str, Slots] = {
-            window: {slot: (int(i), str(part)) for slot, (i, part) in held.items()}
-            for window, held in saved.get("slots", {}).items()
-        }
-        self.glances: dict[str, dict[int, str]] = {
-            window: {int(i): str(line) for i, line in lines.items()}
-            for window, lines in saved.get("glances", {}).items()
-        }
-        self.texts: dict[str, dict[str, JSONValue]] = {
-            window: dict(lines) for window, lines in saved.get("texts", {}).items()
-        }
+            self.next_id = self._older_next_id()
+        self._first_new_id = self.next_id
+        # Each window read this call, with its text as read, to tell a change.
+        self._windows: dict[str, tuple[_Window, str]] = {}
+
+    def _older_next_id(self) -> int:
+        """The next free id an older harness kept in its one file for this
+        process, so no id it handed out names another control now."""
+        try:
+            return int(json.loads(self.directory.with_name(f"{self.directory.name}.json").read_text())["next_id"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 1
 
     @classmethod
     @contextmanager
@@ -469,52 +514,95 @@ class Memory:
         """The memory, held against other processes until the block ends,
         then saved."""
         agent = hashlib.sha256((agent_id or "").encode()).hexdigest()[:16]
-        path = directory / agent / f"{pid}-{started:.6f}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        place = directory / agent / f"{pid}-{started:.6f}"
+        place.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(f"{place}.json.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            memory = cls(path)
+            memory = cls(place)
             yield memory
             memory.save()
         finally:
             os.close(fd)
 
+    def window(self, key: str) -> _Window:
+        """``key``'s part of the memory, read from its own file once a call."""
+        held = self._windows.get(key)
+        if held is None:
+            try:
+                saved = json.loads((self.directory / "windows" / f"{_digest(key)}.json").read_text())
+            except (OSError, ValueError):
+                saved = {}
+            window = _Window.read(key, saved)
+            held = self._windows[key] = (window, window.text())
+        return held[0]
+
     def remember(self, window: str, look: Look, slots: Slots) -> None:
         seen = self.seen(window)
-        self.looks[window] = look
-        self.slots[window] = slots
-        kept = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
-        self.glances.pop(window, None)
-        if kept:
-            self.glance(window, kept)
+        held = self.window(window)
+        held.look = look
+        held.slots = slots
+        held.glances = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
 
     def glance(self, window: str, lines: Mapping[int, str]) -> None:
         """Make ``lines`` (id to line) what this agent last saw of those ids
         in ``window``, until a whole look there shows them."""
-        self.glances[window] = {**self.glances.get(window, {}), **lines}
+        held = self.window(window)
+        held.glances = {**held.glances, **lines}
 
     def seen(self, window: str) -> dict[int, str]:
         """Each id's line as this agent last saw it in ``window``: as its last
         whole look listed it, or as a later or earlier look showed it while
         that one left it outside the window."""
-        look = self.looks.get(window, ())
-        return {**{element_id: line for element_id, line, out in look if not out}, **self.glances.get(window, {})}
+        held = self.window(window)
+        return {**{element_id: line for element_id, line, out in held.look or () if not out}, **held.glances}
 
     def window_of(self, element_id: int) -> str | None:
-        """The window whose control holds ``element_id``."""
-        return next((key.partition("/")[0] for key, held in self.ids.items() if held == element_id), None)
+        """The window whose control holds ``element_id``: the one its record
+        in ``ids.idx`` names."""
+        if element_id < 1:
+            return None
+        try:
+            fd = os.open(self.directory / "ids.idx", os.O_RDONLY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        try:
+            record = os.pread(fd, _RECORD, (element_id - 1) * _RECORD)
+        finally:
+            os.close(fd)
+        digest = record.decode("ascii", "replace").strip()
+        if len(digest) != _RECORD - 1:
+            return None
+        try:
+            window = json.loads((self.directory / "windows" / f"{digest}.json").read_text()).get("window")
+        except (OSError, ValueError):
+            return None
+        return window if isinstance(window, str) else None
 
     def remember_text(self, window: str, lines: Mapping[str, JSONValue]) -> None:
         """Make ``lines`` (id to match) what this agent last saw of each of
         those ids in ``window``; ids not among them keep what it saw before."""
-        self.texts[window] = {**self.texts.get(window, {}), **lines}
+        held = self.window(window)
+        held.texts = {**held.texts, **lines}
 
     def save(self) -> None:
-        with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False, suffix=".tmp") as handle:
-            # json.dump writes token by token: twice as slow on a big window.
-            handle.write(json.dumps({
-                "ids": self.ids, "next_id": self.next_id, "looks": self.looks, "slots": self.slots,
-                "glances": self.glances, "texts": self.texts,
-            }))
-        os.replace(handle.name, self.path)
+        """Write the windows this call changed, a record for each id it
+        handed out, and the next free id."""
+        index: int | None = None
+        try:
+            for held, was in self._windows.values():
+                text = held.text()
+                if text == was:
+                    continue
+                _replace(self.directory / "windows" / f"{_digest(held.key)}.json", text)
+                record = f"{_digest(held.key)}\n".encode()
+                for element_id in held.ids.values():
+                    if element_id >= self._first_new_id:
+                        if index is None:
+                            index = os.open(self.directory / "ids.idx", os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o600)
+                        os.pwrite(index, record, (element_id - 1) * _RECORD)
+        finally:
+            if index is not None:
+                os.close(index)
+        if self.next_id != self._first_new_id:
+            _replace(self.directory / "next_id", str(self.next_id))
