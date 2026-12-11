@@ -30,6 +30,8 @@ macos-harness vm start t1 --source ~/Developer/macos-harness   # run this checko
 
 Rebuild: `scripts/build-universal-agent.sh` (after any test run), `uv build --wheel` (not bare `uv build`), check `zipinfo` lists `macos_harness/bin/macos-harness-agent` as `-rwxr-xr-x`, install it in a clone with `uv tool install --offline --reinstall-package macos-harness --python <version from uv-receipt.toml>`, check `MacOS(backend="native").list_apps()` there, `vm stop`, then `tart clone` over the base with `--overwrite`.
 
+A guest whose harness predates streamed runs answers `--vm` with "too old to stream a run" and takes runs only from a host of its time: deliver the wheel with `uvx --from 'git+https://github.com/aktanazat/macos-harness@e5c0f90' macos-harness vm put NAME WHEEL --to /private/var/tmp`, run the same `uv tool install` through that host's `--vm NAME -c`, then `vm stop` and `vm start` it so `vm serve` restarts on the new code.
+
 ## Limits
 
 - tart on `PATH` or `MACOS_HARNESS_TART`; calls run with `TART_NO_AUTO_PRUNE=1`.
