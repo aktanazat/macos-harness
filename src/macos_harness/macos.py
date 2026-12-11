@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar
 
 from . import activity
 from ._input_lock import app_input
-from ._paths import user_temp_dir
+from ._paths import config_dir, user_temp_dir
 from ._pool import pooled_methods
 from .errors import (
     AccessibilityPermissionError,
@@ -796,6 +796,35 @@ _PERSON_WAIT_SECONDS = 2.5
 def _secure_input_holder() -> int | None:
     holder = (AS.CGSessionCopyCurrentDictionary() or {}).get(_SECURE_INPUT)
     return None if holder is None else int(holder)
+
+
+_SECRET_INPUT_ALLOWANCE = "allow-secret-input"
+
+
+def _secret_input_allowance() -> Path:
+    return config_dir() / _SECRET_INPUT_ALLOWANCE
+
+
+def secret_input_allowed() -> bool:
+    """Whether the owner has allowed text to go to a password manager or a
+    password field: the allowance file holds the epoch second it ends."""
+    try:
+        return time.time() < float(_secret_input_allowance().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+
+
+def allow_secret_input(minutes: float | None) -> dict[str, object]:
+    """Allow secret input for ``minutes`` from now, or end the allowance when
+    ``minutes`` is None. Run only on the owner's explicit word."""
+    path = _secret_input_allowance()
+    if minutes is None:
+        path.unlink(missing_ok=True)
+        return {"allowed": False}
+    until = time.time() + minutes * 60
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{until}\n", encoding="utf-8")
+    return {"allowed": True, "until_epoch": until}
 
 
 def _character_key(character: str) -> tuple[int, int]:
@@ -8201,10 +8230,14 @@ class MacOS:
         `_SECRET_KEEPERS`, or while any app, ``pid`` included, holds secure
         keyboard entry: a password field or prompt there has the person's
         keys, so text sent now could land in it, and no event tap could see
-        what went where. Raises `unsupported_op` having sent nothing."""
+        what went where. Raises `unsupported_op` having sent nothing. While
+        the owner's allowance holds (`secret_input_allowed`), the first two
+        are not refused; text that would land in another app's password
+        field still is."""
         running = self._running_app_with_pid(pid)
         bundle_id = running.bundleIdentifier() if running is not None else None
-        if bundle_id is not None and str(bundle_id) in _SECRET_KEEPERS:
+        allowed = secret_input_allowed()
+        if not allowed and bundle_id is not None and str(bundle_id) in _SECRET_KEEPERS:
             raise MacOSError(
                 f"{operation} refuses to send text to {bundle_id}, which holds passwords or "
                 "asks for them; nothing was sent: ask the person at this Mac to do this step",
@@ -8214,6 +8247,8 @@ class MacOS:
             )
         holder = _secure_input_holder()
         if holder is None:
+            return
+        if holder == pid and allowed:
             return
         if holder == pid:
             raise MacOSError(

@@ -352,6 +352,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "telemetry", help="inspect or change telemetry (off by default)"
     )
     telemetry.add_argument("action", nargs="?", choices=("status", "enable", "disable"))
+    allow = subparsers.add_parser(
+        "allow-secret-input",
+        help="run only on the owner's explicit word: let text go to a password manager or password field",
+    )
+    allow.add_argument("--minutes", type=float, help="allow for this many minutes from now")
+    allow.add_argument("--off", action="store_true", help="end the allowance")
     see = subparsers.add_parser(
         "see", parents=[errors], help="capture an app's window, or any window by --window-id"
     )
@@ -507,12 +513,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
     if args.code is not None and args.command is not None:
         parser.error(f"-c runs CODE in place of a command; drop -c or {args.command}")
-    if args.vm is not None and args.command in ("repl", "spare", "telemetry", "vm"):
+    if args.vm is not None and args.command in ("repl", "spare", "telemetry", "vm", "allow-secret-input"):
         parser.error(f"{args.command} runs only on this Mac; drop --vm")
     if args.command == "telemetry":
         from .telemetry import run_cli as run_telemetry_cli
 
         return run_telemetry_cli([args.action] if args.action else [])
+    if args.command == "allow-secret-input":
+        from .macos import allow_secret_input
+
+        if args.off == (args.minutes is not None) or (args.minutes is not None and args.minutes <= 0):
+            parser.error("give --minutes N (more than 0) or --off")
+        print(json.dumps(allow_secret_input(None if args.off else args.minutes)))
+        return 0
     if args.command == "spare":
         from .spare import serve_shell
 

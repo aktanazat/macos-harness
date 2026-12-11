@@ -7,6 +7,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
+  `type`, `key`, `fill`, `paste` and `set` reach a password manager or a
+  focused password field for N minutes. `secure_input_elsewhere` still
+  refuses.
 - `mac.type`, `mac.key`, `mac.set` with text and `mac.do.type`, `key`,
   `fill`, `paste`, `set` and `steps` refuse to send
   text or keys while any app, the target included, holds secure keyboard

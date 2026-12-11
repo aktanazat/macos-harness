@@ -2717,6 +2717,12 @@ class _RunningApp:
     def localizedName(self) -> str:
         return self._name
 
+    def isTerminated(self) -> bool:
+        return False
+
+    def bundleURL(self) -> None:
+        return None
+
 
 def test_type_sends_nothing_while_another_app_holds_secure_keyboard_entry(monkeypatch) -> None:
     mac = MacOS()
@@ -2878,6 +2884,68 @@ def test_type_names_a_secure_input_holder_the_direct_pid_lookup_misses(monkeypat
         mac.type("hunter2", app="TextEdit")
 
     assert refused.value.details["holder"] == "Terminal"
+    assert posted == []
+
+
+def _allow_secret_input(monkeypatch, tmp_path, minutes: float) -> None:
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path))
+    macos_module.allow_secret_input(minutes)
+
+
+def test_type_reaches_a_password_manager_while_the_owner_allows_it(monkeypatch, tmp_path) -> None:
+    mac = MacOS()
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=42)
+    monkeypatch.setattr(mac, "_application_with_pid",
+                        lambda pid: _RunningApp("com.apple.Passwords", "Passwords"))
+    monkeypatch.setattr(macos_module, "_secure_input_holder", lambda: 42)
+    _allow_secret_input(monkeypatch, tmp_path, 5)
+
+    mac.type("hi", app="Passwords")
+
+    assert [event["text"] for event, _ in posted if event["down"]] == ["hi"]
+
+
+def test_type_is_refused_again_once_the_owner_ends_the_allowance(monkeypatch, tmp_path) -> None:
+    mac = MacOS()
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=42)
+    monkeypatch.setattr(mac, "_application_with_pid",
+                        lambda pid: _RunningApp("com.apple.Passwords", "Passwords"))
+    _allow_secret_input(monkeypatch, tmp_path, 5)
+    macos_module.allow_secret_input(None)
+
+    with pytest.raises(MacOSError) as refused:
+        mac.type("hunter2", app="Passwords")
+
+    assert refused.value.details["reason"] == "secret_keeper_app"
+    assert posted == []
+
+
+def test_an_expired_allowance_refuses(monkeypatch, tmp_path) -> None:
+    mac = MacOS()
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=42)
+    monkeypatch.setattr(mac, "_application_with_pid",
+                        lambda pid: _RunningApp("com.apple.Passwords", "Passwords"))
+    _allow_secret_input(monkeypatch, tmp_path, -1)
+
+    with pytest.raises(MacOSError) as refused:
+        mac.type("hunter2", app="Passwords")
+
+    assert refused.value.details["reason"] == "secret_keeper_app"
+    assert posted == []
+
+
+def test_the_allowance_does_not_cover_a_password_field_in_another_app(monkeypatch, tmp_path) -> None:
+    mac = MacOS()
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=42)
+    monkeypatch.setattr(mac, "_running_applications",
+                        lambda: [_RunningApp("com.apple.Terminal", "Terminal", pid=77)])
+    monkeypatch.setattr(macos_module, "_secure_input_holder", lambda: 77)
+    _allow_secret_input(monkeypatch, tmp_path, 5)
+
+    with pytest.raises(MacOSError) as refused:
+        mac.type("hunter2", app="TextEdit")
+
+    assert refused.value.details["reason"] == "secure_input_elsewhere"
     assert posted == []
 
 
