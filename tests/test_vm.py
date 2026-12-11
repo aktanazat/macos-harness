@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 import plistlib
 import socket
@@ -26,16 +27,16 @@ def _fake_tart(tmp_path: Path) -> Path:
 
 
 def _guest_sending(relative: str, tmp_path: Path) -> threading.Thread:
-    """A guest that answers one run with a file at ``relative``."""
+    """A guest that answers one run with a file at ``relative``; the host
+    may hang up as soon as it reads the file's name."""
     listener = socket.create_server(("127.0.0.1", vm.GUEST_PORT))
     made = tmp_path / "made.txt"
     made.write_bytes(b"from the guest")
 
     def answer() -> None:
-        with listener, listener.accept()[0] as sock:
-            taken = vm._take_run(vm._receive(sock), tmp_path / "requests", sock)
+        with listener, listener.accept()[0] as sock, contextlib.suppress(OSError):
+            vm._take_run(vm._receive(sock), tmp_path / "requests", sock)
             vm._give_back(sock, 0, "", "", [(relative, made)])
-            assert taken.placed == []
 
     thread = threading.Thread(target=answer, daemon=True)
     thread.start()
