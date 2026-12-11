@@ -11,7 +11,6 @@ such as `mac.see` pictures, come back to the host.
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import fcntl
 import hashlib
@@ -34,9 +33,9 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import BinaryIO, NamedTuple, TypedDict
 
 from ._paths import config_dir
 from ._version import __version__
@@ -56,9 +55,15 @@ _RUN_FLAGS = (
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SOURCES_KEPT = 3
 _RELEASE_SECONDS = 30.0
+# Every message is frames, each a 4-byte big-endian length and that many
+# bytes. A control message is one frame of JSON; a stream is frames of raw
+# bytes, up to `_CHUNK` each, ended by an empty frame, so a file or an
+# output of any size crosses without either side holding it whole.
 _FRAME = struct.Struct(">I")
-_LARGEST_FRAME = 1 << 28
-_LARGEST_FILES = 1 << 26
+_CHUNK = 1 << 20
+# The guest op that takes a run as streams; a guest that answers it as an
+# unknown op runs a harness from before streams.
+_RUN_OP = "stream_run"
 _CONNECT_SECONDS = 5.0
 _SYNC_SECONDS = 30.0
 
@@ -86,7 +91,7 @@ class _Ran(TypedDict):
     exit: int
     stdout: str
     stderr: str
-    files: dict[str, str]
+    files: list[str]
 
 
 class Put(TypedDict):
@@ -101,27 +106,17 @@ _LSREGISTER = (
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
     "LaunchServices.framework/Support/lsregister"
 )
-_PUT_CHUNK = _LARGEST_FILES
-_PUT_APPEND = """\
-import shutil
-from pathlib import Path
-staging = Path.home() / "Library" / "Caches" / "macos-harness-put" / {token!r}
-staging.parent.mkdir(parents=True, exist_ok=True)
-with open({part!r}, "rb") as part, staging.open("r+b" if {offset} else "wb") as out:
-    out.seek({offset})
-    shutil.copyfileobj(part, out)
-"""
 _PUT_FINISH = """\
 import hashlib, json, shutil, subprocess
 from pathlib import Path
-staging = Path.home() / "Library" / "Caches" / "macos-harness-put" / {token!r}
+archive = Path({archive!r})
 folder = Path({folder!r}).expanduser()
 target = folder / {item!r}
 unpacked = folder / ("." + {token!r})
 try:
     digest = hashlib.sha256()
-    with staging.open("rb") as archive:
-        for block in iter(lambda: archive.read(1 << 20), b""):
+    with archive.open("rb") as packed:
+        for block in iter(lambda: packed.read(1 << 20), b""):
             digest.update(block)
     if digest.hexdigest() != {digest!r}:
         raise SystemExit("the copy arrived damaged; run `vm put` again")
@@ -132,7 +127,7 @@ try:
         raise SystemExit(f"{{target.name}} is running in the guest; quit it first")
     folder.mkdir(parents=True, exist_ok=True)
     done = subprocess.run(
-        ["/usr/bin/ditto", "-x", "-k", str(staging), str(unpacked)], capture_output=True, text=True
+        ["/usr/bin/ditto", "-x", "-k", str(archive), str(unpacked)], capture_output=True, text=True
     )
     if done.returncode:
         raise SystemExit(f"unpacking failed: {{done.stderr.strip()}}")
@@ -145,12 +140,7 @@ try:
         subprocess.run([{lsregister!r}, "-f", str(target)], check=True)
     print(json.dumps({{"path": str(target)}}))
 finally:
-    staging.unlink(missing_ok=True)
     shutil.rmtree(unpacked, ignore_errors=True)
-"""
-_PUT_DISCARD = """\
-from pathlib import Path
-(Path.home() / "Library" / "Caches" / "macos-harness-put" / {token!r}).unlink(missing_ok=True)
 """
 
 
@@ -455,31 +445,45 @@ def delete(name: str) -> None:
     shutil.rmtree(_home(name))
 
 
+def _exactly(sock: socket.socket, count: int) -> bytes:
+    buffer = bytearray()
+    while len(buffer) < count:
+        chunk = sock.recv(min(count - len(buffer), _CHUNK))
+        if not chunk:
+            raise ConnectionError("the other side closed the connection")
+        buffer += chunk
+    return bytes(buffer)
+
+
 def _send(sock: socket.socket, payload: Mapping[str, object]) -> None:
     data = json.dumps(payload, ensure_ascii=False).encode()
     sock.sendall(_FRAME.pack(len(data)) + data)
 
 
 def _receive(sock: socket.socket) -> dict[str, object]:
-    def exactly(count: int) -> bytes:
-        buffer = bytearray()
-        while len(buffer) < count:
-            chunk = sock.recv(min(count - len(buffer), 1 << 20))
-            if not chunk:
-                raise ConnectionError("the other side closed the connection")
-            buffer += chunk
-        return bytes(buffer)
-
-    (length,) = _FRAME.unpack(exactly(_FRAME.size))
-    if length > _LARGEST_FRAME:
-        raise ConnectionError(f"a {length}-byte message is larger than {_LARGEST_FRAME}")
+    (length,) = _FRAME.unpack(_exactly(sock, _FRAME.size))
     try:
-        message = json.loads(exactly(length))
+        message = json.loads(_exactly(sock, length))
     except ValueError as exc:
         raise ConnectionError(f"a message was not JSON: {exc}") from None
     if not isinstance(message, dict):
         raise ConnectionError("a message was not a JSON object")
     return message
+
+
+def _send_stream(sock: socket.socket, source: BinaryIO) -> None:
+    """Send everything ``source`` reads, a frame a chunk, then the empty
+    frame that ends the stream."""
+    while chunk := source.read(_CHUNK):
+        sock.sendall(_FRAME.pack(len(chunk)) + chunk)
+    sock.sendall(_FRAME.pack(0))
+
+
+def _receive_stream(sock: socket.socket, sink: BinaryIO) -> None:
+    """Write one stream's frames to ``sink`` until the empty frame that
+    ends it."""
+    while length := _FRAME.unpack(_exactly(sock, _FRAME.size))[0]:
+        sink.write(_exactly(sock, length))
 
 
 def _address(name: str) -> str:
@@ -491,9 +495,10 @@ def _address(name: str) -> str:
     return done.stdout.strip()
 
 
-def _call(name: str, request: Mapping[str, object], *, wait: float | None) -> dict[str, object]:
-    """Send ``request`` and return the reply, waiting ``wait`` seconds for
-    it, or for as long as it takes when None."""
+@contextlib.contextmanager
+def _connection(name: str, *, wait: float | None) -> Iterator[socket.socket]:
+    """A connection to ``name``'s guest whose reads wait ``wait`` seconds,
+    or for as long as they take when None."""
     with socket.create_connection((_address(name), GUEST_PORT), timeout=_CONNECT_SECONDS) as sock:
         sock.settimeout(wait)
         if wait is None:
@@ -503,25 +508,36 @@ def _call(name: str, request: Mapping[str, object], *, wait: float | None) -> di
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        yield sock
+
+
+def _answer(name: str, reply: dict[str, object]) -> dict[str, object]:
+    """``reply``, unless the guest answered with an error."""
+    if "error" not in reply:
+        return reply
+    if reply["error"] == f"unknown op {_RUN_OP!r}":
+        raise MacOSError(
+            f"{name} runs a harness too old to stream a run; update the harness in it "
+            "(`macos-harness skill vm`, The base)",
+            code=ErrorCode.UNSUPPORTED_OP,
+        )
+    raise MacOSError(f"{name}: {reply['error']}", code="vm.guest_failed")
+
+
+def _call(name: str, request: Mapping[str, object], *, wait: float | None) -> dict[str, object]:
+    """Send ``request`` and return the reply, waiting ``wait`` seconds for
+    it, or for as long as it takes when None."""
+    with _connection(name, wait=wait) as sock:
         _send(sock, request)
-        reply = _receive(sock)
-    if "error" in reply:
-        raise MacOSError(f"{name}: {reply['error']}", code="vm.guest_failed")
-    return reply
+        return _answer(name, _receive(sock))
 
 
-def _ran(name: str, reply: Mapping[str, object]) -> _Ran:
-    """``reply`` as a finished run, refused unless it has that shape: the
-    guest is not trusted."""
-    status, stdout, stderr, files = (reply.get(key) for key in ("exit", "stdout", "stderr", "files"))
-    if (
-        isinstance(status, int)
-        and isinstance(stdout, str)
-        and isinstance(stderr, str)
-        and isinstance(files, dict)
-        and all(isinstance(path, str) and isinstance(data, str) for path, data in files.items())
-    ):
-        return {"exit": status, "stdout": stdout, "stderr": stderr, "files": files}
+def _ran(name: str, reply: Mapping[str, object]) -> tuple[int, list[str]]:
+    """``reply`` as a finished run's exit status and the files it sends
+    back, refused unless it has that shape: the guest is not trusted."""
+    status, files = reply.get("exit"), reply.get("files")
+    if isinstance(status, int) and isinstance(files, list) and all(isinstance(path, str) for path in files):
+        return status, files
     raise MacOSError(f"{name} sent a malformed reply", code="vm.guest_failed")
 
 
@@ -538,43 +554,63 @@ def run(name: str, argv: Sequence[str], stdin: str | None) -> int:
 
 
 def _run(name: str, argv: Sequence[str], stdin: str | None) -> _Ran:
+    """One run: the request, then stdin, the files ``argv`` and ``stdin``
+    name, and the package when the guest lacks it, each as a stream; back
+    come the exit status, stdout, stderr and each file the run wrote, each
+    a stream too, the files written straight to disk."""
     source = _record(name)["source"]
     files = _home(name) / "files"
     files.mkdir(exist_ok=True)
     root = files.resolve()
+    inputs = _named_files(root, [*argv, stdin or ""])
     request: dict[str, object] = {
-        "op": "run",
+        "op": _RUN_OP,
         "argv": list(argv),
-        "stdin": stdin,
+        "stdin": stdin is not None,
         "files": str(root),
-        "inputs": _named_files(root, [*argv, stdin or ""]),
+        "inputs": list(inputs),
     }
     package = None if source is None else _package_files(source)
     if package is not None:
         request["source"] = _package_digest(package)
+    stdout, stderr = io.BytesIO(), io.BytesIO()
     try:
-        if package is None:
-            reply = _ran(name, _call(name, request, wait=None))
-        else:
-            answer = _call(name, request, wait=None)
-            if answer.get("need_source") is True:
-                request["source_zip"] = _package_zip(package)
-                answer = _call(name, request, wait=None)
-            reply = _ran(name, answer)
+        with _connection(name, wait=None) as sock:
+            _send(sock, request)
+            ready = _answer(name, _receive(sock))
+            if stdin is not None:
+                _send_stream(sock, io.BytesIO(stdin.encode()))
+            for path in inputs.values():
+                with path.open("rb") as data:
+                    _send_stream(sock, data)
+            if package is not None and ready.get("need_source") is True:
+                with tempfile.TemporaryFile() as archive:
+                    _package_zip(package, archive)
+                    archive.seek(0)
+                    _send_stream(sock, archive)
+            status, sent = _ran(name, _answer(name, _receive(sock)))
+            _receive_stream(sock, stdout)
+            _receive_stream(sock, stderr)
+            for relative in sent:
+                target = (root / relative).resolve()
+                if not target.is_relative_to(root) or target == root:
+                    raise MacOSError(
+                        f"{name} sent a file outside its folder: {relative!r}", code="vm.guest_failed"
+                    )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("wb") as out:
+                    _receive_stream(sock, out)
     except OSError as exc:
         raise MacOSError(
             f"{name} did not answer ({exc}); is it started? `macos-harness vm start {name}`",
             code="vm.unreachable",
         ) from None
-    for relative, data in reply["files"].items():
-        target = (root / relative).resolve()
-        if not target.is_relative_to(root) or target == root:
-            raise MacOSError(
-                f"{name} sent a file outside its folder: {relative!r}", code="vm.guest_failed"
-            )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(base64.b64decode(data))
-    return reply
+    return {
+        "exit": status,
+        "stdout": stdout.getvalue().decode("utf-8", "replace"),
+        "stderr": stderr.getvalue().decode("utf-8", "replace"),
+        "files": sent,
+    }
 
 
 def _guest_program(name: str, program: str) -> str:
@@ -625,30 +661,22 @@ def put(name: str, path: str | os.PathLike[str], *, to: str | None = None) -> Pu
         if done.returncode:
             raise MacOSError(f"packing {source} failed: {done.stderr.strip()}", code=ErrorCode.BAD_REQUEST)
         digest = hashlib.sha256()
-        offset = 0
-        try:
-            with archive.open("rb") as data:
-                while chunk := data.read(_PUT_CHUNK):
-                    digest.update(chunk)
-                    part = staging.resolve() / f"part-{offset}"
-                    part.write_bytes(chunk)
-                    _guest_program(name, _PUT_APPEND.format(token=token, part=str(part), offset=offset))
-                    part.unlink()
-                    offset += len(chunk)
-            finish = _PUT_FINISH.format(
-                token=token, digest=digest.hexdigest(), folder=folder, item=source.name, lsregister=_LSREGISTER
-            )
-            landed = json.loads(_guest_program(name, finish))
-        except BaseException:
-            with contextlib.suppress(MacOSError):
-                _guest_program(name, _PUT_DISCARD.format(token=token))
-            raise
+        with archive.open("rb") as packed:
+            for block in iter(lambda: packed.read(_CHUNK), b""):
+                digest.update(block)
+        # The program names the archive, so the run streams it to the guest.
+        finish = _PUT_FINISH.format(
+            archive=str(archive.resolve()), token=token, digest=digest.hexdigest(), folder=folder,
+            item=source.name, lsregister=_LSREGISTER,
+        )
+        landed = json.loads(_guest_program(name, finish))
+        size = archive.stat().st_size
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return {
         "name": name,
         "path": str(landed["path"]),
-        "bytes": offset,
+        "bytes": size,
         "resigned": dropped is not None,
         "dropped_entitlements": dropped or [],
     }
@@ -734,25 +762,17 @@ def _sign_ad_hoc(item: Path) -> set[str]:
     return set(entitlements) - set(kept)
 
 
-def _named_files(root: Path, texts: Sequence[str]) -> dict[str, str]:
+def _named_files(root: Path, texts: Sequence[str]) -> dict[str, Path]:
     """The files under ``root`` that ``texts`` name, each picture with the
     capture record beside it, by their path under ``root``; the guest keeps
     nothing between runs."""
-    named: dict[str, str] = {}
-    total = 0
+    named: dict[str, Path] = {}
     for text in texts:
         for found in re.finditer(re.escape(str(root)) + r"/([^\s'\"]+)", text):
             for relative in (found[1], f"{found[1]}.json"):
                 path = (root / relative).resolve()
-                if not (path.is_relative_to(root) and path.is_file()) or relative in named:
-                    continue
-                total += path.stat().st_size
-                if total > _LARGEST_FILES:
-                    raise MacOSError(
-                        f"the files this call names pass {_LARGEST_FILES >> 20} MiB",
-                        code=ErrorCode.BAD_REQUEST,
-                    )
-                named[relative] = base64.b64encode(path.read_bytes()).decode()
+                if path.is_relative_to(root) and path.is_file() and relative not in named:
+                    named[relative] = path
     return named
 
 
@@ -775,12 +795,10 @@ def _package_digest(package: Mapping[str, Path]) -> str:
     return hashlib.sha256(repr(stamps).encode()).hexdigest()
 
 
-def _package_zip(package: Mapping[str, Path]) -> str:
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+def _package_zip(package: Mapping[str, Path], out: BinaryIO) -> None:
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, path in package.items():
             archive.write(path, name)
-    return base64.b64encode(buffer.getvalue()).decode()
 
 
 def _guest_home() -> Path:
@@ -829,32 +847,34 @@ def _gateway() -> str | None:
     return found[1] if found else None
 
 
-class _NeedSource(Exception):
-    """The guest lacks the package a run names; the host sends it again."""
-
-
-def _guest_source(request: Mapping[str, object], sources: Path) -> Path | None:
-    """The folder holding the package the host sent for ``request``, None
-    for the installed one; unpacked from ``source_zip`` when new."""
+def _source_digest(request: Mapping[str, object]) -> str | None:
+    """The package the host names for ``request``, None for the installed one."""
     digest = request.get("source")
     if digest is None:
         return None
     if not (isinstance(digest, str) and _DIGEST.fullmatch(digest)):
         raise ValueError("a source is a sha256 digest")
+    return digest
+
+
+def _held_source(digest: str, sources: Path) -> Path | None:
+    """The folder holding package ``digest``, when the guest has it."""
     folder = sources / digest
-    if folder.is_dir():
-        os.utime(folder)
-        return folder
-    data = request.get("source_zip")
-    if data is None:
-        raise _NeedSource
-    if not isinstance(data, str):
-        raise TypeError("source_zip is base64 text")
+    if not folder.is_dir():
+        return None
+    os.utime(folder)
+    return folder
+
+
+def _unpack_source(archive: BinaryIO, digest: str, sources: Path) -> Path:
+    """Unpack package ``digest`` from ``archive``; the guest keeps the newest
+    `_SOURCES_KEPT` and is sent an older one again when a run names it."""
+    folder = sources / digest
     unpacking = sources / f"{digest}.{uuid.uuid4().hex}"
-    with zipfile.ZipFile(io.BytesIO(base64.b64decode(data))) as archive:
-        for member in archive.infolist():
+    with zipfile.ZipFile(archive) as packed:
+        for member in packed.infolist():
             # extract() ignores stored modes; the bundled agent must stay executable.
-            Path(archive.extract(member, unpacking)).chmod(member.external_attr >> 16 & 0o777)
+            Path(packed.extract(member, unpacking)).chmod(member.external_attr >> 16 & 0o777)
     try:
         unpacking.rename(folder)
     except OSError:
@@ -904,26 +924,81 @@ class _Warm:
         return {**env, SPARE_ENV: f"{self._pipes[0]},{self._pipes[1]}"}, self._pipes
 
 
-def _run_forwarded(
-    request: Mapping[str, object], requests: Path, warm: _Warm, host: socket.socket
-) -> _Ran:
+class _Taken(NamedTuple):
+    """A run the guest took from the host: its argv, its stdin text, the
+    host's files folder its paths name, the files the host sent (placed
+    where those paths now point), and the package to run, None for the
+    installed one."""
+
+    argv: list[str]
+    stdin: str | None
+    host_root: str
+    placed: list[Path]
+    package: Path | None
+
+
+def _take_run(request: Mapping[str, object], requests: Path, host: socket.socket) -> _Taken:
+    """Validate a run, tell the host whether the guest lacks its package,
+    then take its stdin, the files it names, and the package if asked, each
+    a stream, the files written straight where the run's paths name them."""
     host_root, argv, stdin, inputs = (
-        request.get("files"), request.get("argv"), request.get("stdin"), request.get("inputs", {})
+        request.get("files"), request.get("argv"), request.get("stdin"), request.get("inputs")
     )
     if not (
         isinstance(host_root, str)
         and isinstance(argv, list)
         and all(isinstance(arg, str) for arg in argv)
-        and (stdin is None or isinstance(stdin, str))
-        and isinstance(inputs, dict)
-        and all(isinstance(data, str) for data in inputs.values())
+        and isinstance(stdin, bool)
+        and isinstance(inputs, list)
+        and all(isinstance(relative, str) for relative in inputs)
     ):
-        raise ValueError("a run needs files, argv and stdin")
+        raise ValueError("a run needs files, argv, stdin and inputs")
+    sources = requests.parent / "sources"
+    digest = _source_digest(request)
+    package = None if digest is None else _held_source(digest, sources)
+    _send(host, {"ready": True, "need_source": digest is not None and package is None})
+    text = None
+    if stdin:
+        received = io.BytesIO()
+        _receive_stream(host, received)
+        text = received.getvalue().decode()
+    placed: list[Path] = []
+    try:
+        for relative in inputs:
+            target = _landing(requests, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            placed.append(target)
+            with target.open("wb") as out:
+                _receive_stream(host, out)
+        if digest is not None and package is None:
+            with tempfile.TemporaryFile() as archive:
+                _receive_stream(host, archive)
+                archive.seek(0)
+                package = _unpack_source(archive, digest, sources)
+    except BaseException:
+        for path in placed:
+            path.unlink(missing_ok=True)
+        raise
+    return _Taken(argv, text, host_root, placed, package)
+
+
+def _give_back(host: socket.socket, status: int, stdout: str, stderr: str, files: Sequence[tuple[str, Path]]) -> None:
+    """Send a finished run back: its exit status and the names of the files
+    it wrote, then stdout, stderr and each file, a stream each."""
+    _send(host, {"exit": status, "files": [relative for relative, _ in files]})
+    _send_stream(host, io.BytesIO(stdout.encode()))
+    _send_stream(host, io.BytesIO(stderr.encode()))
+    for _, path in files:
+        with path.open("rb") as data:
+            _send_stream(host, data)
+
+
+def _run_forwarded(request: Mapping[str, object], requests: Path, warm: _Warm, host: socket.socket) -> None:
+    taken = _take_run(request, requests, host)
+    argv, stdin, placed = taken.argv, taken.stdin, list(taken.placed)
     env = dict(os.environ)
-    package = _guest_source(request, requests.parent / "sources")
-    if package is not None:
-        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(package), env.get("PYTHONPATH"))))
-    placed = [_placed(requests, relative, data) for relative, data in inputs.items()]
+    if taken.package is not None:
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(taken.package), env.get("PYTHONPATH"))))
     if stdin is not None and "/dev/stdin" in argv:
         program = requests / f"{uuid.uuid4().hex}.py"
         program.write_text(stdin, encoding="utf-8")
@@ -940,7 +1015,7 @@ def _run_forwarded(
         env["TMPDIR"] = f"{work}/"
     try:
         work.mkdir(exist_ok=True)
-        return _ran_in(work, requests, host_root, argv, stdin, env, pipes, host, set(placed))
+        _give_back(host, *_ran_in(work, requests, taken.host_root, argv, stdin, env, pipes, host, set(placed)))
     finally:
         shutil.rmtree(work, ignore_errors=True)
         for path in placed:
@@ -949,13 +1024,12 @@ def _run_forwarded(
             warm.lock.release()
 
 
-def _placed(requests: Path, relative: object, data: str) -> Path:
-    """Write a file the host sent where the run's rewritten paths name it."""
-    target = (requests / str(relative)).resolve()
+def _landing(requests: Path, relative: str) -> Path:
+    """Where a file the host sent lands: where the run's rewritten paths
+    name it, never outside the run's folder."""
+    target = (requests / relative).resolve()
     if not target.is_relative_to(requests.resolve()) or target == requests.resolve():
         raise ValueError(f"an input outside the run's folder: {relative!r}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(base64.b64decode(data))
     return target
 
 
@@ -978,7 +1052,10 @@ def _ran_in(
     pipes: tuple[int, ...],
     host: socket.socket,
     placed: set[Path],
-) -> _Ran:
+) -> tuple[int, str, str, list[tuple[str, Path]]]:
+    """Run the harness CLI with ``argv`` in ``work``; return its exit status,
+    what it printed with guest paths turned back into the host's, and each
+    file it wrote there, by its path under ``requests``."""
     def inward(text: str) -> str:
         return text.replace(host_root, str(requests))
 
@@ -1010,29 +1087,17 @@ def _ran_in(
         reader.join()
         os.close(finished)
     stdout, stderr = output
-    files: dict[str, str] = {}
-    left_behind: list[str] = []
-    total = 0
-    for path in sorted(work.rglob("*")):
-        if path.is_symlink() or not path.is_file() or path.resolve() in placed:
-            continue
-        size = path.stat().st_size
-        if total + size > _LARGEST_FILES:
-            left_behind.append(path.name)
-            continue
-        total += size
-        files[path.relative_to(requests).as_posix()] = base64.b64encode(path.read_bytes()).decode()
-    note = (
-        f"macos-harness vm: not sent back, past {_LARGEST_FILES >> 20} MiB: {', '.join(left_behind)}\n"
-        if left_behind
-        else ""
-    )
-    return {
-        "exit": process.returncode,
-        "stdout": outward(stdout),
-        "stderr": outward(stderr) + note,
-        "files": files,
-    }
+    return process.returncode, outward(stdout), outward(stderr), _written(work, requests, placed)
+
+
+def _written(work: Path, requests: Path, placed: set[Path]) -> list[tuple[str, Path]]:
+    """Each file a run wrote in ``work``, by its path under ``requests``;
+    the files the host sent are not sent back."""
+    return [
+        (path.relative_to(requests).as_posix(), path)
+        for path in sorted(work.rglob("*"))
+        if not path.is_symlink() and path.is_file() and path.resolve() not in placed
+    ]
 
 
 def serve(port: int = GUEST_PORT) -> int:
@@ -1068,11 +1133,9 @@ def serve(port: int = GUEST_PORT) -> int:
                 elif request.get("op") == "sync":
                     os.sync()
                     reply = {"synced": True}
-                elif request.get("op") == "run":
-                    try:
-                        reply = _run_forwarded(request, requests, warm, sock)
-                    except _NeedSource:
-                        reply = {"need_source": True}
+                elif request.get("op") == _RUN_OP:
+                    _run_forwarded(request, requests, warm, sock)
+                    return
                 else:
                     reply = {"error": f"unknown op {request.get('op')!r}"}
             except Exception as exc:  # noqa: BLE001

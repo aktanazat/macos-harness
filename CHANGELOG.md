@@ -569,6 +569,15 @@ follows [Semantic Versioning](https://semver.org/).
   1,000 windows seen, a look reads one. The receipt log is only ever
   appended to, so its length costs a receipt nothing.
 
+- A forwarded `--vm` run streams its stdin, the files it names, the
+  package `--source` sends, its output and the files it writes, in 1 MiB
+  frames written straight to disk, instead of one JSON message each way.
+  Files a run named were refused past 64 MiB, files it wrote past 64 MiB
+  were left in the guest, and a message past 256 MiB was refused; none of
+  that is cut now, and `vm put` sends an app in one run. A guest's
+  harness must be this version to take a streamed run; an older one is
+  named as too old to update.
+
 - A `mac.do` input given a `postcondition` takes no picture of its window
   before it: the receipt already proves the effect. On Calculator in a VM
   a checked `do.press` went from 171-291 ms to 88-169 ms (median of 10-20),

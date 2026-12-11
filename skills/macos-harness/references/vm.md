@@ -20,7 +20,7 @@ macos-harness vm start t1 --source ~/Developer/macos-harness   # run this checko
 - `--vm NAME` works with `-c`, stdin, `run FILE`, `see`, `state`, `apps`, `doctor`. Files a program writes to its temp dir come back under `~/Library/Application Support/macos-harness/vms/NAME/files/`; only paths there reach the guest.
 - `mac.activate(app)` is safe in the guest.
 - `vm put` of a dev build re-signs it ad hoc and lists `dropped_entitlements`. Quit the app in the guest before putting a new build.
-- To bring a file out: `shutil.copy(path, os.environ["TMPDIR"])` (64 MiB per call). No sound devices.
+- To bring a file out: `shutil.copy(path, os.environ["TMPDIR"])`; files of any size stream back. No sound devices.
 - `stop` cuts power (unsaved app state lost; discards suspended memory). `create --from` and base resets refuse a running base.
 - `--source` sends the checkout each call; the guest server stays the installed version.
 

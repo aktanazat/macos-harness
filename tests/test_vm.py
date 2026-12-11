@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import base64
-import json
 import os
 import plistlib
 import socket
-import struct
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -27,20 +25,17 @@ def _fake_tart(tmp_path: Path) -> Path:
     return tart
 
 
-def _guest_sending(relative: str) -> threading.Thread:
-    """A guest that answers one `run` with a file at ``relative``."""
+def _guest_sending(relative: str, tmp_path: Path) -> threading.Thread:
+    """A guest that answers one run with a file at ``relative``."""
     listener = socket.create_server(("127.0.0.1", vm.GUEST_PORT))
+    made = tmp_path / "made.txt"
+    made.write_bytes(b"from the guest")
 
     def answer() -> None:
         with listener, listener.accept()[0] as sock:
-            (length,) = struct.unpack(">I", sock.recv(4))
-            while length:
-                length -= len(sock.recv(length))
-            reply = json.dumps({
-                "exit": 0, "stdout": "", "stderr": "",
-                "files": {relative: base64.b64encode(b"from the guest").decode()},
-            }).encode()
-            sock.sendall(struct.pack(">I", len(reply)) + reply)
+            taken = vm._take_run(vm._receive(sock), tmp_path / "requests", sock)
+            vm._give_back(sock, 0, "", "", [(relative, made)])
+            assert taken.placed == []
 
     thread = threading.Thread(target=answer, daemon=True)
     thread.start()
@@ -52,7 +47,7 @@ def test_run_refuses_a_guest_file_outside_the_vm_folder(tmp_path, monkeypatch, r
     monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv(vm.TART_ENV, str(_fake_tart(tmp_path)))
     vm.create("t1")
-    guest = _guest_sending(relative)
+    guest = _guest_sending(relative, tmp_path)
 
     with pytest.raises(MacOSError, match="outside its folder"):
         vm.run("t1", ["-c", "pass"], None)
@@ -70,14 +65,16 @@ def _checkout(root: Path, version: str) -> Path:
 
 
 def _guest_copy(checkout: Path, sources: Path) -> Path:
-    """What a guest holds after the host's two-step send for ``checkout``."""
+    """What a guest holds after the host sends ``checkout`` for a run that
+    names it."""
     package = vm._package_files(str(checkout))
-    request = {"source": vm._package_digest(package)}
-    with pytest.raises(vm._NeedSource):
-        vm._guest_source(request, sources)
-    folder = vm._guest_source({**request, "source_zip": vm._package_zip(package)}, sources)
-    assert folder is not None
-    assert vm._guest_source(request, sources) == folder
+    digest = vm._package_digest(package)
+    assert vm._held_source(digest, sources) is None
+    with tempfile.TemporaryFile() as archive:
+        vm._package_zip(package, archive)
+        archive.seek(0)
+        folder = vm._unpack_source(archive, digest, sources)
+    assert vm._held_source(digest, sources) == folder
     return folder
 
 
@@ -121,17 +118,17 @@ def test_a_picture_from_an_earlier_call_reaches_the_guest_with_its_record(tmp_pa
     requests.mkdir()
 
     sent = vm._named_files(root, ["-c", f"mac.click(x=1, y=2, screenshot='{picture}')"])
-    placed = [vm._placed(requests, relative, data) for relative, data in sent.items()]
 
-    assert sorted(path.name for path in placed) == ["macos-harness-see.png", "macos-harness-see.png.json"]
-    assert (requests / "earlier" / "macos-harness-see.png").read_bytes() == b"png"
+    assert sorted(sent) == ["earlier/macos-harness-see.png", "earlier/macos-harness-see.png.json"]
+    assert vm._landing(requests, "earlier/macos-harness-see.png") == (requests / "earlier" / "macos-harness-see.png").resolve()
     with pytest.raises(ValueError):
-        vm._placed(requests, "../outside", base64.b64encode(b"x").decode())
+        vm._landing(requests, "../outside")
 
 
 def _stdlib_guest(home: Path) -> socket.socket:
-    """A guest that runs each forwarded program with plain Python, its home
-    at ``home``; closing the returned listener stops it."""
+    """A guest that takes each run as the real guest does but runs it with
+    plain Python, its home at ``home``, and sends back the files it wrote to
+    its temporary folder; closing the returned listener stops it."""
     listener = socket.create_server(("127.0.0.1", vm.GUEST_PORT))
     requests = home / "requests"
     requests.mkdir(parents=True)
@@ -143,15 +140,21 @@ def _stdlib_guest(home: Path) -> socket.socket:
             except OSError:
                 return
             with sock:
-                request = vm._receive(sock)
-                for relative, data in request["inputs"].items():
-                    vm._placed(requests, relative, data)
+                taken = vm._take_run(vm._receive(sock), requests, sock)
+                work = requests / "work"
+                work.mkdir(exist_ok=True)
                 done = subprocess.run(
                     [sys.executable, "-"],
-                    input=request["stdin"].replace(request["files"], str(requests)),
-                    capture_output=True, text=True, check=False, env={**os.environ, "HOME": str(home)},
+                    input=(taken.stdin or "").replace(taken.host_root, str(requests)),
+                    capture_output=True, text=True, check=False,
+                    env={**os.environ, "HOME": str(home), "TMPDIR": f"{work}/"},
                 )
-                vm._send(sock, {"exit": done.returncode, "stdout": done.stdout, "stderr": done.stderr, "files": {}})
+                vm._give_back(
+                    sock, done.returncode, done.stdout, done.stderr,
+                    vm._written(work, requests, set(taken.placed)),
+                )
+                for path in [*taken.placed, *work.iterdir()]:
+                    path.unlink(missing_ok=True)
 
     threading.Thread(target=serve, daemon=True).start()
     return listener
@@ -167,10 +170,10 @@ def guest_home(tmp_path, monkeypatch):
         yield home
 
 
-def test_put_lands_a_folder_whole_across_several_chunks(tmp_path, guest_home):
+def test_put_lands_a_folder_whole(tmp_path, guest_home):
     kit = tmp_path / "kit"
     kit.mkdir()
-    (kit / "data.bin").write_bytes(os.urandom(vm._PUT_CHUNK + 4096))
+    (kit / "data.bin").write_bytes(os.urandom(3 * vm._CHUNK + 4096))
     (kit / "tool").write_text("#!/bin/sh\necho tool\n", encoding="utf-8")
     (kit / "tool").chmod(0o755)
     (kit / "link").symlink_to("data.bin")
@@ -179,12 +182,54 @@ def test_put_lands_a_folder_whole_across_several_chunks(tmp_path, guest_home):
 
     landed = guest_home / "landing" / "kit"
     assert put["path"] == str(landed)
-    assert put["bytes"] > vm._PUT_CHUNK
+    assert put["bytes"] > 3 * vm._CHUNK
     assert (landed / "data.bin").read_bytes() == (kit / "data.bin").read_bytes()
     assert os.access(landed / "tool", os.X_OK)
     assert os.readlink(landed / "link") == "data.bin"
-    assert not list((guest_home / "Library" / "Caches" / "macos-harness-put").iterdir())
     assert not list((tmp_path / "home" / "vms" / "t1" / "files").glob("put-*"))
+
+
+def test_a_run_sends_the_guest_a_named_file_of_any_size(tmp_path, guest_home):
+    """The files a run named were refused past 64 MiB in all."""
+    big = tmp_path / "home" / "vms" / "t1" / "files" / "big.bin"
+    big.parent.mkdir(parents=True, exist_ok=True)
+    with big.open("wb") as out:
+        out.truncate(65 << 20)
+
+    printed = vm._guest_program("t1", f"import os; print(os.path.getsize({str(big.resolve())!r}))")
+
+    assert int(printed) == 65 << 20
+
+
+def test_a_run_brings_back_a_file_of_any_size(tmp_path, guest_home):
+    """Files a run wrote past 64 MiB in all were left in the guest."""
+    program = (
+        "import os\n"
+        "with open(os.path.join(os.environ['TMPDIR'], 'big.bin'), 'wb') as out:\n"
+        "    out.truncate(65 << 20)\n"
+    )
+
+    reply = vm._run("t1", [], program)
+
+    assert reply["files"] == ["work/big.bin"]
+    assert (tmp_path / "home" / "vms" / "t1" / "files" / "work" / "big.bin").stat().st_size == 65 << 20
+
+
+def test_a_message_past_256_mib_crosses(tmp_path):
+    """A control message past 256 MiB was refused as too large."""
+    host, guest = socket.socketpair()
+    size = (1 << 28) + 1
+    body = b"{}" + b" " * (size - 2)
+
+    def send() -> None:
+        with host:
+            host.sendall(vm._FRAME.pack(size) + body)
+
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    with guest:
+        assert vm._receive(guest) == {}
+    sender.join(timeout=30)
 
 
 def test_put_lands_a_file_itself_in_the_guest_home(tmp_path, guest_home):
