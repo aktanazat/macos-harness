@@ -3,7 +3,7 @@ import XCTest
 @testable import macos_harness_agent
 
 // `PressCoordinator` never activates or raises an app itself; it searches with a limit of two
-// (or `labelSearchLimit` with text), fails closed on anything but exactly one AXPress-capable
+// (or for every match with text), fails closed on anything but exactly one AXPress-capable
 // match (a whole-label match may settle a substring tie, and when strict, only a search that
 // saw every candidate counts), and samples frontmost state immediately before and after
 // delegating to the injected `performPress` closure — reporting focus.changed only when a
@@ -315,7 +315,7 @@ final class PressCoordinatorTests: XCTestCase {
   }
 
   private func assertAmbiguousWithoutPressing(
-    text: String, strict: Bool, _ search: @escaping (Int) -> AXExecutor.QueryResult,
+    text: String, strict: Bool, _ search: @escaping (Int?) -> AXExecutor.QueryResult,
     file: StaticString = #filePath, line: UInt = #line
   ) {
     let performer = RecordingPerformer()
@@ -365,13 +365,25 @@ final class PressCoordinatorTests: XCTestCase {
     }
   }
 
-  func testSearchThatFilledItsLimitCannotSettleATie() {
-    // Every slot the limit allowed came back, so an unread match could be a second "Allow".
-    assertAmbiguousWithoutPressing(text: "Allow", strict: false) { limit in
-      self.found(
-        [self.labelled(0, "title", "Allow")]
-          + (1..<limit).map { self.labelled($0, "title", "Don't Allow \($0)") })
-    }
+  func testATextPressReadsEveryMatchToSettleATie() throws {
+    // A press with text read 20 matches, so the one whole "Allow" after them stayed ambiguous.
+    let candidates =
+      (1...24).map { labelled($0, "title", "Don't Allow \($0)") } + [labelled(25, "title", "Allow")]
+    var asked: [Int?] = []
+    let performer = RecordingPerformer()
+    let deps = PressCoordinator.Dependencies(
+      search: { limit in
+        asked.append(limit)
+        return self.found(Array(candidates.prefix(limit ?? candidates.count)))
+      },
+      frontmostPID: { self.bystander },
+      performPress: performer.perform)
+
+    let match = try PressCoordinator.run(
+      targetPID: target, text: "Allow", strict: false, deadline: nil, deps)
+
+    XCTAssertEqual(match.handle, 25)
+    XCTAssertEqual(asked, [nil])
   }
 
   func testStrictSearchMustBeCompleteToSettleATie() {

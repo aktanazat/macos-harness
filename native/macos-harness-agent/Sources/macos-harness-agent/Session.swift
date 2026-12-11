@@ -11,14 +11,13 @@ import Foundation
 /// UID/credential check left to perform the way an `accept(2)`-based server needs one.
 ///
 /// Frames NDJSON in both directions with `LineFramer`, matching the transport `native.py`'s
-/// `NativeClient` expects: one line in, one line out, no pipelining, with the same framing and size
-/// cap on both ends. The connection is expected to stay open across many sequential requests for as
-/// long as the client keeps it open — there is no per-request or per-connection idle timeout — and
-/// ends only when the peer disconnects (`read` sees EOF, including the immediate EOF a crashed or
-/// exited peer's own descriptor closure delivers), an oversized frame makes the connection
-/// unrecoverable, a response fails to write, or this session's `SIGPIPE` guard cannot be armed.
-/// Every one of those directly ends this process; `Main.swift` maps the `StopReason` `run()`
-/// returns straight onto this process's own exit status.
+/// `NativeClient` expects: one line in, one line out, no pipelining, a line of any size. The
+/// connection is expected to stay open across many sequential requests for as long as the client
+/// keeps it open — there is no per-request or per-connection idle timeout — and ends only when
+/// the peer disconnects (`read` sees EOF, including the immediate EOF a crashed or exited peer's
+/// own descriptor closure delivers), a response fails to write, or this session's `SIGPIPE` guard
+/// cannot be armed. Every one of those directly ends this process; `Main.swift` maps the
+/// `StopReason` `run()` returns straight onto this process's own exit status.
 ///
 /// `run()` executes entirely on its caller's thread. A single dedicated connection has no
 /// listener to keep responsive and nothing else in this process ever competes for `fd`, so there
@@ -51,9 +50,6 @@ final class Session {
     /// kill the whole process the moment the peer goes away mid-response, so the session ends
     /// immediately instead, before it has read or written anything.
     case socketSetupFailed
-    /// A single incomplete line exceeded `maxLineBytes`; `LineFramer` had already discarded
-    /// its buffer, so the framing was unrecoverable.
-    case frameTooLarge
     /// Writing a response failed — most plausibly the peer went away mid-write.
     case writeFailed
   }
@@ -96,12 +92,7 @@ final class Session {
         return .peerDisconnected
       }
 
-      let lines: [Data]
-      do {
-        lines = try framer.feed(Data(buffer[0..<bytesRead]))
-      } catch {
-        return .frameTooLarge
-      }
+      let lines = framer.feed(Data(buffer[0..<bytesRead]))
 
       for line in lines {
         let response = process(line: line, using: handlers)
@@ -126,26 +117,21 @@ final class Session {
   }
 
   /// NDJSON-encodes one response: compact JSON plus the trailing newline `LineFramer` and
-  /// `NativeClient` both frame on. A response whose encoded frame (including the newline) would
-  /// exceed `maxLineBytes` — an oversized AX query result, most plausibly — is replaced with a
-  /// small `ax.error` envelope instead of ever writing a frame the peer's own
-  /// `LineFramer`-equivalent cannot read back. The same fallback also covers the (effectively
-  /// unreachable in practice, since every field a `WireResponse` can carry is either a plain
-  /// scalar or already-validated wire JSON) case where `response` itself fails to encode at all,
-  /// rather than silently dropping the connection as a bare `nil` would.
+  /// `NativeClient` both frame on. A response that fails to encode at all -- effectively
+  /// unreachable, since every field a `WireResponse` can carry is either a plain scalar or
+  /// already-validated wire JSON -- is replaced with a small `ax.error` envelope rather than
+  /// silently dropping the connection as a bare `nil` would.
   ///
-  /// Static and internal rather than private so `SessionTests` can exercise the size guard
-  /// directly, without a live socket.
+  /// Static and internal rather than private so `SessionTests` can exercise it directly,
+  /// without a live socket.
   static func encodeResponse(_ response: WireResponse) -> Data? {
-    if let payload = encodeFrame(response), payload.count <= maxLineBytes {
+    if let payload = encodeFrame(response) {
       return payload
     }
     return encodeFrame(
       WireResponse.failure(
         id: response.id,
-        error: AgentError(
-          code: "ax.error",
-          message: "Response exceeded the \(maxLineBytes)-byte wire frame limit")))
+        error: AgentError(code: "ax.error", message: "The response could not be encoded")))
   }
 
   private static func encodeFrame(_ response: WireResponse) -> Data? {

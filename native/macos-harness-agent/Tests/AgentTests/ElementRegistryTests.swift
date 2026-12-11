@@ -107,4 +107,16 @@ final class ElementRegistryTests: XCTestCase {
     }
     XCTAssertEqual(seen.count, 10_000)
   }
+
+  func testEveryRegistrationResolvesUntilAReset() {
+    // Past 50,000 live registrations the oldest were evicted, so a handle from early in a large
+    // search stopped resolving.
+    let registry = ElementRegistry()
+    let first = NSObject()
+    let firstHandle = registry.register(first)
+    for _ in 0..<60_000 {
+      _ = registry.register(NSObject())
+    }
+    XCTAssertTrue(registry.resolve(firstHandle) === first)
+  }
 }

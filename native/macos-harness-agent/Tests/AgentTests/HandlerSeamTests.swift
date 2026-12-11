@@ -123,14 +123,15 @@ final class HandlerSeamTests: XCTestCase {
       "ping must report ProcessInfo.processInfo.processIdentifier, not a stale or borrowed pid")
   }
 
-  // MARK: - Request bounds (ax_query / ax_press / ax_element_get / ax_element_set)
+  // MARK: - Request validation (ax_query / ax_press / ax_element_get / ax_element_set)
   //
   // Every test below runs with `trustCheck: { true }` so a request that survives this file's
-  // own bounds validation proceeds into `AXExecutor`, whose *own* trust check always calls
-  // the real, non-injectable `AXIsProcessTrusted()` — guaranteed `false` on a CI runner that
-  // has never granted Accessibility access (see the file-level doc comment above). That makes
-  // `permission.accessibility` proof a request passed this file's bounds gate, and
-  // `bad_request` proof it did not, without ever touching real AX state or a live target pid.
+  // own validation proceeds into `AXExecutor`, whose *own* trust check always calls the real,
+  // non-injectable `AXIsProcessTrusted()` — `false` on a CI runner that has never granted
+  // Accessibility access (see the file-level doc comment above). That makes any code but
+  // `bad_request` proof a request passed this file's validation, and `bad_request` proof it
+  // did not, without ever depending on what a live target answers. Sizes and counts are the
+  // caller's: only a value of the wrong shape is refused.
 
   private func axQueryResponse(_ extraParams: [String: JSONValue]) -> WireResponse {
     var params = extraParams
@@ -139,16 +140,12 @@ final class HandlerSeamTests: XCTestCase {
     return handlers.handle(WireRequest(v: 1, id: 1, op: "ax_query", params: .object(params)))
   }
 
-  func testQueryAcceptsMaxNodesAtTheCeiling() {
-    let response = axQueryResponse(["max_nodes": .number(5000)])
-    XCTAssertNotEqual(
-      response.error?.code, "bad_request",
-      "max_nodes at the 5000 ceiling must pass bounds validation")
-  }
-
-  func testQueryRejectsMaxNodesAboveTheCeiling() {
-    let response = axQueryResponse(["max_nodes": .number(5001)])
-    XCTAssertEqual(response.error?.code, "bad_request")
+  func testQueryAcceptsMaxNodesOfAnySize() {
+    // max_nodes above 5,000 was refused.
+    for value in [5_001.0, 1_000_000] {
+      let response = axQueryResponse(["max_nodes": .number(value)])
+      XCTAssertNotEqual(response.error?.code, "bad_request", "max_nodes \(value)")
+    }
   }
 
   func testQueryRejectsNonPositiveMaxNodes() {
@@ -159,21 +156,18 @@ final class HandlerSeamTests: XCTestCase {
     }
   }
 
-  func testQueryAcceptsLimitAtTheCeiling() {
-    let response = axQueryResponse(["limit": .number(1000)])
-    XCTAssertNotEqual(response.error?.code, "bad_request")
+  func testQueryAcceptsLimitOfAnySize() {
+    // A limit above 1,000 was refused.
+    for value in [1_001.0, 100_000] {
+      let response = axQueryResponse(["limit": .number(value)])
+      XCTAssertNotEqual(response.error?.code, "bad_request", "limit \(value)")
+    }
   }
 
-  func testQueryRejectsLimitAboveTheCeiling() {
-    let response = axQueryResponse(["limit": .number(1001)])
-    XCTAssertEqual(response.error?.code, "bad_request")
-  }
-
-  func testQueryAcceptsNegativeLimitMappedToMaxNodes() {
-    let response = axQueryResponse(["limit": .number(-1), "max_nodes": .number(2000)])
+  func testQueryAcceptsNegativeLimitAsNoLimit() {
+    let response = axQueryResponse(["limit": .number(-1)])
     XCTAssertNotEqual(
-      response.error?.code, "bad_request",
-      "a negative limit maps to max_nodes rather than being rejected")
+      response.error?.code, "bad_request", "a negative limit means every match, not an error")
   }
 
   func testQueryAcceptsZeroLimit() {
@@ -183,15 +177,10 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
-  func testQueryRejectsOversizedAttributesArray() {
-    let tooMany = (0..<65).map { JSONValue.string("AXAttr\($0)") }
-    let response = axQueryResponse(["attributes": .array(tooMany)])
-    XCTAssertEqual(response.error?.code, "bad_request")
-  }
-
-  func testQueryAcceptsAttributesArrayAtTheCountCeiling() {
-    let exactlyMax = (0..<64).map { JSONValue.string("AXAttr\($0)") }
-    let response = axQueryResponse(["attributes": .array(exactlyMax)])
+  func testQueryAcceptsAttributesArrayOfAnyLength() {
+    // More than 64 attributes were refused.
+    let many = (0..<65).map { JSONValue.string("AXAttr\($0)") }
+    let response = axQueryResponse(["attributes": .array(many)])
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
@@ -200,36 +189,33 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertEqual(response.error?.code, "bad_request")
   }
 
-  func testQueryRejectsOversizedAttributeName() {
-    let overlong = String(repeating: "x", count: 257)
-    let response = axQueryResponse(["attributes": .array([.string(overlong)])])
-    XCTAssertEqual(response.error?.code, "bad_request")
-  }
-
-  func testQueryAcceptsAttributeNameAtTheByteCeiling() {
-    let exactlyMax = String(repeating: "x", count: 256)
-    let response = axQueryResponse(["attributes": .array([.string(exactlyMax)])])
+  func testQueryAcceptsAttributeNameOfAnyLength() {
+    // An attribute name over 256 bytes was refused.
+    let long = String(repeating: "x", count: 257)
+    let response = axQueryResponse(["attributes": .array([.string(long)])])
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
-  func testQueryRejectsOversizedText() {
-    let overlong = String(repeating: "x", count: 1024 * 1024 + 1)
-    let response = axQueryResponse(["text": .string(overlong)])
-    XCTAssertEqual(response.error?.code, "bad_request")
-  }
-
-  func testQueryAcceptsTextAtTheByteCeiling() {
-    let exactlyMax = String(repeating: "x", count: 1024 * 1024)
-    let response = axQueryResponse(["text": .string(exactlyMax)])
+  func testQueryAcceptsTextOfAnyLength() {
+    // Search text over 1 MiB was refused.
+    let long = String(repeating: "x", count: 1024 * 1024 + 1)
+    let response = axQueryResponse(["text": .string(long)])
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
-  func testQueryRejectsOutOfRangeMessagingTimeout() {
-    let outOfRangeTimeouts: [Double] = [0, 0.009, 6.001, -1]
-    for value in outOfRangeTimeouts {
+  func testQueryRejectsNonPositiveMessagingTimeout() {
+    for value in [0.0, -1] {
       let response = axQueryResponse(["messaging_timeout": .number(value)])
       XCTAssertEqual(
         response.error?.code, "bad_request", "messaging_timeout \(value) must be rejected")
+    }
+  }
+
+  func testQueryAcceptsAnyPositiveMessagingTimeout() {
+    // A timeout outside 0.01...6 seconds was refused.
+    for value in [0.009, 6.001, 60] {
+      let response = axQueryResponse(["messaging_timeout": .number(value)])
+      XCTAssertNotEqual(response.error?.code, "bad_request", "messaging_timeout \(value)")
     }
   }
 
@@ -238,11 +224,6 @@ final class HandlerSeamTests: XCTestCase {
       let response = axQueryResponse(["messaging_timeout": .number(value)])
       XCTAssertEqual(response.error?.code, "bad_request")
     }
-  }
-
-  func testQueryAcceptsMessagingTimeoutWithinRange() {
-    let response = axQueryResponse(["messaging_timeout": .number(3.0)])
-    XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
   func testQueryRejectsEmptyExactSelector() {
@@ -260,10 +241,11 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertEqual(response.error?.code, "bad_request")
   }
 
-  func testQueryRejectsOversizedExactSelector() {
-    let overlong = String(repeating: "x", count: 1024 * 1024 + 1)
-    let response = axQueryResponse(["title": .string(overlong)])
-    XCTAssertEqual(response.error?.code, "bad_request")
+  func testQueryAcceptsExactSelectorOfAnyLength() {
+    // An exact selector over 1 MiB was refused.
+    let long = String(repeating: "x", count: 1024 * 1024 + 1)
+    let response = axQueryResponse(["title": .string(long)])
+    XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
   func testQueryAcceptsExactSelectorsWithoutText() {
@@ -291,14 +273,15 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertEqual(response.error?.code, "bad_request")
   }
 
-  func testElementGetRejectsOversizedAttributesArray() {
+  func testElementGetAcceptsAttributesArrayOfAnyLength() {
+    // More than 64 attributes were refused.
     let handlers = AgentHandlers(trustCheck: { true })
-    let tooMany = (0..<65).map { JSONValue.string("AXAttr\($0)") }
+    let many = (0..<65).map { JSONValue.string("AXAttr\($0)") }
     let response = handlers.handle(
       WireRequest(
         v: 1, id: 1, op: "ax_element_get",
-        params: .object(["handle": .number(1), "attributes": .array(tooMany)])))
-    XCTAssertEqual(response.error?.code, "bad_request")
+        params: .object(["handle": .number(1), "attributes": .array(many)])))
+    XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
   func testElementGetValueRequiresAnAttributeName() {
@@ -311,27 +294,27 @@ final class HandlerSeamTests: XCTestCase {
     XCTAssertEqual(response.error?.code, "bad_request")
   }
 
-  func testElementSetRejectsOversizedAttributeName() {
+  func testElementSetAcceptsAttributeNameOfAnyLength() {
+    // An attribute name over 256 bytes was refused.
     let handlers = AgentHandlers(trustCheck: { true })
-    let overlong = String(repeating: "x", count: 257)
+    let long = String(repeating: "x", count: 257)
     let response = handlers.handle(
       WireRequest(
         v: 1, id: 1, op: "ax_element_set",
         params: .object([
-          "handle": .number(1), "attribute": .string(overlong), "value": .string("x"),
+          "handle": .number(1), "attribute": .string(long), "value": .string("x"),
         ])))
-    XCTAssertEqual(response.error?.code, "bad_request")
+    XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 
-  func testElementSetAcceptsAttributeNameAtTheByteCeiling() {
+  func testUnansweredAppsAcceptsAnyNumberOfPids() {
+    // More than 4,096 pids were refused.
     let handlers = AgentHandlers(trustCheck: { true })
-    let exactlyMax = String(repeating: "x", count: 256)
+    let pids = [JSONValue](repeating: .number(1), count: 4_097)
     let response = handlers.handle(
       WireRequest(
-        v: 1, id: 1, op: "ax_element_set",
-        params: .object([
-          "handle": .number(1), "attribute": .string(exactlyMax), "value": .string("x"),
-        ])))
+        v: 1, id: 1, op: "ax_unanswered_apps",
+        params: .object(["pids": .array(pids), "messaging_timeout": .number(0.01)])))
     XCTAssertNotEqual(response.error?.code, "bad_request")
   }
 }

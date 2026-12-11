@@ -875,7 +875,7 @@ tier; the first two never trigger a rebuild. PyPI wheels ship a universal2
 the third tier; building it yourself requires the Xcode Command Line Tools.
 
 Only a fixed, narrow set of calls ever cross the socket: `list_apps`, the
-bounded `ax.query`/`ax.query_all` search, `ax.press`, and the element
+`ax.query`/`ax.query_all` search, `ax.press`, and the element
 primitives `ax.get`/`ax.get_attributes`, `ax.set`, and `ax.perform` once you
 already hold an `element_index`. Screenshots, keyboard and pointer input, the
 focus sample behind `key`/`click`/`type` receipts, the animated pointer

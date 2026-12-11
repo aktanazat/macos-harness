@@ -275,7 +275,6 @@ final class MainTests: XCTestCase {
 
   func testExitCodeIsNonZeroForProtocolAndTransportFailures() {
     XCTAssertEqual(Main.exitCode(for: .socketSetupFailed), 1)
-    XCTAssertEqual(Main.exitCode(for: .frameTooLarge), 1)
     XCTAssertEqual(Main.exitCode(for: .writeFailed), 1)
   }
 }

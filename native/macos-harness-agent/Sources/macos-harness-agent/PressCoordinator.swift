@@ -4,50 +4,46 @@ import Foundation
 /// Resolves and presses exactly one AX target on behalf of the `ax_press` wire operation.
 ///
 /// `PressCoordinator` never activates or raises an application itself — the injected `search`
-/// closure is expected to already be scoped to the target process, and is bounded by the limit
-/// this coordinator asks for (`searchLimit(text:)`): two is just enough to prove ambiguity
-/// without paying for an unbounded search, and a search with text reads `labelSearchLimit`
-/// matches so `soleLabelMatch` can settle a substring tie, exactly like `MacOS.ax_wait` in
-/// `macos.py`. This coordinator's own job is narrower — fail closed on anything but exactly
-/// one AXPress-capable match, then sample frontmost state immediately before and immediately
-/// after delegating to the injected `performPress` closure, reporting `focus.changed` only when
+/// closure is expected to already be scoped to the target process, and reads the matches this
+/// coordinator asks for (`searchLimit(text:)`): two is just enough to prove ambiguity, and a
+/// search with text reads every match so `soleLabelMatch` can settle a substring tie, exactly
+/// like `MacOS.ax_wait` in `macos.py`. This coordinator's own job is narrower — fail closed on
+/// anything but exactly one AXPress-capable match, then sample frontmost state immediately
+/// before and immediately after delegating to the injected `performPress` closure, reporting
+/// `focus.changed` only when
 /// the target process was not already frontmost immediately before the press but became
 /// frontmost immediately after it. That mirrors `MacOS._guard_focus` in `macos.py` one for one:
 /// the press has already happened by the time focus is judged, so a background target that
 /// steals focus is reported as an error even though its action already ran.
 enum PressCoordinator {
 
-  /// How many matches a press with search text reads: enough for `soleLabelMatch` to see every
-  /// candidate a label search plausibly finds ("Allow" also finds "Don't Allow"). Mirrors
-  /// `_AX_LABEL_SEARCH_LIMIT` in `macos.py`.
-  static let labelSearchLimit = 20
-
   struct Dependencies {
-    /// Finds at most `limit` candidate elements to press, with whether the search saw every
-    /// candidate. Expected to already be scoped to the target process.
-    let search: (_ limit: Int) throws -> AXExecutor.QueryResult
+    /// Finds the candidate elements to press -- at most `limit` of them, every one when
+    /// `limit` is `nil` -- with whether the search saw every candidate. Expected to already be
+    /// scoped to the target process.
+    let search: (_ limit: Int?) throws -> AXExecutor.QueryResult
     /// Samples the current frontmost application's pid, or `nil` if none.
     let frontmostPID: () -> pid_t?
     /// Performs the actual `AXPress` action on the resolved element.
     let performPress: (ElementDescriptor) throws -> Void
   }
 
-  /// The press search limit: `labelSearchLimit` with search text, otherwise two.
-  static func searchLimit(text: String?) -> Int {
+  /// The press search limit: every match (`nil`) with search text, so a whole label can settle
+  /// a tie among them ("Allow" also finds "Don't Allow"), otherwise two.
+  static func searchLimit(text: String?) -> Int? {
     guard let text, !text.isEmpty else { return 2 }
-    return labelSearchLimit
+    return nil
   }
 
   /// The one match whose whole `title` or `description` is exactly `text`, when the search shows
-  /// no other match can be: it stopped short of `limit` (an unread match could be a second exact
-  /// label) and, when `strict`, was complete. Text is a substring search, so "Allow" also finds
-  /// "Don't Allow"; two exact labels, or none, stay ambiguous. Mirrors
-  /// `MacOS._sole_label_match` in `macos.py`.
+  /// no other match can be: when `strict`, it was complete. Text is a substring search, so
+  /// "Allow" also finds "Don't Allow"; two exact labels, or none, stay ambiguous. A search with
+  /// text reads every match, so no unread match can be a second exact label. Mirrors
+  /// `MacOS._settle_tie` in `macos.py`.
   static func soleLabelMatch(
-    text: String?, in result: AXExecutor.QueryResult, limit: Int, strict: Bool
+    text: String?, in result: AXExecutor.QueryResult, strict: Bool
   ) -> ElementDescriptor? {
-    guard let text, !text.isEmpty, result.matches.count < limit, result.complete || !strict
-    else { return nil }
+    guard let text, !text.isEmpty, result.complete || !strict else { return nil }
     let label = JSONValue.string(text)
     let labelled = result.matches.filter {
       $0.fields["title"] == label || $0.fields["description"] == label
@@ -107,9 +103,7 @@ enum PressCoordinator {
         )
       }
       match = matches[0]
-    } else if let labelled = soleLabelMatch(
-      text: text, in: result, limit: limit, strict: strict)
-    {
+    } else if let labelled = soleLabelMatch(text: text, in: result, strict: strict) {
       match = labelled
     } else {
       throw AgentError(

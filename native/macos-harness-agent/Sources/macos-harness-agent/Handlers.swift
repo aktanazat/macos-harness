@@ -132,7 +132,7 @@ final class AgentHandlers {
   /// the result's `pids` are the ones that did not answer, in the order asked.
   private func handleUnansweredApps(params: JSONValue) throws -> JSONValue {
     let pids = try Self.requiredPIDs(params, "pids")
-    guard let messagingTimeout = try Self.boundedMessagingTimeout(params) else {
+    guard let messagingTimeout = try Self.messagingTimeout(params) else {
       throw AgentError(code: "bad_request", message: "Missing \"messaging_timeout\" parameter")
     }
     let silent = executor.unansweredPIDs(pids, messagingTimeout: messagingTimeout)
@@ -155,17 +155,17 @@ final class AgentHandlers {
   private func handleQuery(params: JSONValue) throws -> JSONValue {
     let appPid = try Self.requiredPID(params, "app_pid")
     let searchKey = Self.string(params, "search_key") ?? "AXAnyTypeSearchKey"
-    let text = try Self.boundedText(params)
-    let exact = try Self.boundedExactSelector(params)
+    let text = try Self.searchText(params)
+    let exact = try Self.exactSelector(params)
     let visibleOnly = Self.bool(params, "visible_only", default: false)
     let direction = Self.string(params, "direction") ?? "next"
     let immediateDescendantsOnly = Self.bool(params, "immediate_descendants_only", default: false)
-    let attributes = try Self.boundedAttributes(params, default: Self.defaultAttributes)
+    let attributes = try Self.attributeNames(params, default: Self.defaultAttributes)
     let includeActions = Self.bool(params, "include_actions", default: true)
-    let maxNodes = try Self.boundedMaxNodes(params, default: 5000)
-    let limit = try Self.boundedLimit(params, effectiveMaxNodes: maxNodes)
+    let maxNodes = try Self.nodeBudget(params)
+    let limit = try Self.resultLimit(params)
     let resetElements = Self.bool(params, "reset_elements", default: true)
-    let messagingTimeout = try Self.boundedMessagingTimeout(params)
+    let messagingTimeout = try Self.messagingTimeout(params)
     let enhance = Self.bool(params, "enhance", default: true)
 
     // "Query resets registry when requested": honor the caller's reset_elements, unlike
@@ -205,14 +205,14 @@ final class AgentHandlers {
   private func handlePress(params: JSONValue) throws -> JSONValue {
     let targetPID = try Self.requiredPID(params, "app_pid")
     let searchKey = Self.string(params, "search_key") ?? "AXAnyTypeSearchKey"
-    let text = try Self.boundedText(params)
-    let exact = try Self.boundedExactSelector(params)
+    let text = try Self.searchText(params)
+    let exact = try Self.exactSelector(params)
     let visibleOnly = Self.bool(params, "visible_only", default: true)
     let direction = Self.string(params, "direction") ?? "next"
     let immediateDescendantsOnly = Self.bool(params, "immediate_descendants_only", default: false)
-    let attributes = try Self.boundedAttributes(params, default: Self.defaultSafeAttributes)
-    let maxNodes = try Self.boundedMaxNodes(params, default: 5000)
-    let messagingTimeout = try Self.boundedMessagingTimeout(params)
+    let attributes = try Self.attributeNames(params, default: Self.defaultSafeAttributes)
+    let maxNodes = try Self.nodeBudget(params)
+    let messagingTimeout = try Self.messagingTimeout(params)
     let deadline: Double?
     switch params["action_deadline"] {
     case .null?: deadline = nil
@@ -261,7 +261,7 @@ final class AgentHandlers {
 
   private func handleElementGet(params: JSONValue) throws -> JSONValue {
     let handle = try Self.requiredInt(params, "handle")
-    let attributes = try Self.boundedAttributes(params, default: [])
+    let attributes = try Self.attributeNames(params, default: [])
     let values = try executor.get(handle: handle, attributes: attributes, registry: registry)
     return .object(["attributes": .object(values)])
   }
@@ -272,14 +272,14 @@ final class AgentHandlers {
   /// the result.
   private func handleElementGetValue(params: JSONValue) throws -> JSONValue {
     let handle = try Self.requiredInt(params, "handle")
-    let attribute = try Self.requiredAttributeName(params, "attribute")
+    let attribute = try Self.requiredString(params, "attribute")
     let value = try executor.getValue(handle: handle, attribute: attribute, registry: registry)
     return .object(["value": value])
   }
 
   private func handleElementSet(params: JSONValue) throws -> JSONValue {
     let handle = try Self.requiredInt(params, "handle")
-    let attribute = try Self.requiredAttributeName(params, "attribute")
+    let attribute = try Self.requiredString(params, "attribute")
     let value = params["value"] ?? .null
     try executor.set(handle: handle, attribute: attribute, value: value, registry: registry)
     return .object([:])
@@ -297,25 +297,13 @@ final class AgentHandlers {
   // Every helper reads from the request's `params` (itself a `JSONValue`, normally `.object`)
   // via its `subscript(key:)` and the `*Value` accessors from `JSONValue.swift`. Numeric
   // fields never go through a bare `Int(Double)`; they go through `Int(exactly:)`/
-  // `pid_t(exactly:)` so a malformed or hostile wire number fails closed with `bad_request`
-  // instead of crashing the process.
-  //
-  // The `bounded*` helpers below additionally enforce this agent's request/output ceilings —
-  // independent of whatever bound the Python client applies on its own side, since a hostile
-  // or buggy client can talk to this socket directly. Each one rejects a *present* value that
-  // violates its ceiling with `bad_request` rather than silently clamping or dropping it, so a
-  // caller never mistakes a silently narrowed request for the one it actually sent. An absent
-  // key or an explicit JSON `null` both mean "use the default," exactly like every other wire
-  // parameter accessor in this file already treats them — `isPresent` is what distinguishes
+  // `pid_t(exactly:)` so a malformed wire number fails closed with `bad_request` instead of
+  // crashing the process. A present value of the wrong shape is a `bad_request`, never
+  // silently dropped or narrowed. Sizes and counts are the caller's: the only peer is the
+  // harness process that made this socket pair (see `Session`), so nothing here caps them,
+  // and a search a caller's own bound cuts short says so through `complete`. An absent key or
+  // an explicit JSON `null` both mean "use the default" -- `isPresent` is what distinguishes
   // that case from a present-but-wrong-shaped value.
-
-  private static let maxNodesCeiling = 5_000
-  private static let limitCeiling = 1_000
-  private static let attributesCountCeiling = 64
-  private static let attributeNameByteCeiling = 256
-  private static let textByteCeiling = 1024 * 1024
-  private static let messagingTimeoutRange = 0.01...6.0
-  private static let pidsCountCeiling = 4_096
 
   private static func requiredString(_ params: JSONValue, _ key: String) throws -> String {
     guard let value = params[key]?.stringValue else {
@@ -338,12 +326,10 @@ final class AgentHandlers {
     return value
   }
 
-  /// A wire array of positive pids, at most `pidsCountCeiling` of them.
+  /// A wire array of positive pids.
   private static func requiredPIDs(_ params: JSONValue, _ key: String) throws -> [pid_t] {
-    guard let items = params[key]?.arrayValue, items.count <= pidsCountCeiling else {
-      throw AgentError(
-        code: "bad_request",
-        message: "\"\(key)\" must be an array of at most \(pidsCountCeiling) pids")
+    guard let items = params[key]?.arrayValue else {
+      throw AgentError(code: "bad_request", message: "\"\(key)\" must be an array of pids")
     }
     return try items.map { item in
       guard let raw = item.numberValue, let pid = pid_t(exactly: raw), pid > 0 else {
@@ -351,19 +337,6 @@ final class AgentHandlers {
       }
       return pid
     }
-  }
-
-  /// A single wire-supplied AX attribute name (currently just `ax_element_set`'s `attribute`
-  /// field): non-empty per `requiredString`, and bounded by the same
-  /// `attributeNameByteCeiling` every entry of an `attributes` array is bounded by below.
-  private static func requiredAttributeName(_ params: JSONValue, _ key: String) throws -> String {
-    let name = try requiredString(params, key)
-    guard name.utf8.count <= attributeNameByteCeiling else {
-      throw AgentError(
-        code: "bad_request",
-        message: "\"\(key)\" must not exceed \(attributeNameByteCeiling) UTF-8 bytes")
-    }
-    return name
   }
 
   private static func string(_ params: JSONValue, _ key: String) -> String? {
@@ -380,99 +353,62 @@ final class AgentHandlers {
     return !value.isNull
   }
 
-  /// `max_nodes`: absent (or `null`) defaults to `defaultValue`; present must be a positive
-  /// integer no greater than `maxNodesCeiling`.
-  private static func boundedMaxNodes(
-    _ params: JSONValue, default defaultValue: Int
-  ) throws -> Int {
-    guard isPresent(params, "max_nodes") else { return defaultValue }
-    guard let raw = params["max_nodes"]?.numberValue, let value = Int(exactly: raw),
-      (1...maxNodesCeiling).contains(value)
+  /// `max_nodes`: absent (or `null`) is no node budget, a search of the whole tree; present
+  /// must be a positive integer, and a search it cuts short says so through `complete`.
+  private static func nodeBudget(_ params: JSONValue) throws -> Int? {
+    guard isPresent(params, "max_nodes") else { return nil }
+    guard let raw = params["max_nodes"]?.numberValue, let value = Int(exactly: raw), value > 0
     else {
-      throw AgentError(
-        code: "bad_request",
-        message: "\"max_nodes\" must be an integer in 1...\(maxNodesCeiling)")
+      throw AgentError(code: "bad_request", message: "\"max_nodes\" must be a positive integer")
     }
     return value
   }
 
-  /// `limit`: absent (or `null`) maps to `effectiveMaxNodes`, matching how a negative value
-  /// maps below — an unbounded/"unlimited" request is capped at the traversal's own
-  /// `max_nodes` ceiling rather than left truly unlimited. A present value must be an integer
-  /// no greater than `limitCeiling`; zero is a valid "return nothing" request rather than an
-  /// error, matching `AXExecutor.boundedSearch`'s own `resultLimit > 0 else { return [] }`.
-  private static func boundedLimit(_ params: JSONValue, effectiveMaxNodes: Int) throws -> Int {
-    guard isPresent(params, "limit") else { return effectiveMaxNodes }
+  /// `limit`: absent (or `null`) or negative is no limit, every match; zero is a valid "return
+  /// nothing" request rather than an error, matching `AXExecutor.boundedSearch`.
+  private static func resultLimit(_ params: JSONValue) throws -> Int? {
+    guard isPresent(params, "limit") else { return nil }
     guard let raw = params["limit"]?.numberValue, let value = Int(exactly: raw) else {
       throw AgentError(code: "bad_request", message: "\"limit\" must be an integer")
     }
-    guard value <= limitCeiling else {
-      throw AgentError(code: "bad_request", message: "\"limit\" must not exceed \(limitCeiling)")
-    }
-    return value < 0 ? effectiveMaxNodes : value
+    return value < 0 ? nil : value
   }
 
   /// `attributes`: absent (or `null`) defaults to `defaultValue`; present must be an array of
-  /// strings, no more than `attributesCountCeiling` of them, each no longer than
-  /// `attributeNameByteCeiling` UTF-8 bytes. Unlike the pre-hardening `stringArray` helper this
-  /// replaces, a present-but-malformed entry is a `bad_request`, never silently dropped.
-  private static func boundedAttributes(
+  /// strings, and a present-but-malformed entry is a `bad_request`, never silently dropped.
+  private static func attributeNames(
     _ params: JSONValue, default defaultValue: [String]
   ) throws -> [String] {
     guard isPresent(params, "attributes") else { return defaultValue }
     guard let array = params["attributes"]?.arrayValue else {
       throw AgentError(code: "bad_request", message: "\"attributes\" must be an array of strings")
     }
-    guard array.count <= attributesCountCeiling else {
-      throw AgentError(
-        code: "bad_request",
-        message: "\"attributes\" must not exceed \(attributesCountCeiling) entries")
-    }
-    var names: [String] = []
-    names.reserveCapacity(array.count)
-    for element in array {
+    return try array.map { element in
       guard let name = element.stringValue else {
         throw AgentError(code: "bad_request", message: "\"attributes\" entries must be strings")
       }
-      guard name.utf8.count <= attributeNameByteCeiling else {
-        throw AgentError(
-          code: "bad_request",
-          message:
-            "\"attributes\" entries must not exceed \(attributeNameByteCeiling) UTF-8 bytes")
-      }
-      names.append(name)
+      return name
     }
-    return names
   }
 
-  /// `text`: absent (or `null`) means no text filter at all; present must be a string no
-  /// longer than `textByteCeiling` UTF-8 bytes.
-  private static func boundedText(_ params: JSONValue) throws -> String? {
+  /// `text`: absent (or `null`) means no text filter at all; present must be a string.
+  private static func searchText(_ params: JSONValue) throws -> String? {
     guard isPresent(params, "text") else { return nil }
     guard let text = params["text"]?.stringValue else {
       throw AgentError(code: "bad_request", message: "\"text\" must be a string")
-    }
-    guard text.utf8.count <= textByteCeiling else {
-      throw AgentError(
-        code: "bad_request", message: "\"text\" must not exceed \(textByteCeiling) UTF-8 bytes")
     }
     return text
   }
 
   /// `title`/`identifier`/`description`: each absent (or `null`) means that exact selector
-  /// is unset; present must be a non-empty string no longer than `textByteCeiling` UTF-8
-  /// bytes, matching `validate_exact_selectors` in `receipts.py` -- an empty string could
-  /// never equal an attribute a search keeps, so it is a bad request rather than a silent
-  /// never-match.
-  private static func boundedExactSelector(_ params: JSONValue) throws -> AXExecutor.ExactSelector {
+  /// is unset; present must be a non-empty string, matching `validate_exact_selectors` in
+  /// `receipts.py` -- an empty string could never equal an attribute a search keeps, so it is
+  /// a bad request rather than a silent never-match.
+  private static func exactSelector(_ params: JSONValue) throws -> AXExecutor.ExactSelector {
     func field(_ key: String) throws -> String? {
       guard isPresent(params, key) else { return nil }
       guard let value = params[key]?.stringValue, !value.isEmpty else {
         throw AgentError(code: "bad_request", message: "\"\(key)\" must be a non-empty string")
-      }
-      guard value.utf8.count <= textByteCeiling else {
-        throw AgentError(
-          code: "bad_request", message: "\"\(key)\" must not exceed \(textByteCeiling) UTF-8 bytes")
       }
       return value
     }
@@ -482,17 +418,13 @@ final class AgentHandlers {
   }
 
   /// `messaging_timeout`: absent (or `null`) leaves the per-element messaging timeout at its
-  /// AX-API default; present must be a finite number within `messagingTimeoutRange`.
-  private static func boundedMessagingTimeout(_ params: JSONValue) throws -> Double? {
+  /// AX-API default; present must be a finite number above zero, since
+  /// `AXUIElementSetMessagingTimeout` reads zero as "back to the default".
+  private static func messagingTimeout(_ params: JSONValue) throws -> Double? {
     guard isPresent(params, "messaging_timeout") else { return nil }
-    guard let value = params["messaging_timeout"]?.numberValue, value.isFinite,
-      messagingTimeoutRange.contains(value)
-    else {
+    guard let value = params["messaging_timeout"]?.numberValue, value.isFinite, value > 0 else {
       throw AgentError(
-        code: "bad_request",
-        message:
-          "\"messaging_timeout\" must be a finite number in "
-          + "\(messagingTimeoutRange.lowerBound)...\(messagingTimeoutRange.upperBound)")
+        code: "bad_request", message: "\"messaging_timeout\" must be a finite number above 0")
     }
     return value
   }

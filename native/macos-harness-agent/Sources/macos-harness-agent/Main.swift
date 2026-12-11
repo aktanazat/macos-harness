@@ -8,9 +8,9 @@ import Foundation
 /// There is no listener and no `accept(2)` anywhere in this executable: the parent process creates
 /// both ends of the connection itself with `socketpair(2)` before this executable is even exec'd,
 /// and hands this process only its half. This process's entire job is to serve that one connection
-/// until the peer disconnects, an oversized frame makes the connection unrecoverable, a response
-/// fails to write, or the connection's `SIGPIPE` guard cannot be armed — every one of those
-/// directly ends this process; see `Session.StopReason` and `exitCode(for:)`.
+/// until the peer disconnects, a response fails to write, or the connection's `SIGPIPE` guard
+/// cannot be armed — every one of those directly ends this process; see `Session.StopReason` and
+/// `exitCode(for:)`.
 ///
 /// A `SIGTERM`/`SIGINT` is left at its default disposition (terminate the process) rather than
 /// trapped: there is no listening socket file, pidfile, or other filesystem state left to
@@ -131,7 +131,7 @@ struct Main {
   }
 
   /// Maps how a session ended to this process's own exit status: a clean peer disconnect exits `0`;
-  /// an oversized frame, a failed write, or a `SIGPIPE`-guard setup failure exits `1`, so whatever
+  /// a failed write or a `SIGPIPE`-guard setup failure exits `1`, so whatever
   /// supervises this process — the parent that created the connection in the first place — can tell
   /// an ordinary close from one it should be surprised by. Internal rather than private so
   /// `MainTests` can verify the mapping without ever calling `exit(_:)` itself.
@@ -139,7 +139,7 @@ struct Main {
     switch reason {
     case .peerDisconnected:
       return 0
-    case .socketSetupFailed, .frameTooLarge, .writeFailed:
+    case .socketSetupFailed, .writeFailed:
       return 1
     }
   }

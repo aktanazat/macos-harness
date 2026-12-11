@@ -19,7 +19,7 @@ import XCTest
 //
 // Ranking mirrors the Python client 1:1 (src/macos_harness/macos.py `_resolve_app`): an exact
 // case-insensitive match against pid/name/bundle id/path beats any merely-substring match,
-// ambiguity names are capped at eight, and no candidates at all is app.not_found.
+// ambiguity names every candidate, and no candidates at all is app.not_found.
 
 final class ApplicationResolverTests: XCTestCase {
 
@@ -99,16 +99,17 @@ final class ApplicationResolverTests: XCTestCase {
       try AppResolver.resolve(query: "Notes", candidates: apps), equals: "app.ambiguous")
   }
 
-  func testAmbiguousMessageListsNamesCappedAtEight() {
+  func testAmbiguousMessageNamesEveryCandidate() {
+    // An ambiguity report named at most eight candidates.
     let apps = (1...10).map { candidate("Notes", pid: pid_t($0)) }
     XCTAssertThrowsError(try AppResolver.resolve(query: "Notes", candidates: apps)) { error in
       guard let agentError = error as? AgentError else {
         return XCTFail("expected an AgentError, got \(error)")
       }
       XCTAssertEqual(agentError.code, "app.ambiguous")
-      let listedNames = agentError.message.components(separatedBy: ", ")
-      XCTAssertLessThanOrEqual(
-        listedNames.count, 8, "ambiguity report must cap the candidate list at eight")
+      for pid in 1...10 {
+        XCTAssertTrue(agentError.message.contains("Notes (\(pid))"), "pid \(pid) is named")
+      }
     }
   }
 

@@ -49,13 +49,6 @@ from .receipts import JSONValue
 #: exact selectors and search completeness to ``ax_query``/``ax_press``.
 PROTOCOL_VERSION = 2
 
-#: Hard cap on a single NDJSON line -- content plus its terminating
-#: newline -- matching the agent's own line cap. Enforced while *reading*
-#: (bounds a hostile/buggy agent's response, and the newline is always
-#: counted as part of the cap) and while *writing* (bounds an oversized
-#: request, newline included, before it ever reaches the socket).
-MAX_LINE_BYTES = 8 * 1024 * 1024
-
 _RECV_CHUNK = 65536
 
 #: Default timeout for the initial handshake ping a fresh ``connect()``
@@ -74,19 +67,14 @@ class NativeProtocolError(MacOSError):
     """Handshake, framing, or transport failure talking to the native agent.
 
     Distinct from the wire-mapped exceptions below: this is raised for
-    problems with the *channel* itself (bad JSON, an oversized line, a
-    protocol-version mismatch, an ``expected_pid`` identity mismatch, a
-    response id desync, a request this client refused to ever send
-    because it was too large) rather than an error the agent deliberately
-    reported about an AX operation. ``NativeConnectionError`` below is
-    the one subclass raised for a plain failure to ever obtain a usable
-    response at the transport level. Every other channel problem here
-    means either a complete response frame *was* received and something
-    about its content is wrong, or this client rejected a request
-    locally before ever transmitting it -- not, as such, that "a real
-    request already reached some process": a request too large to send
-    never reaches anything. Either way it is a hard failure, never
-    grounds for a silent fallback or retry.
+    problems with the *channel* itself (bad JSON, a protocol-version
+    mismatch, an ``expected_pid`` identity mismatch, a response id desync)
+    rather than an error the agent deliberately reported about an AX
+    operation. ``NativeConnectionError`` below is the one subclass raised
+    for a plain failure to ever obtain a usable response at the transport
+    level. Every other channel problem here means a complete response
+    frame *was* received and something about its content is wrong. Either
+    way it is a hard failure, never grounds for a silent fallback or retry.
     """
 
 
@@ -98,9 +86,7 @@ class NativeConnectionError(NativeProtocolError):
     peer was already gone (or never listening) by the time this client
     tried to use it, sending or reading a request/response failed
     outright, the connection was closed (EOF) before a full line came
-    back, it timed out before one did, or the peer sent more than the
-    line cap (including its own terminating newline) without ever
-    completing a line. This is the one native-agent failure
+    back, or it timed out before one did. This is the one native-agent failure
     ``backend="auto"`` callers may treat as "no native agent available,
     fall back to the local Accessibility APIs" — including during the
     very first handshake ping ``NativeClient.connect()`` performs, so a
@@ -110,13 +96,12 @@ class NativeConnectionError(NativeProtocolError):
 
     Every other ``NativeProtocolError`` (a malformed or wrongly-shaped
     JSON body, a protocol-version mismatch, an ``expected_pid`` identity
-    mismatch, a desynced response id, a request rejected locally for
-    being too large to ever send, ...) means either a complete response
-    frame *was* received and something about its content is wrong, or a
-    request was deliberately never sent at all — and silently falling
-    back at that point could paper over a wrong, incompatible, or
-    unexpected agent (or hide a real bug in the caller) instead of
-    surfacing it — so those stay hard failures even under ``auto``.
+    mismatch, a desynced response id, ...) means a complete response frame
+    *was* received and something about its content is wrong -- and
+    silently falling back at that point could paper over a wrong,
+    incompatible, or unexpected agent (or hide a real bug in the caller)
+    instead of surfacing it -- so those stay hard failures even under
+    ``auto``.
     """
 
 
@@ -503,13 +488,6 @@ class NativeClient:
             ).encode("utf-8")
             + b"\n"
         )
-        if len(frame) > MAX_LINE_BYTES:
-            raise NativeProtocolError(
-                f"Request for {op!r} is {len(frame)} bytes including its "
-                f"newline, over the {MAX_LINE_BYTES} cap",
-                code=ErrorCode.BAD_REQUEST,
-                details={"op": op, "size": len(frame), "limit": MAX_LINE_BYTES},
-            )
         try:
             self._sock.sendall(frame)
         except TimeoutError as exc:
@@ -584,33 +562,23 @@ class NativeClient:
         )
 
     def _recv_line(self) -> bytes:
-        """Read one ``\\n``-terminated frame, bounded to ``MAX_LINE_BYTES``
-        including its own terminating newline.
+        """Read one ``\\n``-terminated frame of any size, its newline
+        included. A reply is as large as what the caller asked for, and the
+        only peer is the agent this client spawned.
 
-        ``self._recv_buffer`` never grows past ``MAX_LINE_BYTES`` bytes:
-        each ``recv()`` is itself capped to the remaining room, so once a
-        newline lands in the buffer the completed line (content plus
-        that newline) is automatically within cap with no separate
-        length check needed, and a peer that never sends a newline at
-        all is rejected the instant no room is left for one — without
-        ever buffering more than the cap to find that out.
+        Each chunk is searched once: ``searched`` marks how far the buffer
+        is known to hold no newline.
         """
         assert self._sock is not None
+        searched = 0
         while True:
-            newline = self._recv_buffer.find(b"\n")
+            newline = self._recv_buffer.find(b"\n", searched)
             if newline != -1:
                 line = bytes(self._recv_buffer[: newline + 1])
                 del self._recv_buffer[: newline + 1]
                 return line
-            if len(self._recv_buffer) >= MAX_LINE_BYTES:
-                raise NativeConnectionError(
-                    f"Native agent response exceeded the {MAX_LINE_BYTES}-byte "
-                    "cap (including its newline) without ever sending one",
-                    code=ErrorCode.AX_ERROR,
-                    details={"limit": MAX_LINE_BYTES},
-                )
-            room = MAX_LINE_BYTES - len(self._recv_buffer)
-            chunk = self._sock.recv(min(_RECV_CHUNK, room))
+            searched = len(self._recv_buffer)
+            chunk = self._sock.recv(_RECV_CHUNK)
             if not chunk:
                 raise NativeConnectionError(
                     "Native agent closed the connection",

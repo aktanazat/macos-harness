@@ -10,7 +10,7 @@ import XCTest
 //   final class Session {
 //       init(fd: Int32, executor: AXExecutor = .shared)
 //       enum StopReason: Equatable {
-//           case peerDisconnected, socketSetupFailed, frameTooLarge, writeFailed
+//           case peerDisconnected, socketSetupFailed, writeFailed
 //       }
 //       @discardableResult func run() -> StopReason
 //       static func encodeResponse(_ response: WireResponse) -> Data?
@@ -19,7 +19,7 @@ import XCTest
 // Every test that needs a live connection drives a real `Session` against one end of a real
 // `socketpair(2)` — the same shape of descriptor `Main.swift` adopts on `--fd` — keeping the
 // other end in this file as a minimal synchronous NDJSON test client. This is the only file in
-// the suite that opens a live socket; response-size bounds that do not need one stay covered
+// the suite that opens a live socket; response encoding that does not need one stays covered
 // directly against `Session.encodeResponse`, without ever constructing a live connection.
 
 final class SessionTests: XCTestCase {
@@ -257,22 +257,28 @@ final class SessionTests: XCTestCase {
     XCTAssertEqual(waitForStop(), .peerDisconnected)
   }
 
-  // MARK: - Bounds
+  // MARK: - Size
 
-  func testOversizedFrameEndsTheSessionWithoutAResponse() throws {
+  func testARequestOfAnySizeIsAnswered() throws {
+    // A request line past 8 MiB ended the session without an answer.
     let (parent, child) = try makeSocketPair()
     defer { Darwin.close(parent) }
+    // A session that ends mid-request must fail this test, not kill the run with SIGPIPE.
+    var noSigPipe: Int32 = 1
+    setsockopt(parent, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
     let waitForStop = runInBackground(Session(fd: child))
 
-    let oversized = Data(repeating: UInt8(ascii: "x"), count: maxLineBytes + 1)  // no newline
-    sendRaw(parent, oversized)
+    let padding = String(repeating: "x", count: 9 * 1024 * 1024)
+    sendLine(parent, requestLine(id: 5, op: "ping", params: "{\"padding\":\"\(padding)\"}"))
+    let response = try recvResponse(parent, timeoutSeconds: 30)
+    XCTAssertTrue(response.ok)
+    XCTAssertEqual(response.id, 5)
 
-    XCTAssertEqual(waitForStop(), .frameTooLarge)
-    XCTAssertTrue(
-      expectEOF(parent), "an oversized frame must end the connection, not just the one request")
+    Darwin.shutdown(parent, SHUT_WR)
+    XCTAssertEqual(waitForStop(), .peerDisconnected)
   }
 
-  // MARK: - Outbound response-size guard (no live socket needed)
+  // MARK: - Response encoding (no live socket needed)
 
   func testEncodeResponseKeepsAWellSizedSuccessResponseAsIs() throws {
     let response = WireResponse.success(id: 7, result: .object(["ok": .bool(true)]))
@@ -289,33 +295,14 @@ final class SessionTests: XCTestCase {
     XCTAssertEqual(encoded.filter { $0 == UInt8(ascii: "\n") }.count, 1)
   }
 
-  func testEncodeResponseReplacesOversizedSuccessWithBoundedAxError() throws {
-    // A single JSON string field comfortably over `maxLineBytes` on its own guarantees the
-    // encoded frame exceeds the cap regardless of whatever else the envelope carries.
-    let oversizedText = String(repeating: "x", count: maxLineBytes + 4096)
-    let response = WireResponse.success(
-      id: 42, result: .object(["matches": .string(oversizedText)]))
+  func testEncodeResponseKeepsAResponseOfAnySizeWhole() throws {
+    // A response past 8 MiB was replaced by an ax.error envelope.
+    let text = String(repeating: "x", count: 9 * 1024 * 1024)
+    let response = WireResponse.success(id: 42, result: .object(["matches": .string(text)]))
 
-    let encoded = try XCTUnwrap(Session.encodeResponse(response))
-    XCTAssertLessThanOrEqual(
-      encoded.count, maxLineBytes, "the replacement envelope itself must respect maxLineBytes")
+    let decoded = try decodeResponse(try XCTUnwrap(Session.encodeResponse(response)))
 
-    let decoded = try decodeResponse(encoded)
-    XCTAssertEqual(decoded.id, 42, "the replacement envelope must still echo the original id")
-    XCTAssertFalse(decoded.ok)
-    XCTAssertEqual(decoded.error?.code, "ax.error")
-  }
-
-  func testEncodeResponseReplacementNeverLeaksTheOversizedPayload() throws {
-    let secretMarker = "super-secret-payload-marker"
-    let oversizedText = secretMarker + String(repeating: "x", count: maxLineBytes + 4096)
-    let response = WireResponse.success(
-      id: 1, result: .object(["matches": .string(oversizedText)]))
-
-    let encoded = try XCTUnwrap(Session.encodeResponse(response))
-    let text = String(decoding: encoded, as: UTF8.self)
-    XCTAssertFalse(
-      text.contains(secretMarker),
-      "a replaced oversized response must not still contain fragments of the original payload")
+    XCTAssertTrue(decoded.ok)
+    XCTAssertEqual(decoded.result, .object(["matches": .string(text)]))
   }
 }

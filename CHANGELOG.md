@@ -551,9 +551,16 @@ follows [Semantic Versioning](https://semver.org/).
   `frames_truncated`, a log row's `message_truncated`, and `do.run`
   output's `truncated`. Condition waits keep their defaults (`timeout`
   on `wait`, `press`, `expect` and the `do` verbs): they decide when "not
-  there" is the answer. The native agent still caps a search at 5,000
-  nodes and a label tie at 20 matches; a cut search says so through
-  `complete`.
+  there" is the answer. The native agent reads the same way: unset,
+  `max_nodes` walks the whole tree and `limit` keeps every match, and a
+  press with text reads every match to settle a tie. It capped a search
+  at 5,000 nodes and 50 levels, refused `max_nodes` past 5,000 and
+  `limit` past 1,000, read 20 matches for a tie, dropped element handles
+  past 50,000, named 8 apps of an ambiguous match, and refused more than
+  64 attributes, attribute names over 256 bytes, search text or
+  selectors over 1 MiB, more than 4,096 pids and messaging timeouts
+  outside 0.01–6 s. Requests and replies of any size now cross its
+  socket; both ends refused a line past 8 MiB.
 
 - A `mac.do` input given a `postcondition` takes no picture of its window
   before it: the receipt already proves the effect. On Calculator in a VM

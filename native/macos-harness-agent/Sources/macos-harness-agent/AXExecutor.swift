@@ -162,12 +162,12 @@ final class AXExecutor {
     text: String?,
     exact: ExactSelector,
     visibleOnly: Bool,
-    limit: Int,
+    limit: Int?,
     direction: String,
     immediateDescendantsOnly: Bool,
     attributes: [String],
     includeActions: Bool,
-    maxNodes: Int,
+    maxNodes: Int?,
     messagingTimeout: Double?,
     enhance: Bool,
     registry: ElementRegistry
@@ -342,15 +342,16 @@ final class AXExecutor {
   /// Matches `ax_search`/`_application_element` in `macos.py`: validate `direction`, build the
   /// application root (messaging timeout + optional enhanced UI), then try the optimized
   /// `AXUIElementsForSearchPredicate` parameterized attribute; only on
-  /// `kAXErrorParameterizedAttributeUnsupported` does it fall back to a bounded ordinary
-  /// traversal. Direction is validated before the root is created (Python validates it after)
-  /// so a bad request never touches the target application's AX state. With an exact selector
-  /// the app's search only narrows: every candidate the `maxNodes` bound allows is requested,
-  /// judged here, and `limit` applied after judging.
+  /// `kAXErrorParameterizedAttributeUnsupported` does it fall back to an ordinary traversal.
+  /// Direction is validated before the root is created (Python validates it after) so a bad
+  /// request never touches the target application's AX state. With an exact selector the app's
+  /// search only narrows: every candidate `maxNodes` allows -- every one when it is `nil` -- is
+  /// requested, judged here, and `limit` applied after judging. A `nil` `limit` keeps every
+  /// match.
   private func performQuery(
     pid: pid_t, searchKey: String, text: String?, exact: ExactSelector, visibleOnly: Bool,
-    limit: Int, direction: String, immediateDescendantsOnly: Bool, attributes: [String],
-    includeActions: Bool, maxNodes: Int, messagingTimeout: Double?, enhance: Bool,
+    limit: Int?, direction: String, immediateDescendantsOnly: Bool, attributes: [String],
+    includeActions: Bool, maxNodes: Int?, messagingTimeout: Double?, enhance: Bool,
     registry: ElementRegistry
   ) throws -> QueryResult {
     try Self.requireTrust()
@@ -363,10 +364,6 @@ final class AXExecutor {
       throw AgentError(
         code: "bad_request", message: "AX search direction must be 'next' or 'previous'")
     }
-    if exact.isActive, maxNodes <= 0 {
-      throw AgentError(
-        code: "bad_request", message: "AX search max_nodes must be positive with an exact selector")
-    }
 
     let root = try Self.applicationElement(
       pid: pid, messagingTimeout: messagingTimeout, enhance: enhance)
@@ -375,7 +372,8 @@ final class AXExecutor {
     var predicate: [String: Any] = [
       "AXSearchKey": searchKey,
       "AXVisibleOnly": visibleOnly,
-      "AXResultsLimit": requestedLimit,
+      // AX reads a negative results limit as "every result".
+      "AXResultsLimit": requestedLimit ?? -1,
       "AXDirection": axDirection,
       "AXImmediateDescendantsOnly": immediateDescendantsOnly,
     ]
@@ -416,17 +414,18 @@ final class AXExecutor {
           element, handle: handle, attributes: described, includeActions: includeActions,
           copy: Self.copyAttributes))
     }
-    let cut = limit >= 0 && matches.count > limit
-    if cut {
+    let cut = limit.map { matches.count > $0 } ?? false
+    if let limit, cut {
       matches.removeLast(matches.count - limit)
     }
     // The app returns at most `requestedLimit` candidates and says nothing more, so a full
     // page may hide more; a short page is all there was.
-    let complete = (requestedLimit < 0 || candidates.count < requestedLimit) && !cut && readComplete
+    let pageFull = requestedLimit.map { candidates.count >= $0 } ?? false
+    let complete = !pageFull && !cut && readComplete
     return QueryResult(matches: matches, complete: complete, visited: candidates.count)
   }
 
-  /// One node visited while walking a small ordinary AX tree in `boundedSearch`, matching what
+  /// One node visited while walking an ordinary AX tree in `boundedSearch`, matching what
   /// `_snapshot_tree` records per node in `macos.py`. `fields` holds the wire-keyed mapped
   /// attributes the traversal read, from which the substring match text and the exact-selector
   /// judgement are both derived; `element` is retained so a surviving match can be re-described
@@ -457,12 +456,13 @@ final class AXExecutor {
     var readCut: Bool
   }
 
-  /// Searches a small ordinary AX tree when the optimized parameterized predicate is
-  /// unsupported, matching `_bounded_ax_search` in `macos.py` one for one: `max_nodes` must be
-  /// positive (there is no tree to walk otherwise), a non-positive effective limit yields no
-  /// results (and no certainty) rather than an error, the root itself is never a candidate,
-  /// and `previous` walks the flattened traversal in reverse. The result is complete only when
-  /// the walk saw the whole tree and the limit did not stop it before a further match. The walk
+  /// Searches an ordinary AX tree when the optimized parameterized predicate is unsupported,
+  /// matching `_bounded_ax_search` in `macos.py` one for one: a given `maxNodes` must be
+  /// positive (there is no tree to walk otherwise), a zero `limit` yields no results (and no
+  /// certainty) rather than an error, the root itself is never a candidate, and `previous`
+  /// walks the flattened traversal in reverse. `nil` for `maxNodes` walks the whole tree, and
+  /// `nil` for `limit` keeps every match. The result is complete only when the walk saw the
+  /// whole tree and the limit did not stop it before a further match. The walk
   /// reads only what judging a node takes -- its role, whether it is hidden, and the requested
   /// attributes a match can rest on. A static text's value is its label, so a text search reads
   /// it when needed even if returned attributes omit values. Each match is described afresh.
@@ -471,10 +471,10 @@ final class AXExecutor {
   /// attribute the walk and the match descriptions take.
   static func boundedSearch(
     root: AXUIElement, searchKey: String, text: String?, exact: ExactSelector, visibleOnly: Bool,
-    limit: Int, direction: String, immediateDescendantsOnly: Bool, attributes: [String],
-    includeActions: Bool, maxNodes: Int, registry: ElementRegistry, copy: AttributeBatch
+    limit: Int?, direction: String, immediateDescendantsOnly: Bool, attributes: [String],
+    includeActions: Bool, maxNodes: Int?, registry: ElementRegistry, copy: AttributeBatch
   ) throws -> QueryResult {
-    guard maxNodes > 0 else {
+    if let maxNodes, maxNodes <= 0 {
       throw AgentError(code: "bad_request", message: "AX fallback max_nodes must be positive")
     }
     let role = searchRoles[searchKey]
@@ -483,8 +483,8 @@ final class AXExecutor {
         code: "unsupported_op", message: "AX fallback does not support \(searchKey)",
         details: ["search_key": .string(searchKey)])
     }
-    let resultLimit = limit < 0 ? maxNodes : limit
-    guard resultLimit > 0 else { return QueryResult(matches: [], complete: false, visited: 0) }
+    let resultLimit = limit.flatMap { $0 < 0 ? nil : $0 }
+    guard resultLimit != 0 else { return QueryResult(matches: [], complete: false, visited: 0) }
 
     let needle = text?.lowercased()
     let described = dedup(attributes + exact.attributeNames)
@@ -495,10 +495,9 @@ final class AXExecutor {
       traversalAttributes.append("AXHidden")
     }
 
-    let snapshot = try snapshotTree(
+    let snapshot = snapshotTree(
       root: root,
-      // Chromium trees run deeper than native ones: Slack's reaches 28.
-      maxDepth: immediateDescendantsOnly ? 1 : 50,
+      maxDepth: immediateDescendantsOnly ? 1 : nil,
       maxNodes: maxNodes,
       includeMenuBar: true,
       skipClosedMenus: visibleOnly && !menuSearchKeys.contains(searchKey),
@@ -532,7 +531,7 @@ final class AXExecutor {
           pythonLikeString(jsonable(value)).lowercased().contains(needle)
         else { continue }
       }
-      if matches.count >= resultLimit {
+      if let resultLimit, matches.count >= resultLimit {
         cut = true
         break
       }
@@ -551,20 +550,21 @@ final class AXExecutor {
   }
 
   /// Depth-first, cycle-guarded walk mirroring `_snapshot_tree` in `macos.py`: bounded by
-  /// `maxDepth` and `maxNodes`, descending into `AXChildren` (or, at the root only, `AXWindows`
-  /// when there are no children), and — unless `includeMenuBar` — never visiting an
-  /// `AXMenuBar` element or its descendants; with `skipClosedMenus`, never a closed menu's
-  /// items either. Every visited node is registered in `registry`
-  /// regardless of whether it later survives `boundedSearch`'s filtering, exactly like
-  /// `_remember_element` runs unconditionally inside `_snapshot_tree`'s own `visit`.
-  /// `AXChildren`/`AXWindows` are fetched only to steer this traversal; they are never mapped
-  /// attributes, so `mappedFields`/`extraFields` never surface them on the resulting nodes.
-  /// Reports which bound, if any, refused a node, so the caller can tell a finished walk from
-  /// one that stopped short.
+  /// `maxDepth` and `maxNodes` when given (`nil` is no bound), descending into `AXChildren`
+  /// (or, at the root only, `AXWindows` when there are no children), and — unless
+  /// `includeMenuBar` — never visiting an `AXMenuBar` element or its descendants; with
+  /// `skipClosedMenus`, never a closed menu's items either. The walk keeps its own stack, so a
+  /// tree of any depth walks in document order without running out of thread stack. Every
+  /// visited node is registered in `registry` regardless of whether it later survives
+  /// `boundedSearch`'s filtering, exactly like `_remember_element` runs unconditionally inside
+  /// `_snapshot_tree`. `AXChildren`/`AXWindows` are fetched only to steer this traversal; they
+  /// are never mapped attributes, so `mappedFields`/`extraFields` never surface them on the
+  /// resulting nodes. Reports which bound, if any, refused a node, so the caller can tell a
+  /// finished walk from one that stopped short.
   private static func snapshotTree(
-    root: AXUIElement, maxDepth: Int, maxNodes: Int, includeMenuBar: Bool, skipClosedMenus: Bool,
-    attributes: [String], registry: ElementRegistry, copy: AttributeBatch
-  ) throws -> TreeSnapshot {
+    root: AXUIElement, maxDepth: Int?, maxNodes: Int?, includeMenuBar: Bool,
+    skipClosedMenus: Bool, attributes: [String], registry: ElementRegistry, copy: AttributeBatch
+  ) -> TreeSnapshot {
     var requestedNames = dedup(attributes)
     for name in ["AXRole", "AXChildren", "AXWindows"] where !requestedNames.contains(name) {
       requestedNames.append(name)
@@ -572,16 +572,17 @@ final class AXExecutor {
 
     var snapshot = TreeSnapshot(nodes: [], nodeCut: false, depthCut: false, readCut: false)
     var seen = Set<AXUIElement>()
+    var pending: [(element: AXUIElement, depth: Int)] = [(root, 0)]
 
-    func visit(_ element: AXUIElement, depth: Int) throws {
-      guard !seen.contains(element) else { return }
-      guard depth <= maxDepth else {
+    while case let (element, depth)? = pending.popLast() {
+      guard !seen.contains(element) else { continue }
+      if let maxDepth, depth > maxDepth {
         snapshot.depthCut = true
-        return
+        continue
       }
-      guard snapshot.nodes.count < maxNodes else {
+      if let maxNodes, snapshot.nodes.count >= maxNodes {
         snapshot.nodeCut = true
-        return
+        continue
       }
       seen.insert(element)
 
@@ -589,9 +590,9 @@ final class AXExecutor {
       snapshot.readCut = snapshot.readCut || !reading.conclusive
       let raw = reading.values
       let role = raw["AXRole"].map(jsonable)?.stringValue
-      if role == "AXMenuBar" && !includeMenuBar { return }
+      if role == "AXMenuBar" && !includeMenuBar { continue }
       // AppKit keeps a closed menu in the tree, items and all, though none of it is on screen.
-      if skipClosedMenus && role == "AXMenu" && isClosedMenu(element) { return }
+      if skipClosedMenus && role == "AXMenu" && isClosedMenu(element) { continue }
 
       let handle = registry.register(element)
       snapshot.nodes.append(
@@ -606,15 +607,12 @@ final class AXExecutor {
         childrenToVisit = nil
       }
       if let childrenToVisit {
-        for child in childrenToVisit {
-          guard isAXUIElement(child) else { continue }
-          let childElement = child as! AXUIElement
-          try visit(childElement, depth: depth + 1)
+        // Pushed last-first, so the first child is the next one walked.
+        for child in childrenToVisit.reversed() where isAXUIElement(child) {
+          pending.append((child as! AXUIElement, depth + 1))
         }
       }
     }
-
-    try visit(root, depth: 0)
     return snapshot
   }
 

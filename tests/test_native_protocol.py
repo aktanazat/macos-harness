@@ -19,7 +19,6 @@ from typing import Any
 
 import pytest
 
-import macos_harness.native as native_module
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import (
     AccessibilityPermissionError,
@@ -29,7 +28,6 @@ from macos_harness.macos import (
     MacOSError,
 )
 from macos_harness.native import (
-    MAX_LINE_BYTES,
     PROTOCOL_VERSION,
     NativeClient,
     NativeConnectionError,
@@ -280,116 +278,36 @@ def test_error_details_from_the_agent_reach_the_caller() -> None:
         agent.close()
 
 
-def test_oversized_line_rejected_without_oom() -> None:
-    oversized = b"x" * (MAX_LINE_BYTES + 2 * 1024 * 1024)  # no trailing newline
-    agent = _FakeAgent([_ok(1, _ping_result()), oversized])
+def test_a_response_line_of_any_size_is_read() -> None:
+    """A reply past 8 MiB failed as over the line cap."""
+    name = "A" * (9 * 1024 * 1024)
+    agent = _FakeAgent(
+        [
+            _ok(1, _ping_result()),
+            _ok(2, {"apps": [{"name": name, "bundle_id": None, "pid": 7, "path": None}]}),
+        ]
+    )
     try:
-        client = _client(agent, timeout=5.0)
-        started = time.monotonic()
-        with pytest.raises(NativeProtocolError, match="exceeded"):
-            client.list_apps()
-        elapsed = time.monotonic() - started
-        assert elapsed < 5.0, (
-            "client must bail out without buffering the full oversized frame"
-        )
-        assert client.connected is False
+        client = _client(agent, timeout=10.0)
+
+        apps = client.list_apps()
+
+        assert [len(app["name"]) for app in apps] == [len(name)]
     finally:
         agent.close()
 
 
-def test_response_line_at_exactly_the_cap_including_newline_is_accepted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The read-side cap counts the response's trailing newline: a line
-    of exactly ``MAX_LINE_BYTES`` bytes *including* that newline must be
-    accepted as a line -- rejected only for not being valid JSON, never
-    for its size.
-
-    The patched cap (4096) is deliberately well above the real
-    handshake ping's own request/response frames (well under 200 bytes
-    each) so the handshake itself still succeeds normally; only the
-    scripted ``list_apps`` response after it is sized to the boundary.
-    """
-    monkeypatch.setattr(native_module, "MAX_LINE_BYTES", 4096)
-    exact = b"x" * 4095 + b"\n"  # 4096 bytes total, including the newline
-    agent = _FakeAgent([_ok(1, _ping_result()), exact])
-    try:
-        client = _client(agent)
-        with pytest.raises(NativeProtocolError, match="Malformed JSON"):
-            client.list_apps()
-        assert client.connected is True
-    finally:
-        agent.close()
-
-
-def test_response_line_one_byte_over_the_cap_including_newline_is_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(native_module, "MAX_LINE_BYTES", 4096)
-    over = b"x" * 4096 + b"\n"  # 4097 bytes total, including the newline: one over
-    agent = _FakeAgent([_ok(1, _ping_result()), over])
-    try:
-        client = _client(agent)
-        with pytest.raises(NativeConnectionError, match="exceeded"):
-            client.list_apps()
-        assert client.connected is False
-    finally:
-        agent.close()
-
-
-def test_oversized_request_is_rejected_before_sending() -> None:
-    agent = _FakeAgent([_ok(1, _ping_result())])
-    try:
-        client = _client(agent)
-        client.connect()
-        huge_text = "x" * (MAX_LINE_BYTES + 1024)
-        with pytest.raises(NativeProtocolError, match="over the"):
-            client.query({"text": huge_text, "reset_elements": False})
-        # Nothing was sent, so the connection is still perfectly usable.
-        assert client.connected is True
-    finally:
-        agent.close()
-
-
-def test_write_side_cap_counts_the_trailing_newline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The write-side cap counts the request's trailing newline: a
-    request whose encoded frame is exactly ``MAX_LINE_BYTES`` bytes
-    *including* that newline must be sent, not rejected -- one byte more
-    must be rejected before ever touching the socket.
-
-    The patched cap (4096) stays well above the handshake ping's own
-    ~110-byte response so ``connect()`` still succeeds normally.
-    """
-    monkeypatch.setattr(native_module, "MAX_LINE_BYTES", 4096)
+def test_a_request_of_any_size_is_sent() -> None:
+    """A request past 8 MiB was refused before it was sent."""
     agent = _FakeAgent([_ok(1, _ping_result()), _ok(2, _query_result())])
     try:
-        client = _client(agent)
+        client = _client(agent, timeout=10.0)
         client.connect()
+        text = "x" * (9 * 1024 * 1024)
 
-        def _frame_len(text: str) -> int:
-            body = json.dumps(
-                {
-                    "v": PROTOCOL_VERSION,
-                    "id": 2,
-                    "op": "ax_query",
-                    "params": {"text": text, "reset_elements": False},
-                },
-                separators=(",", ":"),
-            ).encode("utf-8")
-            return len(body) + 1  # + trailing newline
+        client.query({"text": text, "reset_elements": False})
 
-        text = ""
-        while _frame_len(text) < 4096:
-            text += "x"
-        assert _frame_len(text) == 4096
-
-        client.query({"text": text, "reset_elements": False})  # exactly at cap
-
-        with pytest.raises(NativeProtocolError, match="over the"):
-            client.query({"text": text + "x", "reset_elements": False})  # one over
-        assert client.connected is True
+        assert json.loads(agent.received[1])["params"]["text"] == text
     finally:
         agent.close()
 

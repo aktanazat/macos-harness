@@ -16,11 +16,8 @@ struct AppInfo {
 /// case-insensitive exact match against pid/name/bundle id/path always outranks a merely
 /// substring match — `matches = exact or candidates` in the Python source — so a single exact
 /// hit is never outvoted by a larger substring-only pool, no candidates at all is
-/// `app.not_found`, and an ambiguity report lists at most eight candidate names.
+/// `app.not_found`, and an ambiguity report names every candidate.
 enum AppResolver {
-
-  /// Ambiguity reports list at most this many candidate names, matching the Python client.
-  private static let maxAmbiguousNames = 8
 
   static func resolve(query: String, candidates: [AppInfo]) throws -> AppInfo {
     let needle = query.lowercased()
@@ -45,7 +42,7 @@ enum AppResolver {
         code: "app.not_found", message: "No running application matches \"\(query)\"")
     }
     guard matches.count == 1 else {
-      let names = matches.prefix(maxAmbiguousNames)
+      let names = matches
         .map { "\($0.name) (\($0.pid))" }
         .joined(separator: ", ")
       throw AgentError(
