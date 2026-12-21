@@ -142,6 +142,14 @@ final class GeometryTests: XCTestCase {
                    CGRect(x: 0, y: 25, width: 1512, height: 920))
   }
 
+  /// The live view captures the display's shape at the size shown, never above its own pixels.
+  func testCaptureSizeFitsThePictureAndStopsAtTheDisplay() {
+    let display = CGSize(width: 2560, height: 1440)
+    XCTAssertEqual(Geometry.captureSize(display: display, view: CGSize(width: 1360, height: 1200)),
+                   CGSize(width: 1360, height: 765))
+    XCTAssertEqual(Geometry.captureSize(display: display, view: CGSize(width: 6000, height: 4000)), display)
+  }
+
   func testPeekClicksMapToTheDisplayAndBack() {
     let display = CGRect(x: 2560, y: 1440, width: 2560, height: 1440)
     let shown = CGRect(x: 4, y: 4, width: 640, height: 360)
@@ -149,6 +157,32 @@ final class GeometryTests: XCTestCase {
     XCTAssertEqual(point, CGPoint(x: 3200, y: 1800))
     XCTAssertEqual(Geometry.viewPoint(displayPoint: CGPoint(x: 3200, y: 1800), shown: shown, display: display), CGPoint(x: 164, y: 274))
     XCTAssertNil(Geometry.displayPoint(viewPoint: CGPoint(x: 700, y: 10), shown: shown, display: display))
+  }
+}
+
+/// The peek's live stream: a frozen picture must say so and start over, a still screen must not.
+final class StreamWatchTests: XCTestCase {
+  private let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+  func testAStreamThatNeverAnswersIsSilentAfterThreeSeconds() {
+    let watch = StreamWatch(startedAt: t0, framesPerSecond: 30)
+    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(3)))
+    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(3.1)))
+  }
+
+  /// A still screen sends idle samples, which count as answers.
+  func testIdleSamplesKeepAStillScreenLive() {
+    var watch = StreamWatch(startedAt: t0, framesPerSecond: 30)
+    for second in 1...10 { watch.sampled(at: t0.addingTimeInterval(Double(second))) }
+    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(12)))
+    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(13.5)))
+  }
+
+  /// At a slow battery pace, four frame intervals pass before a stream counts as stopped.
+  func testASlowPaceWaitsFourFrames() {
+    let watch = StreamWatch(startedAt: t0, framesPerSecond: 1)
+    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(3.9)))
+    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(4.1)))
   }
 }
 

@@ -73,6 +73,12 @@ follows [Semantic Versioning](https://semver.org/).
   Ideas from [sur-cai/macos-computer-use-kit](https://github.com/sur-cai/macos-computer-use-kit)
   and [uoox/amcu](https://github.com/uoox/amcu).
 
+- The agent screen's peek streams the Agents display at up to 30 frames a
+  second (5 while saving power) instead of a picture every half second, with
+  labels and arrows placed on the frame shown. It captures nothing while the
+  panel is closed or covered, and says so and starts over when the stream
+  stops answering.
+
 - The agent screen's trail now shows menu choices (`mac_menu`), scripts
   (`mac.script`, `mac.do.run`: the app and whether it failed, never the
   script), and apps agent-display opened or moved, and leaves out dry runs.

@@ -57,7 +57,7 @@ private func run() -> Never {
   }
   Activity.onChange = { Menu.peek.activityChanged() }
   Grabs.onChange = { Menu.update() }
-  Battery.onChange = { Menu.peek.restartCapture() }
+  Battery.onChange = { Menu.peek.paceChanged() }
   WindowGuard.start()
   Menu.install()
   AgentApps.start()

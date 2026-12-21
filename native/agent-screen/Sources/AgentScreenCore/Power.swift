@@ -9,8 +9,9 @@ public enum Power {
     onBattery || thermal == .serious || thermal == .critical
   }
 
-  /// Seconds between peek pictures.
-  public static func peekInterval(saving: Bool) -> TimeInterval { saving ? 2 : 0.5 }
+  /// The most frames a second the peek's live view takes. A frame comes only when the screen
+  /// changed, so a still screen costs little at either pace.
+  public static func peekFramesPerSecond(saving: Bool) -> Int { saving ? 5 : 30 }
 
   public struct App: Equatable, Sendable {
     public let pid: pid_t

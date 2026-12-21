@@ -1,19 +1,19 @@
 import AgentScreenCore
 import AppKit
-import ScreenCaptureKit
 
 /// A floating live view of the agents' screen: each window labelled with the agent using it,
 /// each agent's arrow, the trail of what agents did beside it, and a click on a window brings
-/// that window to the user's screen. Captures only while open.
+/// that window to the user's screen. Captures only while open and not covered.
 final class PeekWindow: NSObject, NSWindowDelegate {
   private var panel: NSPanel?
   private let picture = PeekView()
   private let trailView = NSTextView()
   private let sendBack = NSButton(title: "Send Back", target: nil, action: nil)
   private let hint = NSTextField(labelWithString: "Click a window to bring it to your screen")
-  private var captureTimer: Timer?
+  private let stream = LiveStream()
+  private var names = WindowNames()
+  private var arrowNames: Set<String> = []
   private var motionTimer: Timer?
-  private var capturing = false
   private var trailDirty = false
 
   var isOpen: Bool { panel?.isVisible == true }
@@ -24,41 +24,55 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     panel.orderFrontRegardless()
     if !CGPreflightScreenCaptureAccess() {
       CGRequestScreenCaptureAccess()
-      panel.title = "Allow Screen Recording for agent-screen, then reopen"
     }
-    restartCapture()
+    startCapture()
     refreshTrail()
     refreshGrabs()
   }
 
   func windowWillClose(_ notification: Notification) {
-    captureTimer?.invalidate()
-    captureTimer = nil
+    stream.stop()
     motionTimer?.invalidate()
     motionTimer = nil
   }
 
+  /// Nothing is captured while the panel is fully covered or on another Space.
+  func windowDidChangeOcclusionState(_ notification: Notification) {
+    guard let panel else { return }
+    if panel.occlusionState.contains(.visible) {
+      if !stream.running { startCapture() }
+    } else {
+      stream.stop()
+    }
+  }
+
+  func windowDidEndLiveResize(_ notification: Notification) {
+    stream.resize(view: picture.pixelSize)
+  }
+
   /// The capture pace follows the battery: slower while saving power.
-  func restartCapture() {
-    captureTimer?.invalidate()
-    captureTimer = nil
-    guard isOpen, CGPreflightScreenCaptureAccess() else { return }
-    refresh()
-    let t = Timer(timeInterval: Power.peekInterval(saving: Battery.saving), repeats: true) { [weak self] _ in self?.refresh() }
-    t.tolerance = Power.peekInterval(saving: Battery.saving) / 4
-    RunLoop.main.add(t, forMode: .common)
-    captureTimer = t
+  func paceChanged() {
+    stream.pace(fps: Power.peekFramesPerSecond(saving: Battery.saving))
+  }
+
+  private func startCapture() {
+    guard isOpen else { return }
+    stream.start(view: picture.pixelSize, fps: Power.peekFramesPerSecond(saving: Battery.saving))
   }
 
   /// New activity: redraw arrows (smoothly while one moves) and, at most four times a
   /// second, the trail.
   func activityChanged() {
     guard isOpen else { return }
-    picture.needsDisplay = true
+    names.stale = true
+    picture.marksChanged()
+    let arrows = Set(Activity.pointers.keys)
+    if !arrows.isSubset(of: arrowNames) { stream.refreshExclusions() }
+    arrowNames = arrows
     if motionTimer == nil, Activity.prunePointers(at: Date()) {
       let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
         guard let self else { return timer.invalidate() }
-        self.picture.needsDisplay = true
+        self.picture.marksChanged()
         if !Activity.prunePointers(at: Date()) {
           timer.invalidate()
           self.motionTimer = nil
@@ -95,6 +109,18 @@ final class PeekWindow: NSObject, NSWindowDelegate {
 
     picture.onClick = { point in
       Grabs.grab(at: point)
+    }
+    picture.onResize = { [weak self] pixels in
+      guard let self, self.panel?.inLiveResize != true else { return }
+      self.stream.resize(view: pixels)
+    }
+    stream.onFrame = { [weak self] frame in
+      guard let self else { return }
+      self.picture.show(frame, windows: self.labels(on: frame.display))
+    }
+    stream.onStatus = { [weak self] status in
+      self?.picture.status = Self.words(status)
+      if status == .noDisplay { self?.picture.clear() }
     }
     sendBack.bezelStyle = .rounded
     sendBack.target = self
@@ -137,6 +163,17 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     return p
   }
 
+  /// What the picture says when it is not live; nil while it is.
+  private static func words(_ status: LiveStream.Status) -> String? {
+    switch status {
+    case .live: return nil
+    case .starting: return "Starting the live view"
+    case .noDisplay: return "The Agents display is off"
+    case .noPermission: return "Allow Screen Recording for agent-screen, then reopen"
+    case .restarting(let why): return "The live view stopped (\(why)). Restarting."
+    }
+  }
+
   @objc private func sendBackClicked() {
     Grabs.sendAllBack()
   }
@@ -163,54 +200,54 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     trailView.scrollToBeginningOfDocument(nil)
   }
 
-  private func refresh() {
-    guard !capturing, let id = agentsDisplay(), let panel else { return }
-    capturing = true
-    let bounds = CGDisplayBounds(id)
-    let width = Int(picture.bounds.width * panel.backingScaleFactor)
-    picture.display = bounds
-    picture.windows = labels(on: bounds)
-    Task { @MainActor in
-      defer { capturing = false }
-      guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-            let display = content.displays.first(where: { $0.displayID == id }) else { return }
-      let config = SCStreamConfiguration()
-      config.width = max(width, 320)
-      config.height = Int(CGFloat(config.width) * bounds.height / bounds.width)
-      config.showsCursor = false
-      // The harness's own arrows are drawn from what it reports, with the agent's name.
-      let arrows = content.windows.filter { $0.title?.hasPrefix("macOS Harness Pointer") == true }
-      let filter = SCContentFilter(display: display, excludingWindows: arrows)
-      guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else { return }
-      picture.image = image
-      picture.needsDisplay = true
+  /// A label for each window on the display as the frame showing it arrived. Window frames are
+  /// read for every frame, so labels sit on the windows the frame shows; who uses each window
+  /// is re-read once a second or after new activity.
+  private func labels(on display: CGRect) -> [PeekView.Label] {
+    let now = Date()
+    if names.stale || now.timeIntervalSince(names.readAt) >= 1 { names.read(at: now) }
+    let windows = serverWindows([.optionOnScreenOnly, .excludeDesktopElements]).filter { w in
+      w.layer == 0 && display.contains(CGPoint(x: w.frame.midX, y: w.frame.midY))
+    }
+    return windows.reversed().compactMap { w in
+      guard w.frame.width >= 160, w.frame.height >= 100 else { return nil }
+      let name = names.name(of: w)
+      return PeekView.Label(frame: w.frame, text: name.map(Labels.displayName) ?? w.owner, agent: name,
+                            needsUser: Labels.needsUser(title: w.title), title: w.title)
     }
   }
+}
 
-  /// A label for each window on the display that an agent is using.
-  private func labels(on display: CGRect) -> [PeekView.Label] {
-    let claims = Claims.all()
-    let recent = Date().addingTimeInterval(-600)
-    var actors: [pid_t: String] = [:]
+/// Who uses each window on the agents' screen: the agent that last acted on its app, else the
+/// agents that claimed it, else for a Safari helper window the agent its title names.
+struct WindowNames {
+  private var claims: [Claim] = []
+  private var actors: [pid_t: String] = [:]
+  private(set) var readAt = Date.distantPast
+  var stale = true
+
+  mutating func read(at now: Date) {
+    claims = Claims.all()
+    actors = [:]
+    let recent = now.addingTimeInterval(-600)
     for e in Activity.trail.entries.reversed() where e.time > recent {
       if let app = e.appPid { actors[app] = e.agent }
     }
-    return windowsOnAgentDisplays(onScreenOnly: true).reversed().compactMap { w in
-      guard display.contains(CGPoint(x: w.frame.midX, y: w.frame.midY)),
-            w.frame.width >= 160, w.frame.height >= 100 else { return nil }
-      let needs = Labels.needsUser(title: w.title)
-      var name: String?
-      if w.owner == "Safari" {
-        let owner = Labels.safariOwner(title: w.title)
-        name = owner.agentPid.map { kill($0, 0) == 0 ? Activity.sessionName($0) : "agent \($0)" } ?? owner.group
-      } else if let claim = claims.first(where: { $0.pid == w.pid && ($0.wholeApp || $0.windows.contains(w.id)) }) {
-        let owners = claim.owners.filter { kill($0, 0) == 0 }.sorted().map(Activity.sessionName)
-        name = owners.isEmpty ? "agent" : owners.joined(separator: ", ")
-      }
-      name = actors[w.pid] ?? name
-      return PeekView.Label(frame: w.frame, text: name.map(Labels.displayName) ?? w.owner, agent: name, needsUser: needs,
-                            title: w.title)
+    readAt = now
+    stale = false
+  }
+
+  func name(of w: ServerWindow) -> String? {
+    if let actor = actors[w.pid] { return actor }
+    if w.owner == "Safari" {
+      let owner = Labels.safariOwner(title: w.title)
+      return owner.agentPid.map { kill($0, 0) == 0 ? Activity.sessionName($0) : "agent \($0)" } ?? owner.group
     }
+    guard let claim = claims.first(where: { $0.pid == w.pid && ($0.wholeApp || $0.windows.contains(w.id)) }) else {
+      return nil
+    }
+    let owners = claim.owners.filter { kill($0, 0) == 0 }.sorted().map(Activity.sessionName)
+    return owners.isEmpty ? "agent" : owners.joined(separator: ", ")
   }
 }
 
@@ -219,7 +256,7 @@ func agentColor(_ name: String) -> NSColor {
   return NSColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1)
 }
 
-/// The picture of the agents' screen with labels and arrows drawn over it.
+/// The live picture of the agents' screen, with labels and arrows drawn over it.
 final class PeekView: NSView {
   struct Label {
     let frame: CGRect
@@ -230,10 +267,98 @@ final class PeekView: NSView {
     let title: String
   }
 
-  var image: CGImage?
-  var display: CGRect = .zero
-  var windows: [Label] = []
   var onClick: (CGPoint) -> Void = { _ in }
+  /// The picture's size in pixels changed.
+  var onResize: (CGSize) -> Void = { _ in }
+  /// Said over the picture while it is not live.
+  var status: String? {
+    didSet { if status != oldValue { marks.needsDisplay = true } }
+  }
+
+  private let frameView = FrameView()
+  private let marks = MarksView()
+
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.backgroundColor = NSColor.black.cgColor
+    addSubview(frameView)
+    addSubview(marks)
+    marks.peek = self
+  }
+
+  required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+  private(set) var display: CGRect = .zero
+  private(set) var windows: [Label] = []
+  private(set) var hasPicture = false
+
+  var pixelSize: CGSize {
+    let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    return CGSize(width: bounds.width * scale, height: bounds.height * scale)
+  }
+
+  /// A new frame, and the windows as it arrived.
+  func show(_ frame: LiveStream.Frame, windows: [Label]) {
+    show(picture: frame.surface, display: frame.display, windows: windows)
+  }
+
+  /// `picture` is an IOSurface (live) or a CGImage, either of which a layer shows as is.
+  func show(picture: Any, display: CGRect, windows: [Label]) {
+    let moved = display != self.display
+    self.display = display
+    self.windows = windows
+    hasPicture = true
+    frameView.layer?.contents = picture
+    if moved { needsLayout = true }
+    marks.needsDisplay = true
+  }
+
+  func clear() {
+    frameView.layer?.contents = nil
+    windows = []
+    hasPicture = false
+    marks.needsDisplay = true
+  }
+
+  func marksChanged() { marks.needsDisplay = true }
+
+  var shown: CGRect {
+    Geometry.aspectFit(display.size == .zero ? CGSize(width: 16, height: 9) : display.size, in: bounds.insetBy(dx: 4, dy: 4))
+  }
+
+  override func layout() {
+    super.layout()
+    frameView.frame = shown
+    marks.frame = bounds
+  }
+
+  override func setFrameSize(_ size: NSSize) {
+    let changed = size != frame.size
+    super.setFrameSize(size)
+    if changed { onResize(pixelSize) }
+  }
+}
+
+/// Shows the frame as the layer's contents: no copy, no drawing per frame.
+private final class FrameView: NSView {
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layerContentsRedrawPolicy = .never
+    layer?.contentsGravity = .resize
+  }
+
+  required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+  override var wantsUpdateLayer: Bool { true }
+  override func updateLayer() {}
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Labels, outlines and arrows over the frame, and the clicks on it.
+private final class MarksView: NSView {
+  weak var peek: PeekView?
   private var hover: CGPoint?
 
   override var isFlipped: Bool { false }
@@ -258,29 +383,23 @@ final class PeekView: NSView {
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   override func mouseDown(with event: NSEvent) {
+    guard let peek else { return }
     let p = convert(event.locationInWindow, from: nil)
-    guard let point = Geometry.displayPoint(viewPoint: p, shown: shown, display: display) else { return }
-    onClick(point)
-  }
-
-  private var shown: CGRect {
-    Geometry.aspectFit(display.size == .zero ? CGSize(width: 16, height: 9) : display.size, in: bounds.insetBy(dx: 4, dy: 4))
+    guard let point = Geometry.displayPoint(viewPoint: p, shown: peek.shown, display: peek.display) else { return }
+    peek.onClick(point)
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    NSColor.black.setFill()
-    bounds.fill()
-    let shown = self.shown
-    if let image, let ctx = NSGraphicsContext.current?.cgContext {
-      ctx.interpolationQuality = .medium
-      ctx.draw(image, in: shown)
-    }
-    guard display.width > 0 else { return }
+    guard let peek else { return }
+    let shown = peek.shown, display = peek.display
+    if let status = peek.status { say(status, over: shown, alone: !peek.hasPicture) }
+    guard display.width > 0, peek.hasPicture else { return }
+    let windows = peek.windows
     let hovered = hover.flatMap { Geometry.displayPoint(viewPoint: $0, shown: shown, display: display) }
     let top = hovered.flatMap { p in windows.last { $0.frame.contains(p) } }
     for w in windows where w.needsUser {
       NSColor.systemOrange.setStroke()
-      let path = NSBezierPath(rect: viewRect(w.frame, shown).insetBy(dx: 1, dy: 1))
+      let path = NSBezierPath(rect: viewRect(w.frame, shown, display).insetBy(dx: 1, dy: 1))
       path.lineWidth = 2
       path.stroke()
     }
@@ -288,7 +407,7 @@ final class PeekView: NSView {
     // of one agent's windows reads as one label, not a pile.
     var placed: [CGRect] = []
     for w in windows.reversed() {
-      let rect = viewRect(w.frame, shown)
+      let rect = viewRect(w.frame, shown, display)
       let label = pillText(w.needsUser ? "\(w.text) · needs you" : w.text)
       let size = label.size()
       let pillRect = CGRect(x: rect.minX + 4, y: rect.maxY - 8 - size.height, width: size.width + 10, height: size.height + 4)
@@ -299,7 +418,7 @@ final class PeekView: NSView {
     }
     if let top {
       NSColor.white.withAlphaComponent(0.8).setStroke()
-      let path = NSBezierPath(rect: viewRect(top.frame, shown).insetBy(dx: 1, dy: 1))
+      let path = NSBezierPath(rect: viewRect(top.frame, shown, display).insetBy(dx: 1, dy: 1))
       path.lineWidth = 2
       path.stroke()
     }
@@ -316,7 +435,21 @@ final class PeekView: NSView {
     }
   }
 
-  private func viewRect(_ r: CGRect, _ shown: CGRect) -> CGRect {
+  /// The status in the middle of an empty picture, or along its top over the last frame.
+  private func say(_ text: String, over shown: CGRect, alone: Bool) {
+    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: alone ? 13 : 11, weight: .medium),
+                                                .foregroundColor: NSColor.white]
+    let s = NSAttributedString(string: text, attributes: attrs)
+    let size = s.size()
+    if alone {
+      s.draw(at: CGPoint(x: shown.midX - size.width / 2, y: shown.midY - size.height / 2))
+    } else {
+      pill(s, in: CGRect(x: shown.minX + 8, y: shown.maxY - 12 - size.height, width: size.width + 10, height: size.height + 4),
+           fill: NSColor(white: 0.1, alpha: 0.94))
+    }
+  }
+
+  private func viewRect(_ r: CGRect, _ shown: CGRect, _ display: CGRect) -> CGRect {
     let a = Geometry.viewPoint(displayPoint: CGPoint(x: r.minX, y: r.maxY), shown: shown, display: display)
     let b = Geometry.viewPoint(displayPoint: CGPoint(x: r.maxX, y: r.minY), shown: shown, display: display)
     return CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)

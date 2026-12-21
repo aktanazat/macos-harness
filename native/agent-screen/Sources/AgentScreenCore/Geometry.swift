@@ -44,6 +44,15 @@ public enum Geometry {
                   width: size.width, height: size.height)
   }
 
+  /// The size, in pixels, to capture a display of `display` pixels at for a picture of `view`
+  /// pixels: the display's shape, as large as the picture shows it, never larger than the display.
+  public static func captureSize(display: CGSize, view: CGSize) -> CGSize {
+    let fit = aspectFit(display, in: CGRect(origin: .zero, size: view)).size
+    guard fit.width > 0 else { return CGSize(width: 1, height: 1) }
+    let scale = min(1, fit.width / display.width)
+    return CGSize(width: max(1, (display.width * scale).rounded()), height: max(1, (display.height * scale).rounded()))
+  }
+
   /// A point on the display (global, top-left origin) for a point in the peek's picture `shown`,
   /// whose y runs bottom-up as AppKit views do; nil outside the picture.
   public static func displayPoint(viewPoint p: CGPoint, shown: CGRect, display: CGRect) -> CGPoint? {
