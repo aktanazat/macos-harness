@@ -61,6 +61,8 @@ follows [Semantic Versioning](https://semver.org/).
   only by name; a secure field still stops the run for the person.
   A target's or condition's label can be an input too
   (`mac.route.input("project")`), so a run's goal checks what it named.
+  An `equals` condition compares text as well, or the text an input
+  names, so a goal can check that a pop up reads what the run chose.
 
 - `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
   `type`, `key`, `fill`, `paste` and `set` reach a password manager or a

@@ -272,7 +272,7 @@ class _Check:
     interval: float = 0.1
     visible_only: bool = True
     attribute: str | None = None
-    value: JSONValue = None
+    value: JSONValue | _Input = None
 
     def postcondition(self, app: int) -> Postcondition:
         """This check as the operations' own condition, for an `exact` target."""
@@ -289,7 +289,8 @@ class _Check:
                                       "timeout": self.timeout, "interval": self.interval,
                                       "visible_only": self.visible_only}
         if self.kind == "equals":
-            data.update(attribute=self.attribute, value=self.value)
+            data.update(attribute=self.attribute, value=_text_json(self.value)
+                        if isinstance(self.value, _Input) else self.value)
         return data
 
 
@@ -306,7 +307,12 @@ def _check(kind: Literal["present", "gone", "equals"], target: _Locator, *, time
         raise _invalid("condition.visible_only", "requires a boolean")
     if kind == "equals":
         _text(attribute, "condition.attribute")
-        value = _value(value)
+        # Text is what a pop up button or field reads; an input names the
+        # text a run chose, so the goal checks that very choice.
+        if isinstance(value, dict):
+            value = _text_value(value, "condition.value")
+        elif not isinstance(value, (str, _Input)):
+            value = _value(value)
     return _Check(kind, target, timeout, interval, visible_only, attribute, value)
 
 
@@ -597,7 +603,7 @@ def _parameters(part: object) -> set[str]:
     match part:
         case _Fill(parameter=name) | _Type(text=_Input(name=name)) | _Set(value=_Input(name=name)):
             found = {name}
-        case _Locator(value=_Input(name=name)):
+        case _Locator(value=_Input(name=name)) | _Check(value=_Input(name=name)):
             found = {name}
         case _:
             found = set()
@@ -612,7 +618,7 @@ def _parameters(part: object) -> set[str]:
 def _bound(part: _Bindable, inputs: Mapping[str, str]) -> _Bindable:
     """``part`` with each label an input names replaced by that input's text."""
     changes: dict[str, object] = {}
-    if isinstance(part, _Locator) and isinstance(part.value, _Input):
+    if isinstance(part, (_Locator, _Check)) and isinstance(part.value, _Input):
         changes["value"] = inputs[part.value.name]
     for field in fields(part):
         inner = getattr(part, field.name)
@@ -863,7 +869,7 @@ class Routes:
                                contains=contains, within=within),
                       timeout=timeout, interval=interval, visible_only=visible_only)
 
-    def equals(self, value: bool | float, *, role: str, title: str | None = None,
+    def equals(self, value: bool | float | str | _Input, *, role: str, title: str | None = None,
                identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
                placeholder: str | None = None, within: Mapping[str, object] | None = None, attribute: str = "AXValue",
                timeout: float | None = None, interval: float = 0.1, visible_only: bool = True) -> _Check:

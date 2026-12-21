@@ -1223,3 +1223,18 @@ def test_a_label_an_input_names_is_filled_in_by_each_run_and_saved_by_name(desk:
     assert "Harbor Redesign" not in json.dumps(saved)
     assert app.route.list(app=_APP)[0]["inputs"] == ["project"]
     assert (result.status, result.error, missing.status, app.log) == ("done", None, "diverged", ["opened pier"])
+
+
+def test_a_goal_reads_the_text_a_run_named_and_fails_on_any_other(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    app.window.add(_Node("AXPopUpButton", AXTitle="Theme", AXValue="Light"), app.button("applied", AXTitle="Apply"))
+    goal = app.route.equals(app.route.input("theme"), role="pop up button", title="Theme")
+    saved = _desk_route(app, "theme", lambda rec: rec.press(role="button", title="Apply",
+                        postcondition=_said("applied")), goal=goal, inputs={"theme": "Light"})
+
+    met = app.route.run("theme", app=_APP, inputs={"theme": "Light"}, timeout=1)
+    app.last.attributes["AXTitle"] = "start"
+    unmet = app.route.run("theme", app=_APP, inputs={"theme": "Dark"}, timeout=1)
+
+    assert saved["goal"]["value"] == {"input": "theme"}
+    assert (met.status, unmet.status, unmet.at) == ("done", "diverged", "goal")
