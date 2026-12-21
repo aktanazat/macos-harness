@@ -677,7 +677,7 @@ class _Desk(FakeHost):
         return None
 
     def _post_click(self, pid: int, point: tuple[float, float], window: object, *, button: str,
-                    clicks: int) -> None:
+                    clicks: int, **options: object) -> None:
         assert self.aimed is not None
         action = self.aimed.click or self.aimed.press
         if action is not None:
@@ -740,10 +740,12 @@ class _Desk(FakeHost):
                              details={"count": len(paths)})
         return self._menu_item(pid, paths[0], bar="AXMenuBar"), {"steps": list(paths[0])}
 
-    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None,
+            **options: object) -> None:
         self.did(f"key {key}")
 
-    def type(self, text: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def type(self, text: str, *, app: str | int | None = None, window_id: int | None = None,
+             **options: object) -> None:
         self.did(f"typed {text}")
 
 
