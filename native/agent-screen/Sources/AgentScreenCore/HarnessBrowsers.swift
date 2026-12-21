@@ -44,4 +44,9 @@ public enum HarnessBrowsers {
     if bundleID == "com.apple.Safari" { return driven.contains("safari") }
     return bundleID.hasPrefix("org.ladybird.Ladybird.Harness") && driven.contains("ladybird")
   }
+
+  /// Whether an app is Harness Browser, which keeps agents' pages in windows off every screen.
+  public static func parks(bundleID: String?) -> Bool {
+    bundleID == "at.aktan.browser-harness.webkit"
+  }
 }

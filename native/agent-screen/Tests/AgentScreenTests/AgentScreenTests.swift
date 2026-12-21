@@ -549,4 +549,14 @@ final class HarnessBrowsersTests: XCTestCase {
     try FileManager.default.removeItem(at: jobs.appendingPathComponent("at.aktan.browser-harness.daemon.plist"))
     XCTAssertEqual(HarnessBrowsers.driven(home: home), ["ladybird"])
   }
+
+  /// 12-21: removing a spare display put seven Harness Browser windows on his monitor.
+  func testAWindowParkedOffEveryScreenGoesBackOnceAChangePullsItOntoOne() {
+    let screen = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+    let away = CGRect(x: -32000, y: 32420, width: 1440, height: 1020)
+    var change = DisplayChange()
+    change.began(windows: [1: away, 2: away, 3: CGRect(x: 10, y: 10, width: 400, height: 300)], his: [screen])
+    let pulled = CGRect(x: 480, y: 30, width: 1440, height: 1020)
+    XCTAssertEqual(change.pulledIn(windows: [1: pulled, 2: away, 3: pulled], displays: [screen]), [1: away])
+  }
 }

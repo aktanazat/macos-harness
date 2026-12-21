@@ -7,15 +7,23 @@ import CoreGraphics
 /// his own click.
 public struct DisplayChange: Equatable, Sendable {
   public private(set) var onHisScreens: Set<UInt32> = []
+  /// Windows an app kept off every screen, where macOS may pull them onto one.
+  public private(set) var parked: [UInt32: CGRect] = [:]
 
   public init() {}
 
   /// Notes the windows, by window server id and frame, whose centre is on one of `his` screens.
   /// A change can begin on several displays at once; every note adds to the record.
-  public mutating func began(windows: [UInt32: CGRect], his: [CGRect]) {
+  public mutating func began(windows: [UInt32: CGRect], his: [CGRect], agents: [CGRect] = []) {
     for (id, frame) in windows where his.contains(where: { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }) {
       onHisScreens.insert(id)
     }
+    for (id, frame) in windows where !(his + agents).contains(where: frame.intersects) { parked[id] = frame }
+  }
+
+  /// Where to put back each parked window that the change left on a screen.
+  public func pulledIn(windows: [UInt32: CGRect], displays: [CGRect]) -> [UInt32: CGRect] {
+    parked.filter { id, _ in windows[id].map { frame in displays.contains(where: frame.intersects) } ?? false }
   }
 
   /// Of the windows on agent displays once the change completed, those that were on his screens

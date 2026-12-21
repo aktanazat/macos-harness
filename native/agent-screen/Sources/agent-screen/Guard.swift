@@ -97,7 +97,8 @@ enum WindowGuard {
       var windows: [UInt32: CGRect] = [:]
       for w in serverWindows([.optionAll, .excludeDesktopElements]) where w.layer == 0 { windows[w.id] = w.frame }
       var change = changing ?? DisplayChange()
-      change.began(windows: windows, his: activeDisplays().filter { !agents.contains($0) }.map(CGDisplayBounds))
+      change.began(windows: windows, his: activeDisplays().filter { !agents.contains($0) }.map(CGDisplayBounds),
+                   agents: agents.map(CGDisplayBounds))
       changing = change
       return
     }
@@ -137,6 +138,7 @@ enum WindowGuard {
       guard let ax = axWindow(pid: w.pid, id: w.id) else { continue }
       moveToUser(ax, app: app)
     }
+    parkAgain(change)
     guard returningClaimed, let display = agentsDisplay() else { return }
     let bounds = CGDisplayBounds(display)
     for w in serverWindows([.optionAll, .excludeDesktopElements])
@@ -146,6 +148,21 @@ enum WindowGuard {
       setFrame(ax, CGRect(x: bounds.minX + 20, y: bounds.minY + 40,
                           width: min(w.frame.width, bounds.width - 40), height: min(w.frame.height, bounds.height - 60)))
       log("returned a \(w.owner) window to the agents' screen")
+    }
+  }
+
+  /// Puts Harness Browser's windows, which macOS pulls onto his screen when any display goes
+  /// away, back where the browser keeps them: off every screen.
+  private static func parkAgain(_ change: DisplayChange) {
+    let now = serverWindows([.optionAll, .excludeDesktopElements]).filter { $0.layer == 0 }
+    let pulled = change.pulledIn(windows: Dictionary(now.map { ($0.id, $0.frame) }, uniquingKeysWith: { a, _ in a }),
+                                 displays: activeDisplays().map(CGDisplayBounds))
+    for w in now {
+      guard let frame = pulled[w.id],
+            HarnessBrowsers.parks(bundleID: NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier),
+            let ax = axWindow(pid: w.pid, id: w.id) else { continue }
+      setFrame(ax, frame)
+      log("put a \(w.owner) window back off your screens")
     }
   }
 
