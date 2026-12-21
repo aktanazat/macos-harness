@@ -154,7 +154,8 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     }
     for e in Activity.trail.entries {
       let color = agentColor(e.agent)
-      out.append(NSAttributedString(string: "● \(e.agent)", attributes: [.font: NSFont.boldSystemFont(ofSize: 12), .foregroundColor: color]))
+      out.append(NSAttributedString(string: "● \(Labels.displayName(e.agent))",
+                                    attributes: [.font: NSFont.boldSystemFont(ofSize: 12), .foregroundColor: color]))
       out.append(NSAttributedString(string: "  \(time.string(from: e.time))\(e.count > 1 ? "  ×\(e.count)" : "")\n", attributes: dim))
       out.append(NSAttributedString(string: e.text + "\n\n", attributes: body))
     }
@@ -207,7 +208,8 @@ final class PeekWindow: NSObject, NSWindowDelegate {
         name = owners.isEmpty ? "agent" : owners.joined(separator: ", ")
       }
       name = actors[w.pid] ?? name
-      return PeekView.Label(frame: w.frame, text: name ?? w.owner, agent: name, needsUser: needs, title: w.title)
+      return PeekView.Label(frame: w.frame, text: name.map(Labels.displayName) ?? w.owner, agent: name, needsUser: needs,
+                            title: w.title)
     }
   }
 }
@@ -307,7 +309,7 @@ final class PeekView: NSView {
       guard display.contains(at) else { continue }
       let tip = Geometry.viewPoint(displayPoint: at, shown: shown, display: display)
       arrow(at: tip, color: agentColor(name), pressed: p.clickedAt.map { now.timeIntervalSince($0) < 0.15 } ?? false)
-      let label = pillText(name)
+      let label = pillText(Labels.displayName(name))
       let size = label.size()
       pill(label, in: CGRect(x: tip.x + 10, y: tip.y - 22 - size.height, width: size.width + 10, height: size.height + 4),
            fill: NSColor(white: 0.1, alpha: 0.94))

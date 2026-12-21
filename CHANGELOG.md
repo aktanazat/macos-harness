@@ -73,6 +73,11 @@ follows [Semantic Versioning](https://semver.org/).
   Ideas from [sur-cai/macos-computer-use-kit](https://github.com/sur-cai/macos-computer-use-kit)
   and [uoox/amcu](https://github.com/uoox/amcu).
 
+- The agent screen's trail now shows menu choices (`mac_menu`), scripts
+  (`mac.script`, `mac.do.run`: the app and whether it failed, never the
+  script), and apps agent-display opened or moved, and leaves out dry runs.
+  Agents show by name, without omp's session id.
+
 - `native/agent-screen`, a menu bar companion for agents' hidden virtual
   display: it keeps your windows off it and the display in the corner,
   peeks at it with each window labelled by its agent, each agent's arrow,

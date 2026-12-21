@@ -34,6 +34,18 @@ public enum Labels {
     return folder.isEmpty ? "\(host) \(pid)" : "\(host) · \(folder)"
   }
 
+  /// The name to show for an agent: its `--agent-id` without the session id omp appends
+  /// (`Main:019b2f6e-4c1d-…`), which keeps sessions apart in arrows and colours but reads as
+  /// noise. A name with no such tail is shown whole.
+  public static func displayName(_ id: String) -> String {
+    guard let colon = id.lastIndex(of: ":") else { return id }
+    let head = id[..<colon].trimmingCharacters(in: .whitespaces)
+    let tail = id[id.index(after: colon)...]
+    let sessionID = tail.count >= 8 && tail.contains(where: \.isNumber)
+      && tail.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+    return sessionID && !head.isEmpty ? head : id
+  }
+
   /// The colour of an agent's arrow, as `PointerIdentity.color` in macos-harness's pointer.py
   /// computes it, so the peek and the live arrow agree: the hue from the first three bytes of
   /// SHA-256 of the name, saturation 0.72, value 0.58.

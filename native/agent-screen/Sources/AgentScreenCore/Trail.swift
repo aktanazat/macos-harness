@@ -19,6 +19,9 @@ public struct ActivityEvent: Decodable, Equatable, Sendable {
   public let kind: String
   /// The harness process that sent it.
   public let pid: pid_t
+  /// The agent session the sender works for, when the sender names it: agent-display exits as
+  /// soon as it has sent, too soon for its parents to be looked up.
+  public let host: pid_t?
   /// Its `--agent-id`, which names and colours its arrow.
   public let agent: String?
   /// Seconds since 1970 when it happened.
@@ -41,7 +44,7 @@ public struct ActivityEvent: Decodable, Equatable, Sendable {
   public let key: String?
 
   enum CodingKeys: String, CodingKey {
-    case v, kind, pid, agent, t, event, x, y, duration, op, source, target, outcome, key, app
+    case v, kind, pid, host, agent, t, event, x, y, duration, op, source, target, outcome, key, app
     case appPid = "app_pid"
     case windowID = "window_id"
     case durationS = "duration_s"
@@ -108,11 +111,24 @@ public struct Trail: Sendable {
 
 public enum TrailWording {
   /// Lookups that change nothing; the trail is for what agents did.
-  public static let quiet: Set<String> = ["expect", "expect_any", "menu_search", "recall", "run"]
+  public static let quiet: Set<String> = ["expect", "expect_any", "recall"]
+
+  /// Whether an action belongs in the trail: not a lookup, and not a dry run (`planned`), which
+  /// only checked what it would do.
+  public static func shows(op: String, outcome: String?) -> Bool {
+    !quiet.contains(op) && outcome != "planned"
+  }
 
   /// "clicked “Save” in TextEdit": the verb, the control, and where.
   public static func phrase(op: String, target: ActivityEvent.Target?, app: String?, window: String?,
                             key: String?, failed: Bool) -> String {
+    let tried = failed ? "tried: " : ""
+    // agent-display's verbs name the app itself, not a place in it.
+    switch op {
+    case "launch": return tried + "opened \(app ?? "an app")"
+    case "move": return tried + "moved \(app ?? "an app")’s windows to the agents’ screen"
+    default: break
+    }
     let control = target.flatMap(label)
     let place: String = {
       guard let app else { return "" }
@@ -136,17 +152,25 @@ public enum TrailWording {
     case "open_files": action = "opened files"
     case "reveal": action = "showed\(object)"
     case "window": action = "changed a window"
+    case "menu", "menu_search": action = target.flatMap(name).map { "chose \($0) from the menu" } ?? "chose a menu item"
+    case "script", "run": action = "ran a script"
     default: action = op.replacingOccurrences(of: "_", with: " ") + object
     }
-    return (failed ? "tried: " : "") + action + place
+    return tried + action + place
   }
 
-  private static func label(_ t: ActivityEvent.Target) -> String? {
+  /// The control's own words, quoted, when it has any.
+  private static func name(_ t: ActivityEvent.Target) -> String? {
     for s in [t.title, t.description] {
       if let s = s?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
         return "“\(clip(s, 48))”"
       }
     }
+    return nil
+  }
+
+  private static func label(_ t: ActivityEvent.Target) -> String? {
+    if let named = name(t) { return named }
     switch t.role {
     case "AXTextField", "AXSearchField", "AXComboBox": return "a text field"
     case "AXSecureTextField": return "a password field"

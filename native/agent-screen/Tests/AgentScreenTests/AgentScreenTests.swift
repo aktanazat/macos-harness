@@ -237,6 +237,32 @@ final class TrailTests: XCTestCase {
                    "clicked in TextEdit — Untitled")
   }
 
+  /// `mac_menu` (a `menu_search` receipt) and scripts left no line; lookups and dry runs, which
+  /// change nothing, still leave none.
+  func testMenuChoicesAndScriptsShowButLookupsAndDryRunsDoNot() {
+    XCTAssertTrue(TrailWording.shows(op: "menu_search", outcome: "done"))
+    XCTAssertTrue(TrailWording.shows(op: "run", outcome: "done"))
+    XCTAssertTrue(TrailWording.shows(op: "script", outcome: "failed"))
+    XCTAssertFalse(TrailWording.shows(op: "press", outcome: "planned"))
+    XCTAssertFalse(TrailWording.shows(op: "expect", outcome: "done"))
+  }
+
+  func testMenuScriptAndAgentDisplayWording() {
+    let item = ActivityEvent.Target(role: "AXMenuItem", title: "Save…", description: nil)
+    XCTAssertEqual(TrailWording.phrase(op: "menu_search", target: item, app: "TextEdit", window: nil, key: nil, failed: false),
+                   "chose “Save…” from the menu in TextEdit")
+    XCTAssertEqual(TrailWording.phrase(op: "script", target: nil, app: "Notes", window: nil, key: nil, failed: true),
+                   "tried: ran a script in Notes")
+    XCTAssertEqual(TrailWording.phrase(op: "launch", target: nil, app: "Xcode", window: nil, key: nil, failed: false),
+                   "opened Xcode")
+  }
+
+  /// agent-display exits right after it sends, so it names its agent session itself.
+  func testDecodesTheSessionAgentDisplayNames() {
+    let data = Data(#"{"v":1,"kind":"action","pid":12,"host":900,"t":5.5,"op":"launch","source":"raw","app_pid":40,"app":"Xcode","outcome":"succeeded"}"#.utf8)
+    XCTAssertEqual(ActivityEvent.decode(data)?.host, 900)
+  }
+
   func testDecodesWhatTheHarnessSends() {
     let data = Data(#"{"v":1,"kind":"action","pid":12,"agent":"codex","t":5.5,"op":"type","source":"raw","app_pid":40,"window_id":7,"target":null,"outcome":"succeeded","duration_s":null,"key":null}"#.utf8)
     let e = ActivityEvent.decode(data)
@@ -252,6 +278,15 @@ final class LabelsTests: XCTestCase {
     XCTAssertEqual(Labels.safariOwner(title: "agent 99234, window 2 — Opinion | The Times").agentPid, 99234)
     XCTAssertEqual(Labels.safariOwner(title: "web search (agent) — web search (agent)").group, "web search (agent)")
     XCTAssertEqual(Labels.safariOwner(title: "omp · authentication").group, "omp · authentication")
+  }
+
+  /// omp names a Mac agent `<agent id>:<session id>`; he sees the agent id.
+  func testShownNameDropsTheSessionID() {
+    XCTAssertEqual(Labels.displayName("Main:019b2f6e-4c1d-7c2a-9e1f-1234567890ab"), "Main")
+    XCTAssertEqual(Labels.displayName("MonitorBuild:1766350000123"), "MonitorBuild")
+    XCTAssertEqual(Labels.displayName("codex"), "codex")
+    XCTAssertEqual(Labels.displayName("build:2"), "build:2")
+    XCTAssertEqual(Labels.displayName(":019b2f6e-4c1d"), ":019b2f6e-4c1d")
   }
 
   func testWaitingOnHimMeansSignInOrRobotCheck() {

@@ -100,7 +100,7 @@ enum Activity {
   }
 
   private static func take(_ e: ActivityEvent) {
-    let name = agentName(sender: e.pid, given: e.agent)
+    let name = agentName(sender: e.pid, given: e.agent, host: e.host)
     let at = Date(timeIntervalSince1970: e.t)
     switch e.kind {
     case "pointer":
@@ -123,15 +123,17 @@ enum Activity {
       p.lastEvent = now
       pointers[name] = p
     case "action":
-      guard let op = e.op, !TrailWording.quiet.contains(op) else { return }
-      if let app = e.appPid {
+      guard let op = e.op, TrailWording.shows(op: op, outcome: e.outcome) else { return }
+      // A script names its app only by name; an agent's app found by it counts as acted on.
+      let appPid = e.appPid ?? e.app.flatMap(agentApp(named:))
+      if let app = appPid {
         Battery.agentActed(on: app)
       }
-      let appName = e.appPid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? e.app
+      let appName = appPid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? e.app
       let title = e.windowID.flatMap(windowTitle)
       let text = TrailWording.phrase(op: op, target: e.target, app: appName, window: title, key: e.key,
                                      failed: e.outcome == "failed")
-      trail.add(TrailEntry(time: at, agent: name, senderPid: e.pid, appPid: e.appPid,
+      trail.add(TrailEntry(time: at, agent: name, senderPid: e.pid, appPid: appPid,
                            fromReceipt: e.source == "receipt", text: text, count: 1),
                 receiptDuration: e.durationS ?? 0)
     default:
@@ -146,13 +148,24 @@ enum Activity {
       || pointers.values.contains { $0.clickedAt.map { now.timeIntervalSince($0) < 0.2 } ?? false }
   }
 
-  private static func agentName(sender: pid_t, given: String?) -> String {
-    let host = senders[sender]?.host ?? agentHost(of: sender)?.pid
+  /// The running app an agent claimed whose name or bundle id is `name`.
+  private static func agentApp(named name: String) -> pid_t? {
+    Claims.all().map(\.pid).first { pid in
+      guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+      return [app.localizedName, app.bundleIdentifier].contains { $0?.caseInsensitiveCompare(name) == .orderedSame }
+    }
+  }
+
+  /// `host`, when the sender names its agent session, saves looking up the parents of a sender
+  /// that may already have exited.
+  private static func agentName(sender: pid_t, given: String?, host named: pid_t?) -> String {
+    let host = named ?? senders[sender]?.host ?? agentHost(of: sender)?.pid
     if let given, !given.isEmpty {
       if let host { namesByHost[host] = given }
       senders[sender] = (given, host)
       return given
     }
+    if let named { return sessionName(named) }
     if let known = senders[sender] { return known.name }
     let name = host.map(sessionName) ?? processFacts(sender)?.name ?? "pid \(sender)"
     senders[sender] = (name, host)
