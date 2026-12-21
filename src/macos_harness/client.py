@@ -61,7 +61,9 @@ class Connection:
 
     def send(self, message: dict[str, object], pixels: bytes = b"") -> int:
         self._next += 1
-        head = {**message, "id": self._next, **({"bytes": len(pixels)} if pixels else {})}
+        head = {**message, "id": self._next}
+        if pixels:
+            head["bytes"] = len(pixels)
         self._sock.sendall(json.dumps(head, separators=(",", ":")).encode() + b"\n" + pixels)
         return self._next
 

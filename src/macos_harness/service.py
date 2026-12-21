@@ -264,7 +264,9 @@ class Service:
             except Exception as exc:  # noqa: BLE001 - an unanswered request hangs its client
                 _log(f"{request.get('op')}: {type(exc).__name__}: {exc}")
                 reply, rows = _error(f"{type(exc).__name__}: {exc}", "internal"), b""
-            head = {**reply, "id": request.get("id"), **({"bytes": len(rows)} if rows else {})}
+            head = {**reply, "id": request.get("id")}
+            if rows:
+                head["bytes"] = len(rows)
             # One write, so two replies never interleave.
             writer.write(json.dumps(head, separators=(",", ":")).encode() + b"\n" + rows)
             await writer.drain()

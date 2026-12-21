@@ -37,9 +37,10 @@ from .receipts import (
     gone,
     present,
 )
+from .routes import _Recorder
 from .state import AppState, Memory
 from .steps import change_text
-from .tools import BY_VERB, SELECTORS
+from .tools import BY_VERB, EVERYTHING, SELECTORS
 from .watch import RouteWatch, locate
 
 # The fields a route finds a control by, in the order mac.state labels it.
@@ -72,8 +73,8 @@ _SHOWN = re.compile(r"^[~+]?( *\[(\d+)\] .*)$", re.MULTILINE)
 @dataclass
 class Recording:
     name: str
-    context: contextlib.AbstractContextManager[object]
-    recorder: object
+    context: contextlib.AbstractContextManager[_Recorder]
+    recorder: _Recorder
     steps: int = 0
 
     def drop(self, reason: MacOSError) -> None:
@@ -363,8 +364,10 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
     if tool is None:
         raise MacOSError(f"Unknown operation: {verb!r}", code=ErrorCode.BAD_REQUEST)
     app = request.get("app")
-    if app is None and tool.app == "required":
+    if app is None and tool.app != "none":
         raise MacOSError("An explicit target app is required", code=ErrorCode.BAD_REQUEST)
+    if tool.app == "screen" and app == EVERYTHING:
+        app = None
     if isinstance(app, str) and app.isascii() and app.isdecimal():
         app = int(app)
     values = arguments(request.get("args") or {}, tool.arguments)
@@ -395,7 +398,7 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
                 lambda _states: record(mac, recording, app, verb, values, request.get("expect")),
             )
         except MacOSError as exc:
-            if getattr(recording.recorder, "_failed", False):
+            if recording.recorder.failed:
                 # A step that was sent and did not hold leaves nothing worth saving.
                 del session.recordings[agent_id]
                 recording.drop(exc)
@@ -478,10 +481,10 @@ def observed(
             raise
         settle(changes)
     text, picture = ("", see(mac, app)) if after == "see" else report(mac, app, window_id, before)
-    return {
-        **reply, **({"image": picture} if picture else {}),
-        "text": "\n".join(part for part in (reply["summary"], text) if part),
-    }
+    reply["text"] = "\n".join(part for part in (reply["summary"], text) if part)
+    if picture is not None:
+        reply["image"] = picture
+    return reply
 
 
 def look(mac: MacOS, app: str | int, window_id: int | None) -> AppState | MacOSError:
@@ -591,7 +594,7 @@ def prompts() -> list[str]:
         return []
     return [
         f"A system prompt is open: {each['owner']} {json.dumps(each['title'] or 'untitled')} "
-        f"(window_id {each['window_id']}); mac_see window_id shows it."
+        f"(window_id {each['window_id']}); mac_see of {EVERYTHING} with that window_id shows it."
         for each in found
     ]
 
@@ -726,10 +729,9 @@ def answer(session: Session, line: str) -> dict[str, object]:
             reply: dict[str, object] = {"ok": True, "result": run(session, json.loads(line))}
     except MacOSError as exc:
         receipt = exc.receipt.to_json() if isinstance(exc, OperationError) else None
-        changes = getattr(exc, "changes", None)
         reply = {
             "ok": False, "error": exc.to_json(), "receipt": receipt,
-            "text": "\n".join(part for part in (str(exc), changes) if part),
+            "text": "\n".join(part for part in (str(exc), exc.changes) if part),
         }
     except Exception as exc:  # noqa: BLE001 - the process outlives any one call's failure
         message = f"{type(exc).__name__}: {exc}"

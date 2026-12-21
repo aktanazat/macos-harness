@@ -1413,6 +1413,11 @@ class _Recorder:
     def receipts(self) -> tuple[Receipt, ...]:
         return tuple(self._receipts)
 
+    @property
+    def failed(self) -> bool:
+        """Whether a step that was sent did not hold, which ends the recording."""
+        return self._failed
+
     def _begin(self) -> None:
         self._routes._host.do._check_owner()
         if threading.get_ident() != self._thread_id:

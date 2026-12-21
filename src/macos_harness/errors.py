@@ -91,6 +91,9 @@ class MacOSError(RuntimeError):
     #: repeat the ``ClassVar[ErrorCode]`` annotation.
     default_code: ClassVar[ErrorCode] = ErrorCode.AX_ERROR
 
+    #: What the failed call changed in the app all the same, for a caller to show.
+    changes: str | None = None
+
     def __init__(
         self,
         message: str,

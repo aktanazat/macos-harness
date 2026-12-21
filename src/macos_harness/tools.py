@@ -49,6 +49,9 @@ def _condition(description: str) -> Schema:
 
 
 _APP: Schema = {"type": "string", "minLength": 1, "description": "Running app name, bundle id, path, or process id."}
+# An app a tool that can take the whole screen is given in place of one.
+EVERYTHING = "screen"
+_APP_OR_SCREEN: Schema = {**_APP, "description": f'{_APP["description"]} Or "{EVERYTHING}" for all of them.'}
 _WINDOW: Schema = {"type": "integer", "exclusiveMinimum": 0, "description": "Window id belonging to the app."}
 _TIMEOUT: Schema = {"type": "number", "exclusiveMinimum": 0, "description": "Deadline in seconds."}
 _STATE_ID: Schema = {"type": "integer", "minimum": 0, "description": "An id from the last mac_state of this app."}
@@ -96,7 +99,7 @@ class Tool:
     required: tuple[str, ...] = ()
     approval: str = "read"
     acts: bool = False
-    app: str = "required"  # required, optional, or none
+    app: str = "required"  # required, screen (an app or `EVERYTHING`), or none
     _schema: Schema = field(init=False, repr=False, compare=False, default_factory=dict)
 
     @property
@@ -110,8 +113,8 @@ class Tool:
 
     def schema(self) -> Schema:
         if not self._schema:
-            properties: Schema = {} if self.app == "none" else {"app": _APP}
-            required = (["app"] if self.app == "required" else []) + list(self.required)
+            properties: Schema = {} if self.app == "none" else {"app": _APP_OR_SCREEN if self.app == "screen" else _APP}
+            required = ([] if self.app == "none" else ["app"]) + list(self.required)
             properties.update(self.properties)
             if self.acts:
                 properties.update(expect=_EXPECT, after=_AFTER)
@@ -156,7 +159,7 @@ TOOLS: tuple[Tool, ...] = (
         "max_width": {"type": "integer", "exclusiveMinimum": 0},
         "after_change": {"type": "boolean", "description": "Wait until the window changed and held still."},
         "timeout": _TIMEOUT,
-    }, app="optional"),
+    }, app="screen"),
     Tool("state", "Read app", "Read Mac app window controls as compact text.", {
         "query": {"type": "string", "minLength": 1, "description": "Only lines mentioning this text, with their ancestors."},
         "window_id": _WINDOW,
@@ -169,7 +172,7 @@ TOOLS: tuple[Tool, ...] = (
     }),
     Tool("windows", "List windows", "List a Mac app's windows, or every window on screen.", {
         "all_layers": {"type": "boolean", "description": "Include menus, panels and system prompts."},
-    }, app="optional"),
+    }, app="screen"),
     Tool("launch", "Launch app", "Start a Mac app on the agents' screen without activating it.", {
         "timeout": _TIMEOUT,
         "window": {"type": "boolean", "description": "Default true; false for an app that shows no window."},
