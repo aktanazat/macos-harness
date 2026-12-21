@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, Self, TypeVar
 
 from . import activity
 from ._input_lock import app_input
@@ -145,6 +145,31 @@ class _Picture:
     acted: bool = False
     checked: bool = False
     still: tuple[WindowCapture, WindowCapture] | None = None
+
+
+class BeforeInputStore(Protocol):
+    """Where the picture of a window taken just before an input outlives
+    the `MacOS` that took it, so a `wait_change` or ``see(after_change=)``
+    in another instance, or another call of a long-lived service, measures
+    from before that input instead of from when it begins. ``save`` gets
+    each picture an input is about to change, the very object its taker
+    keeps updating; ``load`` gives back the newest for that agent
+    (``agent_id``, None for an unnamed one) and window, or None."""
+
+    def load(self, agent_id: str | None, window_id: int) -> _Picture | None: ...
+
+    def save(self, agent_id: str | None, window_id: int, picture: _Picture) -> None: ...
+
+
+# What a wait that measures from when it begins says about why.
+_NOW_BASELINE = {
+    "checked_input": "the last input was checked by its postcondition and took no picture before it",
+    "no_picture": (
+        "no picture of the window from before the last input was held here or kept by "
+        "MacOS.before_input_store, so a change that input already made does not count"
+    ),
+    "by_ax": "by='ax' compares the app's text from when the wait began",
+}
 
 
 # A mouse or scroll event posted with ``CGEventPostToPid`` skips the window
@@ -1557,6 +1582,9 @@ class MacOS:
     _observation_sequence: int = 0
     _observation_refs: Mapping[Any, int] = MappingProxyType({})
     _observation_ref_seq: int = 0
+    # Set by a host that keeps pictures across calls (`BeforeInputStore`);
+    # without one, a wait holds only what this instance pictured.
+    before_input_store: BeforeInputStore | None = None
 
     def __init__(self, *, backend: str | None = None, agent_id: str | None = None) -> None:
         _require_macos()
@@ -6179,18 +6207,14 @@ class MacOS:
         )
         if change is None:
             return screenshot
-        unpictured = "baseline_reason" in change
+        since = change.get("baseline_note")
         if not change["changed"]:
-            since = (
-                " from when this call began: the last input was checked by its postcondition"
-                " and took no picture before it"
-            ) if unpictured else ""
-            screenshot = {"note": f"no change in {timeout:g}s{since}", **screenshot}
+            screenshot = {"note": f"no change in {timeout:g}s{f'; {since}' if since else ''}", **screenshot}
         elif not change["settled"]:
             screenshot = {"note": f"changed but did not settle in {timeout:g}s", **screenshot}
         screenshot.update(changed=change["changed"], settled=change["settled"])
-        if unpictured:
-            screenshot["baseline_reason"] = change["baseline_reason"]
+        if since:
+            screenshot.update(baseline_reason=change["baseline_reason"], baseline_note=since)
         return screenshot
 
     @staticmethod
@@ -6623,10 +6647,13 @@ class MacOS:
         The baseline is the newest picture of the window this process
         holds: its last `see`, where its last wait ended, or one taken
         just before an input that followed another input or came a second
-        or more after that look. With none, it is the window as it looks
-        now; so it is too, with ``baseline_reason`` "checked_input", after
-        an input whose postcondition checked its effect, which takes no
-        picture. So a change the latest input made before this call still
+        or more after that look; with none held, the newest one
+        `before_input_store` kept from another instance. With none at all,
+        it is the window as it looks now, and the result says so plainly:
+        ``baseline_reason`` "no_picture" and a ``baseline_note``, which a
+        timeout's message repeats. So it is too, with "checked_input",
+        after an input whose postcondition checked its effect, which takes
+        no picture. So a change the latest input made before this call still
         counts, and one an earlier input made does not. What changed by
         itself between a look and an input a second or more later, like a
         ticking clock, is left out until the next `see`; the result's
@@ -6652,8 +6679,9 @@ class MacOS:
                 f"; {watched['failed_reads']} of {watched['polls'] + 1} reads of its"
                 f" accessibility tree failed, the last with AXError {failure['ax_error']}"
             )
+            since = f"; {watched['baseline_note']}" if "baseline_note" in watched else ""
             raise MacOSError(
-                f"{watched['app']['name']} did not change in {timeout:g}s{unread}",
+                f"{watched['app']['name']} did not change in {timeout:g}s{unread}{since}",
                 code=ErrorCode.TIMEOUT,
                 details={**watched, "timeout": timeout},
             )
@@ -6706,7 +6734,7 @@ class MacOS:
                 lambda: self._ax_look(pid, failures), self._ax_look(pid, failures), operator.ne,
                 look_now=False, deadline=deadline, settle=settle,
             )
-            watched["baseline"] = "now"
+            watched.update(baseline="now", baseline_reason="by_ax")
             if failures:
                 watched.update(failed_reads=len(failures), read_failure=failures[-1])
         else:
@@ -6716,6 +6744,8 @@ class MacOS:
                 window_id = int(self._indexed_window(windows, window_index)["window_id"])
             pid = int(info["pid"])
             picture = self._held_picture(window_id)
+            if picture is None and self.before_input_store is not None:
+                picture = self.before_input_store.load(self._overlay.agent_id, window_id)
             fresh = picture is not None and picture.checked
             unpictured = fresh or (picture is None and pid in self._unpictured)
             framed = picture is not None and picture is self._last_capture
@@ -6735,8 +6765,13 @@ class MacOS:
             )
             if unpictured:
                 watched["baseline_reason"] = "checked_input"
+            elif picture is None:
+                watched["baseline_reason"] = "no_picture"
             if ignored:
                 watched["ignored"] = ignored
+        reason = watched.get("baseline_reason")
+        if isinstance(reason, str):
+            watched["baseline_note"] = f"measured from when this wait began: {_NOW_BASELINE[reason]}"
         watched.update(
             changed=changed, settled=settled, polls=polls,
             elapsed_ms=round((self._now() - started) * 1000),
@@ -6928,7 +6963,8 @@ class MacOS:
         regardless. An input inside `_checked_input` on its thread takes
         no picture: every held picture of ``pid``'s windows counts it as an
         input that may have changed them, and a wait on one measures from
-        when it begins."""
+        when it begins. Each picture an input is about to change goes to
+        `before_input_store` too, when one is set."""
         if pid is None:
             return
         if self._checked_thread == threading.get_ident():
@@ -6958,26 +6994,27 @@ class MacOS:
                 picture = self._held_picture(window_id)
             if picture is None:
                 self._ensure_screen_recording()
-                self._before_input = _Picture(window_id, self._window_image(
+                picture = self._before_input = _Picture(window_id, self._window_image(
                     window_id, max_width=_CHANGE_BASELINE_SIZE, max_height=_CHANGE_BASELINE_SIZE
                 ), self._now(), pid, first_of, acted=True)
-                return
-            if not picture.acted and self._now() - picture.taken < _STILL_GAP_SECONDS:
+            elif not picture.acted and self._now() - picture.taken < _STILL_GAP_SECONDS:
                 picture.acted = True
-                return
-            earlier = None if picture.acted else picture.capture
-            picture.acted = True
-            self._ensure_screen_recording()
-            picture.capture = self._window_image(
-                picture.window_id, max_width=None, max_height=None,
-                size=(picture.capture.width, picture.capture.height),
-            )
-            picture.taken = self._now()
-            picture.checked = False
-            if earlier is not None:
-                picture.still = (earlier, picture.capture)
+            else:
+                earlier = None if picture.acted else picture.capture
+                picture.acted = True
+                self._ensure_screen_recording()
+                picture.capture = self._window_image(
+                    picture.window_id, max_width=None, max_height=None,
+                    size=(picture.capture.width, picture.capture.height),
+                )
+                picture.taken = self._now()
+                picture.checked = False
+                if earlier is not None:
+                    picture.still = (earlier, picture.capture)
         except MacOSError:
             return
+        if self.before_input_store is not None:
+            self.before_input_store.save(self._overlay.agent_id, picture.window_id, picture)
 
     # --- direct visual and keyboard input -------------------------------
 

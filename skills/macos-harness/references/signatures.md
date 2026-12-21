@@ -44,6 +44,7 @@ mac.handoff(*, reason, app)
 - Input that takes focus or keys from the person waits for a 450 ms pause in their input; after 2.5 s it raises `timeout`, reason `person_active`, having sent nothing.
 - `see(crop=(x, y, w, h), zoom=2)` captures part of a window; `see(display=0)` or `region=` captures the screen composited, with `shows` listing visible windows.
 - `place` moves/resizes via Accessibility without activating.
+- `wait_change` / `see(after_change=True)` measure from the picture taken before your last input in this process; with none (a new CLI process) they measure from now and say so (`baseline_reason: "no_picture"`, `baseline_note`): call them in the same process as the input. A long-lived host keeps pictures across calls through `MacOS.before_input_store`.
 - `key` names: `return`, `page-down`, `f5`, `slash`, `minus`, or one character after modifiers joined by `+` (`cmd+-`, `cmd+?`); every `menus` shortcut works.
 - `mac.scroll`: negative `delta_y` scrolls down; pixels unless `unit="line"`. It returns `scrolled` (did the scroll bars move; None where none show) and `scroll_position`.
 - `drag` returns `click`'s result plus `start`; `ax.set` returns the value read back (never a secure field's), `window_id` and `frontmost`; `ax.perform` returns `window_id` and `frontmost`.

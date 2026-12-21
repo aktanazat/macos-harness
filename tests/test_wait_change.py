@@ -836,3 +836,59 @@ def test_wait_change_by_ax_sees_a_change_anywhere_in_the_tree(depth: int, rows: 
     result = mac.wait_change("Test", by="ax", timeout=1.0)
 
     assert (result["changed"], result["settled"]) == (True, True)
+
+
+def test_a_wait_with_no_picture_says_it_measured_from_when_it_began() -> None:
+    """A wait in a process that took no picture before the input measured
+    from now without a word, timed out, and read as "nothing changed"."""
+    mac = _Screen(_RESULT)
+
+    with pytest.raises(MacOSError, match="measured from when this wait began: no picture") as timed_out:
+        mac.wait_change("Test", timeout=1.0)
+
+    assert (timed_out.value.details["baseline"], timed_out.value.details["baseline_reason"]) == ("now", "no_picture")
+
+
+def test_see_after_change_with_no_picture_says_so_in_its_note(tmp_path: Path) -> None:
+    mac = _Screen(_RESULT)
+
+    shot = mac.see("Test", path=tmp_path / "after.png", after_change=True, timeout=1.0)
+
+    assert shot["note"].startswith("no change in 1s; measured from when this wait began: no picture")
+    assert shot["baseline_reason"] == "no_picture"
+
+
+class _Kept:
+    """A `BeforeInputStore` a long-lived service would keep: the newest
+    picture each agent saved of each window."""
+
+    def __init__(self) -> None:
+        self.pictures: dict[tuple[str | None, int], object] = {}
+
+    def load(self, agent_id: str | None, window_id: int) -> object | None:
+        return self.pictures.get((agent_id, window_id))
+
+    def save(self, agent_id: str | None, window_id: int, picture: object) -> None:
+        self.pictures[(agent_id, window_id)] = picture
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["store", "no-store"])
+def test_a_wait_in_another_instance_measures_from_the_picture_before_the_input(kept: bool) -> None:
+    """The key's change showed before a later call's wait began; that call
+    held no picture, measured from the changed window, and burned its
+    whole timeout. With a store, it measures from before the key."""
+    store = _Kept() if kept else None
+    first = _Keypad()
+    first.before_input_store = store
+    first.key("5", app="Test")
+    later = _Keypad()
+    later.before_input_store = store
+    later.posted = first.posted
+
+    result = _outcome(lambda: later.wait_change("Test", timeout=5.0))
+
+    if kept:
+        assert (result["changed"], result["baseline"], "baseline_note" in result) == (True, "input", False)
+        assert result["elapsed_ms"] <= 250
+    else:
+        assert (result["changed"], result["baseline_reason"]) == (False, "no_picture")

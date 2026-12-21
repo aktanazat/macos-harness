@@ -370,6 +370,13 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `mac.wait_change` and `mac.see(after_change=True)` with no picture from
+  before the last input, as in a new process after another one's click,
+  measured from the changed window without saying so and timed out. The
+  result and the timeout now say plainly that the wait measured from when
+  it began (`baseline_reason: "no_picture"`, `baseline_note`), and a host
+  that stays loaded can keep the pictures across calls by setting
+  `MacOS.before_input_store` (`load`/`save` by agent and window id).
 - A click aimed at an element (`click(element=)`, `do.click(element=)`)
   whose center was covered by an element that lies in no window, such as
   another app's window over it, crashed with `TypeError: not an
