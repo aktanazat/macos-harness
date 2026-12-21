@@ -37,7 +37,8 @@ from .tools import TOOLS
 _IDLE_SECONDS = 600.0
 # How long a stopping service still tells late requests that they did not run.
 _LAST_WORDS = 0.5
-_LINE = 1 << 26  # a reply can carry a whole window's text
+# asyncio stops at 64 KB a line unless told more; a reply can carry a whole table or window.
+_LINE = sys.maxsize
 _PACKAGE = Path(__file__).parent
 
 
@@ -81,7 +82,8 @@ class Worker:
         line = await self.process.stdout.readline()
         if not line:
             raise ConnectionResetError(f"exit {await self.process.wait()}")
-        reply = json.loads(line)
+        # Python writes Infinity and NaN, which are not JSON to other clients.
+        reply = json.loads(line, parse_constant=str)
         self.held = reply.get("hold") is True
         return reply
 
@@ -113,6 +115,7 @@ class Service:
         self.pictures: dict[tuple[str, int], tuple[dict[str, object], bytes, float]] = {}
         self.calls: set[asyncio.Task[None]] = set()
         self.spare: asyncio.Task[Worker] | None = None
+        self.ending: set[asyncio.Task[None]] = set()
         self.loaded = _stamp()
         self.over = asyncio.Event()
         self.catalogs: dict[int | None, capture.WindowCatalog] = {}
@@ -123,11 +126,24 @@ class Service:
         self.spare = asyncio.create_task(Worker.start())
 
     async def next_worker(self) -> Worker:
-        spare, self.spare = self.spare, None
+        """The loaded worker, with another one loading in its place. A caller
+        cancelled while it loads leaves it to be ended, never forgotten."""
+        coming = self.spare or asyncio.create_task(Worker.start())
+        self.load_spare()
         try:
-            return await spare if spare is not None else await Worker.start()
-        finally:
-            self.load_spare()
+            return await asyncio.shield(coming)
+        except asyncio.CancelledError:
+            self.discard(coming)
+            raise
+
+    def discard(self, coming: asyncio.Task[Worker]) -> None:
+        async def end() -> None:
+            with contextlib.suppress(MacOSError):
+                await (await coming).end()
+
+        ending = asyncio.create_task(end())
+        self.ending.add(ending)
+        ending.add_done_callback(self.ending.discard)
 
     async def tool(self, request: dict[str, object]) -> dict[str, object]:
         key = (str(request.get("agent_id")), str(request.get("app") or "").casefold())
@@ -135,13 +151,15 @@ class Service:
         lane.waiting += 1
         try:
             async with lane.turn:
-                if lane.worker is None:
+                if lane.worker is None or lane.worker.process.returncode is not None:
                     lane.worker = await self.next_worker()
                 worker = lane.worker
                 try:
                     return await worker.ask(request)
-                except ConnectionError as exc:
+                except (ConnectionError, ValueError) as exc:
+                    # Its pipe may still hold part of this reply, which the next call would take for its own.
                     lane.worker = None
+                    await worker.end()
                     return _error(
                         f"The worker for this app ended during {request.get('verb')} ({exc}). Whether input was "
                         "sent is unknown; read the app before trying again.", "service.worker",
@@ -225,6 +243,9 @@ class Service:
                 reply, rows = _error(f"{type(exc).__name__}: {exc}", ErrorCode.BAD_REQUEST), b""
             except MacOSError as exc:
                 reply, rows = _error(str(exc), exc.code), b""
+            except Exception as exc:  # noqa: BLE001 - an unanswered request hangs its client
+                _log(f"{request.get('op')}: {type(exc).__name__}: {exc}")
+                reply, rows = _error(f"{type(exc).__name__}: {exc}", "internal"), b""
             head = {**reply, "id": request.get("id"), **({"bytes": len(rows)} if rows else {})}
             # One write, so two replies never interleave.
             writer.write(json.dumps(head, separators=(",", ":")).encode() + b"\n" + rows)
@@ -258,8 +279,10 @@ class Service:
 
     def renew(self) -> None:
         """Stop between calls once the harness's code changed on disk; launchd
-        starts the new code. While any call runs, the loaded code goes on serving."""
-        if not self.calls and self.loaded != _stamp():
+        starts the new code. While any call runs, or a route is being recorded or
+        watched, which lives in its worker, the loaded code goes on serving."""
+        held = any(lane.worker is not None and lane.worker.held for lane in self.lanes.values())
+        if not self.calls and not held and self.loaded != _stamp():
             self.over.set()
 
     async def run(self) -> int:
@@ -292,7 +315,7 @@ class Service:
         if self.spare is not None:
             with contextlib.suppress(MacOSError):
                 workers.append(await self.spare)
-        await asyncio.gather(*(worker.end() for worker in workers))
+        await asyncio.gather(*(worker.end() for worker in workers), *self.ending)
         return 0
 
 

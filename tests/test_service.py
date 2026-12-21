@@ -10,6 +10,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -117,6 +119,77 @@ def test_a_client_that_leaves_takes_its_call_with_it_and_the_next_call_works(
     service.wait_for(lambda: not _alive(worker), "end of the cancelled worker")
     with client.connect() as line:
         assert _info(line, there, "one")["ok"] is True
+
+
+def test_a_worker_that_died_between_calls_is_replaced_without_a_word(service: Running, tmp_path: Path) -> None:
+    there = tmp_path / "there"
+    there.touch()
+    with client.connect() as line:
+        assert _info(line, there, "one")["ok"] is True
+        worker = service.status()["workers"][0]["pid"]
+        os.kill(worker, signal.SIGKILL)
+        service.wait_for(lambda: not _alive(worker), "end of the idle worker")
+        assert _info(line, there, "one")["ok"] is True
+
+
+def test_a_very_large_reply_arrives_whole_and_the_next_one_is_its_own(service: Running, tmp_path: Path) -> None:
+    store, there = tmp_path / "big.db", tmp_path / "there"
+    there.touch()
+    with sqlite3.connect(store) as made:
+        made.execute("create table t as select replace(hex(zeroblob(18000000)), '00', 'ab') as x")
+    made.close()
+    with client.connect() as line:
+        big = line.ask({"op": "tool", "verb": "data", "app": None, "agent_id": "one", "args": {
+            "action": "query_sqlite", "path": str(store), "sql": "select x from t",
+        }})[0]
+        assert len(big["result"]["data"][0]["x"]) == 36_000_000
+        assert str(there) in _info(line, there, "one")["result"]["text"]
+
+
+def test_a_number_json_cannot_write_reaches_every_client_as_text(service: Running, tmp_path: Path) -> None:
+    store = tmp_path / "s.db"
+    sqlite3.connect(store).close()
+
+    def refuse(token: str) -> None:
+        raise AssertionError(f"{token} is not JSON")
+
+    with client.connect() as line:
+        line.send({"op": "tool", "verb": "data", "app": None, "agent_id": "one", "args": {
+            "action": "query_sqlite", "path": str(store), "sql": "select 1e999 as x",
+        }})
+        reply = json.loads(line._stream.readline(), parse_constant=refuse)
+    assert reply["result"]["data"] == [{"x": "Infinity"}]
+
+
+def test_cancelling_while_workers_load_leaves_none_behind(service: Running, tmp_path: Path) -> None:
+    for agent in ("a", "b", "c"):
+        with client.connect() as line:
+            _wait_file(line, tmp_path / "never", agent)
+    service.wait_for(lambda: service.status()["calls"] == 1, "end of the cancelled calls")
+    service.wait_for(lambda: len(_children(service.process.pid)) == 1, "only the spare worker")
+
+
+def test_an_mcp_cancel_that_comes_first_stops_the_call_before_it_is_sent(home: Path) -> None:
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(home / "service.sock"))
+    listener.listen()
+    with listener, subprocess.Popen(
+        [sys.executable, "-m", "macos_harness.cli", "mcp"], env=dict(os.environ),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as mcp:
+        for message in (
+            {"id": 1, "method": "tools/call", "params": {"name": "mac_key", "arguments": {"app": "X", "key": "a"}}},
+            {"method": "notifications/cancelled", "params": {"requestId": 1}},
+            {"id": 2, "method": "ping"},
+        ):
+            mcp.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        mcp.stdin.flush()
+        assert json.loads(mcp.stdout.readline())["id"] == 2
+        taken, _ = listener.accept()
+        with taken:
+            taken.sendall(b'{"service": 1}\n')
+            assert taken.recv(4096) == b""
+        mcp.stdin.close()
 
 
 def test_a_worker_that_dies_is_reported_and_replaced(service: Running, tmp_path: Path) -> None:
@@ -263,6 +336,10 @@ def test_an_actions_reply_quotes_what_changed_in_a_long_text_not_the_text(
     text = worker.brief("~" + line(after), state)
     assert shown in text
     assert len(text) < 400
+
+
+def _children(pid: int) -> list[str]:
+    return subprocess.run(["/usr/bin/pgrep", "-P", str(pid)], capture_output=True, text=True, check=False).stdout.split()
 
 
 def _alive(pid: int) -> bool:

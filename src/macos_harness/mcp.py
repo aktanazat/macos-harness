@@ -43,14 +43,13 @@ class Server:
     def call(self, number: object, name: str, arguments: dict[str, object]) -> None:
         """Run one tool call and send its result, on a thread of its own."""
         tool = _BY_NAME.get(name)
-        self._cancelled.discard(number)
         try:
             if tool is None:
                 raise MacOSError(f"Unknown tool {name}", code="bad_request")
             arguments = dict(arguments)
             app = arguments.pop("app", None)
             reply = client.call(
-                tool.verb, app, self._agent, arguments, lambda connection: self._open.update({number: connection})
+                tool.verb, app, self._agent, arguments, lambda connection: self.opened(number, connection)
             )
             text, picture = client.shown(reply)
             content: list[dict[str, object]] = [{"type": "text", "text": text}]
@@ -63,6 +62,12 @@ class Server:
         self._open.pop(number, None)
         if number not in self._cancelled:
             self.emit({"id": number, "result": result})
+
+    def opened(self, number: object, connection: client.Connection) -> None:
+        """Note a call's connection, ending it unused when its cancel came first."""
+        self._open[number] = connection
+        if number in self._cancelled:
+            connection.interrupt()
 
     def cancel(self, number: object) -> None:
         """Closing a call's connection ends it in the service; its result is dropped."""
@@ -90,6 +95,7 @@ class Server:
                 for tool in TOOLS
             ]}})
         elif method == "tools/call":
+            self._cancelled.discard(number)
             threading.Thread(
                 target=self.call, args=(number, params.get("name"), params.get("arguments") or {}), daemon=True,
             ).start()

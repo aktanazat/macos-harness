@@ -112,9 +112,15 @@ def reach() -> Connection:
             "The shared Mac service is not installed; run native/agent-screen/install.sh in the macos-harness checkout",
             code="service.missing",
         )
-    subprocess.run(
-        ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{LABEL}"], capture_output=True, check=False
+    domain = f"gui/{os.getuid()}"
+    started = subprocess.run(
+        ["/bin/launchctl", "kickstart", f"{domain}/{LABEL}"], capture_output=True, check=False
     )
+    if started.returncode != 0:
+        # Installed but not loaded, as before a first login after installing it.
+        subprocess.run(
+            ["/bin/launchctl", "bootstrap", domain, str(_agent_plist())], capture_output=True, check=False
+        )
     end = time.monotonic() + _RESTART_SECONDS
     while time.monotonic() < end:
         found = connect()
