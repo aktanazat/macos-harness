@@ -145,6 +145,52 @@ def test_a_picture_from_an_earlier_call_reaches_the_guest_with_its_record(tmp_pa
         vm._landing(requests, "../outside")
 
 
+def test_a_warm_broker_that_fails_to_start_leaves_the_warm_broker_to_the_next_run(tmp_path, monkeypatch):
+    """The warm lock stayed taken, so every later run in the guest went cold."""
+    requests = tmp_path / "requests"
+    requests.mkdir()
+    warm = vm._Warm(requests)
+
+    def no_process(*args, **kwargs):
+        raise OSError("cannot start a process")
+
+    monkeypatch.setattr(vm.subprocess, "Popen", no_process)
+    request = {"op": vm._RUN_OP, "argv": ["-c", "pass"], "stdin": False, "files": str(tmp_path), "inputs": []}
+    host, guest = socket.socketpair()
+    with host, guest, pytest.raises(OSError, match="cannot start a process"):
+        vm._run_forwarded(request, requests, warm, guest)
+
+    assert warm.lock.acquire(blocking=False)
+
+
+def test_a_broker_that_fails_to_start_leaves_no_pipe_open(tmp_path, monkeypatch):
+    """Each failed start left two of the broker's pipe ends open in the guest
+    server for good."""
+    warm = vm._Warm(tmp_path)
+    open_before = len(os.listdir("/dev/fd"))
+    started = subprocess.Popen
+    starts: list[object] = []
+
+    def start(argv, **kwargs):
+        starts.append(argv)
+        if len(starts) == 2:
+            raise OSError("cannot start a process")
+        return started(["/bin/cat"], **kwargs)
+
+    monkeypatch.setattr(vm.subprocess, "Popen", start)
+    warm.channel({"SETTING": "one"})
+    with pytest.raises(OSError, match="cannot start a process"):
+        warm.channel({"SETTING": "two"})
+
+    _, pipes = warm.channel({"SETTING": "two"})
+    os.write(pipes[1], b"ping")
+    assert os.read(pipes[0], 4) == b"ping"
+    for fd in pipes:
+        os.close(fd)
+
+    assert len(os.listdir("/dev/fd")) == open_before
+
+
 def _stdlib_guest(home: Path) -> socket.socket:
     """A guest that takes each run as the real guest does but runs it with
     plain Python, its home at ``home``, and sends back the files it wrote to

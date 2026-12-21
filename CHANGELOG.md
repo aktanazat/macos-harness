@@ -436,6 +436,10 @@ follows [Semantic Versioning](https://semver.org/).
   pressed (reason `no_match`).
 - `mac.route.list` lists a route file that does not load by its name and
   error instead of failing for every route of the app.
+- In a VM, once the guest's loaded process failed to start, every later
+  `--vm` run started cold until the guest restarted, and the failed start
+  left two pipes open. The next run now starts it again.
+
 - A suspended VM could fail to resume with `VZErrorDomain Code=12 ... "invalid
   argument"` and then never resume again. `tart clone` keeps its source's
   machine identifier, so every VM made from the base shared one; macOS

@@ -1062,14 +1062,21 @@ class _Warm:
                 broker.wait()
                 for fd in self._pipes:
                     os.close(fd)
+                self._broker, self._pipes = None, (-1, -1)
             replies, its_replies = os.pipe()
             its_requests, requests = os.pipe()
-            self._broker = subprocess.Popen(
-                [sys.executable, "-m", "macos_harness.cli", "spare"],
-                stdin=its_requests, stdout=its_replies, env=dict(env),
-            )
-            os.close(its_requests)
-            os.close(its_replies)
+            try:
+                self._broker = subprocess.Popen(
+                    [sys.executable, "-m", "macos_harness.cli", "spare"],
+                    stdin=its_requests, stdout=its_replies, env=dict(env),
+                )
+            except BaseException:
+                os.close(replies)
+                os.close(requests)
+                raise
+            finally:
+                os.close(its_requests)
+                os.close(its_replies)
             self._pipes = (replies, requests)
             self._env = dict(env)
         return {**env, SPARE_ENV: f"{self._pipes[0]},{self._pipes[1]}"}, self._pipes
@@ -1158,13 +1165,14 @@ def _run_forwarded(request: Mapping[str, object], requests: Path, warm: _Warm, h
         stdin = None
     pipes: tuple[int, ...] = ()
     shared = warm.lock.acquire(blocking=False)
-    if shared:
-        work = warm.folder
-        env, pipes = warm.channel({**env, "TMPDIR": f"{work}/"})
-    else:
-        work = requests / uuid.uuid4().hex
-        env["TMPDIR"] = f"{work}/"
+    work = warm.folder if shared else requests / uuid.uuid4().hex
     try:
+        # Inside the try: a broker that fails to start must still give
+        # back the lock, or every later run goes cold.
+        if shared:
+            env, pipes = warm.channel({**env, "TMPDIR": f"{work}/"})
+        else:
+            env["TMPDIR"] = f"{work}/"
         work.mkdir(exist_ok=True)
         _give_back(host, *_ran_in(work, requests, taken.host_root, argv, stdin, env, pipes, host, set(placed)))
     finally:
