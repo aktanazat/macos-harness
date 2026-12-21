@@ -133,12 +133,13 @@ def test_a_new_control_in_the_place_of_one_that_moved_takes_a_new_id(tmp_path) -
 
 def _state(
     lines: list[tuple[int, str]], seen: list[tuple[int, str]], shows: set[int] | None = None,
+    steady: set[int] | None = None, whole: bool = True,
 ) -> AppState:
     read = dict(lines)
     return AppState(
         "", {element_id: {"element_index": element_id} for element_id, _ in lines}, complete=True,
         lines=read, seen=dict(seen), shows=read if shows is None else shows, on_show=None,
-        owner=lambda _: None, latest=lambda: (read, True),
+        owner=lambda _: None, latest=lambda: (read, True), steady=read if steady is None else steady, whole=whole,
     )
 
 
@@ -229,7 +230,7 @@ def test_a_labeled_control_whose_state_alone_changed_keeps_its_id(seen, now) -> 
     state = _state([(4, now)], [(4, seen)], shows=set())
     read_earlier = AppState(
         "", {4: {"element_index": 4}}, complete=True, lines={4: seen}, seen={4: seen}, shows={4},
-        on_show=None, owner=lambda _: None, latest=lambda: ({4: now}, True),
+        on_show=None, owner=lambda _: None, latest=lambda: ({4: now}, True), steady={4}, whole=True,
     )
     str(read_earlier)
 
@@ -514,27 +515,50 @@ def _tasks(*tasks: tuple[str, int]) -> list[dict[str, object]]:
     return nodes
 
 
-def _box(tasks: list[dict[str, object]], ids: dict[str, int], seen: dict[int, str]) -> tuple[AppState, int, dict[int, str]]:
-    lines, _outside, _next_id, _slots = build_lines(tasks, ids, len(ids) + 1, None, {}, "1")
+def _wifi(on: int) -> list[dict[str, object]]:
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "Settings"}, {"depth": 1, "role": "AXToolbar"},
+        {"depth": 2, "role": "AXCheckBox", "title": "Wi-Fi", "value": on},
+    ]
+
+
+def _box(
+    nodes: list[dict[str, object]], ids: dict[str, int], seen: dict[int, str], *, whole: bool = True,
+) -> tuple[AppState, int, dict[int, str]]:
+    """A look at a window holding ``nodes``, the id of its first check box, and its lines."""
+    lines, _outside, _next_id, _slots = build_lines(nodes, ids, len(ids) + 1, None, {}, "1")
     read = {line.id: line.text for line in lines}
-    box = next(line.id for line in lines if line.node["role"] == "AXCheckBox")
     state = AppState(
         "", {line.id: line.node for line in lines}, complete=True, lines=read, seen=seen, shows=(),
         on_show=None, owner=lambda _id: None, latest=lambda: (read, True),
+        steady={line.id for line in lines if line.steady}, whole=whole,
     )
-    return state, box, read
+    return state, next(line.id for line in lines if line.node["role"] == "AXCheckBox"), read
 
 
-def test_an_id_in_a_table_row_is_refused_once_a_row_above_it_moves_it_onto_another_tasks_box() -> None:
+@pytest.mark.parametrize("now", [
+    pytest.param(_tasks(("Delete account", 1), ("Pay rent", 0)), id="a row inserted above"),
+    pytest.param(_tasks(("Delete account", 1)), id="the only row replaced"),
+])
+def test_an_id_inside_a_row_is_refused_once_its_place_may_hold_another_tasks_box(now) -> None:
     ids: dict[str, int] = {}
-    _state, box, seen = _box(_tasks(("Pay rent", 0)), ids, {})
-    after, _same, _read = _box(_tasks(("Delete account", 1), ("Pay rent", 0)), ids, seen)
+    _state_then, box, seen = _box(_tasks(("Pay rent", 0)), ids, {})
+    after, _same, _read = _box(now, ids, seen)
     with pytest.raises(MacOSError, match="changed since your last look"):
         after[box]
 
 
-def test_the_only_control_of_its_label_keeps_its_id_when_its_value_changes() -> None:
+def test_a_control_that_names_alone_lead_to_keeps_its_id_through_a_new_value() -> None:
     ids: dict[str, int] = {}
-    _state, box, seen = _box(_tasks(("Pay rent", 0)), ids, {})
-    after, _same, _read = _box(_tasks(("Pay rent", 1)), ids, seen)
+    _state_then, box, seen = _box(_wifi(0), ids, {})
+    after, _same, _read = _box(_wifi(1), ids, seen)
     assert after[box]["value"] == 1
+
+
+def test_an_id_is_refused_when_the_last_look_did_not_list_the_whole_window() -> None:
+    """The control it saw may have had a twin the partial look left out."""
+    ids: dict[str, int] = {}
+    _state_then, box, seen = _box(_wifi(0), ids, {})
+    after, _same, _read = _box(_wifi(1), ids, seen, whole=False)
+    with pytest.raises(MacOSError, match="changed since your last look"):
+        after[box]

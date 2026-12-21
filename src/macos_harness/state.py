@@ -13,10 +13,10 @@ changes in place in the window, as Calculator's "All Clear" turning
 named agent's next look returns the lines that changed since, or the
 whole window when that is shorter. An id is handed out only for the
 control the agent last saw under it: one whose role or label changed
-since, one whose line changed at all while it has no label or shares it
-with another control, or one no read of its window showed, is refused
-until the agent reads again; the window's only control of its role and
-label is not refused for a new value, selection or enabled flag.
+since, one whose line changed at all while it goes by its place, or one no
+read of its window showed, is refused until the agent reads again; only a
+control that names alone lead to keeps its id through a new value,
+selection or enabled flag (`AppState._same`).
 """
 
 from __future__ import annotations
@@ -48,6 +48,10 @@ Slots = dict[str, tuple[int, str]]
 _FOLDED_ROLES = frozenset({
     "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXUnknown", "AXCell", "AXStaticText",
 })
+# Holders a window has as part of its frame. A control in one goes by its own
+# name; one in an unlabeled group, row or cell goes by that one's place, where
+# another row of the same controls may stand at the next read.
+_FRAMES = frozenset({"AXWindow", "AXSheet", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTabGroup", "AXWebArea"})
 # Shown with their value; their arrows and pages are left out (`mac.scroll`).
 _LEAF_ROLES = frozenset({"AXScrollBar"})
 # A query match's subtree is shown with it when it is at most this many lines.
@@ -62,6 +66,7 @@ class Line:
     text: str
     haystack: str
     node: Node
+    steady: bool = False
 
     def render(self) -> str:
         return "  " * self.depth + self.text
@@ -74,11 +79,13 @@ class AppState:
     whose lines it shows, ``owner`` names the window of an id that is not in
     this one, and ``latest`` reads the window's newest read in this process,
     which may have found an id's line changed since this one. ``window_id``
-    is the window's id, None where Accessibility gives it none."""
+    is the window's id, None where Accessibility gives it none. ``steady``
+    are the ids that names alone lead to (`Line.steady`), and ``whole`` says
+    that ``seen`` lists all of the window's last look."""
 
     __slots__ = (
-        "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_text", "complete",
-        "window_id",
+        "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_steady", "_text",
+        "_whole", "complete", "window_id",
     )
 
     def __init__(
@@ -94,7 +101,11 @@ class AppState:
         owner: Callable[[int], int | None],
         latest: Callable[[], tuple[Mapping[int, str], bool]],
         window_id: int | None = None,
+        steady: Container[int] = (),
+        whole: bool = False,
     ) -> None:
+        self._steady = steady
+        self._whole = whole
         self._text = text
         self.complete = complete
         self.window_id = window_id
@@ -138,7 +149,7 @@ class AppState:
             ) from None
         latest, whole = self._latest()
         mine, newest = self._lines[element_id].strip(), latest.get(element_id, "").strip()
-        if (newest or whole) and not _same_control(mine, newest, self._lines, latest):
+        if (newest or whole) and not self._same(element_id, mine, newest, latest if whole else None):
             raise MacOSError(
                 f"[{element_id}] changed since this state was read: it was {mine}, now {newest or 'gone'}. "
                 "Read and print mac.state again, then pick again.",
@@ -150,7 +161,7 @@ class AppState:
         # An id of an unlabeled control is its place among its siblings, so
         # a row inserted above it hands its id to another control.
         was, now = self._seen.get(element_id, "").strip(), self._lines[element_id].strip()
-        if not _same_control(was, now, self._seen, self._lines):
+        if not self._same(element_id, was, now, self._seen if self._whole else None):
             change = f"changed since your last look: it was {was}, now {now}" if was else (
                 f"is in no look you read at this window; it is now {now}"
             )
@@ -161,6 +172,22 @@ class AppState:
             )
         return match
 
+    def _same(self, element_id: int, one: str, other: str, lines: Mapping[int, str] | None) -> bool:
+        """Whether ``element_id`` named the same control in this read as in
+        another, whose ``lines`` are None when it did not list them all: its
+        line is the same, or only its value, selection or enabled flag
+        changed while names alone lead to it and neither read has another of
+        its role and label. Everything else goes by a place that a row
+        inserted, removed or replaced hands to another control."""
+        if one == other:
+            return True
+        named, still = _NAMED.match(one), _NAMED.match(other)
+        return (
+            element_id in self._steady and self.complete and lines is not None
+            and named is not None and still is not None and named[1] == still[1]
+            and _bearers(named[1], self._lines) == 1 == _bearers(named[1], lines)
+        )
+
     def __contains__(self, element_id: object) -> bool:
         return element_id in self._matches
 
@@ -168,21 +195,6 @@ class AppState:
 # A line's role and label, after its id: `_line_text`'s second and third
 # parts, the label quoted as `_quote` writes it.
 _NAMED = re.compile(r'\s*\[\d+\] (\S+ "(?:[^"\\]|\\.)*")')
-
-
-def _same_control(was: str, now: str, before: Mapping[int, str], after: Mapping[int, str]) -> bool:
-    """Whether two lines for one id, among the window's lines at each read,
-    name the same control: the same line, or a labeled control's whose value,
-    selection or enabled flag alone changed, while no other line of either
-    read has its role and label. A "Done" in every row of a table goes by
-    its row's place, so a row inserted above hands its id to another "Done"."""
-    if was == now:
-        return True
-    named, still = _NAMED.match(was), _NAMED.match(now)
-    return (
-        named is not None and still is not None and named[1] == still[1]
-        and all(_bearers(named[1], lines) == 1 for lines in (before, after))
-    )
 
 
 def _bearers(name: str, lines: Mapping[int, str]) -> int:
@@ -215,6 +227,8 @@ class _Parent(NamedTuple):
     # Label of the nearest printed ancestor, itself included.
     said: str
     in_menu: bool
+    # Whether names alone, and no place among siblings, lead here.
+    steady: bool
 
 
 class _Control(NamedTuple):
@@ -224,6 +238,7 @@ class _Control(NamedTuple):
     slot: str
     depth: int
     outside: bool
+    steady: bool
 
 
 def _role(node: Node) -> str:
@@ -318,7 +333,7 @@ def build_lines(
     Otherwise it takes a new id, saved in ``ids``. Outside the window, where
     a diff shows no change, a control never takes an id the last look showed
     under another label."""
-    root = _Parent(window, 0, False, False, "", False)
+    root = _Parent(window, 0, False, False, "", False, True)
     controls: list[_Control] = []
     stack: list[_Parent] = []
     siblings: dict[tuple[str, str], int] = {}
@@ -338,6 +353,8 @@ def build_lines(
         in_menu = parent.in_menu or node.get("role") == "AXMenu"
         outside = not in_menu and (parent.outside or _outside(node.get("frame"), window_frame))
         label = _label(node)
+        named = any(isinstance(node.get(name), str) and node[name].strip() for name in ("title", "description"))
+        leads = parent.steady and (named or node.get("role") in _FRAMES)
         folded = parent.children_left_out or (
             node.get("role") in _FOLDED_ROLES
             and not node.get("selected")
@@ -348,11 +365,11 @@ def build_lines(
             )
         )
         if folded:
-            stack.append(parent._replace(key=key, outside=outside, in_menu=in_menu))
+            stack.append(parent._replace(key=key, outside=outside, in_menu=in_menu, steady=leads))
             continue
         slot = hashlib.blake2b(f"{parent.key}/{kind}@{position}".encode(), digest_size=8).hexdigest()
-        controls.append(_Control(node, key, part, slot, parent.depth, outside))
-        stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu))
+        controls.append(_Control(node, key, part, slot, parent.depth, outside, parent.steady and named))
+        stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu, leads))
     was = {element_id: part for element_id, part in last.values()}
     claimed: list[int | None] = []
     for control in controls:
@@ -379,7 +396,7 @@ def build_lines(
         node = control.node
         text = _line_text(node, element_id)
         full_value = node.get("value") if isinstance(node.get("value"), str) else ""
-        lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node))
+        lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node, control.steady))
         offscreen.append(control.outside)
     return lines, offscreen, next_id, slots
 
