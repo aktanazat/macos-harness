@@ -395,6 +395,8 @@ follows [Semantic Versioning](https://semver.org/).
   first), fail with `acted=no` instead of `unknown`, and free their
   `once` token. `mac.ax.press`'s not-found timeout says nothing was
   pressed (reason `no_match`).
+- `mac.route.list` lists a route file that does not load by its name and
+  error instead of failing for every route of the app.
 - A suspended VM could fail to resume with `VZErrorDomain Code=12 ... "invalid
   argument"` and then never resume again. `tart clone` keeps its source's
   machine identifier, so every VM made from the base shared one; macOS

@@ -442,11 +442,18 @@ class Routes:
         return path
 
     def list(self, *, app: str) -> list[dict[str, JSONValue]]:
-        """List saved definitions without observing the app or replaying them."""
+        """List saved definitions without observing the app or replaying
+        them. A file that does not load is listed by its name with the
+        ``error`` that stopped it."""
         directory = self._path("list", app).parent
         result: list[dict[str, JSONValue]] = []
         for path in sorted(directory.glob("*.json")):
-            route = self._load(path.stem, app)
+            try:
+                route = self._load(path.stem, app)
+            except (MacOSError, OSError, ValueError, TypeError, OverflowError) as exc:
+                error = exc if isinstance(exc, MacOSError) else _invalid("file", str(exc))
+                result.append({"name": path.stem, "app": app, "error": error.to_json()})
+                continue
             result.append({"name": route.name, "app": route.app, "steps": len(route.steps),
                            "inputs": list(route.parameters), "recorded": route.to_json()["recorded"]})
         return result

@@ -496,3 +496,14 @@ def test_watching_lasts_until_the_person_stops_it_by_default(
                      goal=present(role="button", identifier="page-3"))
 
     assert asked["timeout"] is None
+
+
+def test_list_names_a_route_file_that_does_not_load_and_lists_the_rest(host: RouteHost) -> None:
+    folder = record_navigation(host).parent
+    (folder / "broken.json").write_text("{not json")
+    (folder / "Bad Name.json").write_text("{}")
+
+    listed = host.route.list(app=_APP)
+
+    assert [(entry["name"], entry.get("error", {}).get("code")) for entry in listed] == [
+        ("Bad Name", ErrorCode.BAD_REQUEST), ("broken", ErrorCode.BAD_REQUEST), ("navigate", None)]
