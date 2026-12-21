@@ -457,14 +457,14 @@ def test_apps_with_no_match_says_so(fake_mac, capsys: pytest.CaptureFixture[str]
     assert "contains 'Xcode'" in err
 
 
-def test_state_reads_the_whole_tree_unless_bounded(fake_mac, capsys: pytest.CaptureFixture[str]) -> None:
+def test_tree_reads_the_whole_tree_unless_bounded(fake_mac, capsys: pytest.CaptureFixture[str]) -> None:
     """`state` stopped at 400 nodes and depth 25 by default; a bound given
     still cuts it, and says where."""
-    assert cli.main(["state", "Finder"]) == 0
+    assert cli.main(["tree", "Finder"]) == 0
     assert (_FakeMac.asked["max_nodes"], _FakeMac.asked["max_depth"]) == (None, None)
     assert capsys.readouterr().err == ""
 
-    assert cli.main(["state", "Finder", "--max-nodes", "5"]) == 0
+    assert cli.main(["tree", "Finder", "--max-nodes", "5"]) == 0
     assert "--max-nodes 5" in capsys.readouterr().err
 
 
