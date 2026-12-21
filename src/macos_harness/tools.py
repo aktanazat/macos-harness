@@ -72,7 +72,7 @@ _BUTTON: Schema = {"enum": ["left", "right", "middle"]}
 _CLICKS: Schema = {"type": "integer", "minimum": 1, "maximum": 3}
 _MODIFIERS: Schema = {
     "type": "array", "items": {"enum": ["cmd", "shift", "option", "control"]},
-    "description": "Keys held during it, as shift to extend a selection.",
+    "description": "Keys held during it, as cmd or shift to select more rows. A text view ignores shift: drag there.",
 }
 _EXPECT = _condition("Checked in the app after the action.")
 _AFTER: Schema = {

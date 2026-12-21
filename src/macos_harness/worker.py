@@ -481,10 +481,22 @@ def observed(
             raise
         settle(changes)
     text, picture = ("", see(mac, app)) if after == "see" else report(mac, app, window_id, before)
-    reply["text"] = "\n".join(part for part in (reply["summary"], text) if part)
+    dropped = _DROPPED if "No change" in text and _behind(reply) else ""
+    reply["text"] = "\n".join(part for part in (reply["summary"], text, dropped) if part)
     if picture is not None:
         reply["image"] = picture
     return reply
+
+
+_DROPPED = "This app is behind others, and macOS drops most clicks and drags there: use mac_press, mac_set or mac_key."
+
+
+def _behind(reply: Mapping[str, object]) -> bool:
+    """Whether this was mouse input to an app that is not in front."""
+    receipt, result = reply.get("receipt"), reply.get("result")
+    if isinstance(receipt, dict):
+        return receipt["op"] == "click" and bool((receipt.get("target") or {}).get("background"))
+    return isinstance(result, dict) and "scrolled" not in result and result.get("target_is_frontmost") is False
 
 
 def look(mac: MacOS, app: str | int, window_id: int | None) -> AppState | MacOSError:

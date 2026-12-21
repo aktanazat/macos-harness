@@ -415,6 +415,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A plain click, hover, drag or scroll after a shift- or command-click no
+  longer arrives with that key still held.
 - A route run that looks whether its goal already holds no longer stops
   when the app was too slow to search whole, as one just launched or woken
   from a snapshot is; it looks again until a search completes.

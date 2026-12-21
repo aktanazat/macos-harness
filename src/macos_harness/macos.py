@@ -8415,8 +8415,9 @@ class MacOS:
         self._route_to_window(event, window, point)
         if click_state is not None:
             AS.CGEventSetIntegerValueField(event, AS.kCGMouseEventClickState, click_state)
-        if flags:
-            AS.CGEventSetFlags(event, flags)
+        # Said even when none is held: the source goes on giving every later
+        # event the modifiers of the last one posted.
+        AS.CGEventSetFlags(event, flags)
         self._post(event, pid)
 
     def hover(
@@ -8635,6 +8636,8 @@ class MacOS:
                 )
                 AS.CGEventSetLocation(event, point)
                 self._route_to_window(event, window, point)
+                # As in `_post_mouse`: a command-click before it made it zoom.
+                AS.CGEventSetFlags(event, 0)
                 self._post(event, pid)
                 time.sleep(0.01)
                 self._guard_focus(focus_before, pid, "scroll")

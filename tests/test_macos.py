@@ -2649,6 +2649,36 @@ def test_click_holds_its_modifiers_on_every_event(monkeypatch, modifiers, flags)
     assert posted == [(42, _DOWN, 7, flags), (42, _UP, 7, flags)]
 
 
+def _with_shift(create):
+    def created(*args):
+        event = create(*args)
+        macos_module.AS.CGEventSetFlags(event, macos_module.AS.kCGEventFlagMaskShift)
+        return event
+    return created
+
+
+@pytest.mark.parametrize("act", [
+    pytest.param(lambda mac: mac.click(310, 120, app="Demo", coordinate_space="screen"), id="click"),
+    pytest.param(lambda mac: mac.hover(310, 120, app="Demo", coordinate_space="screen"), id="hover"),
+    pytest.param(lambda mac: mac.drag(110, 60, 150, 60, app="Demo", coordinate_space="screen", steps=2), id="drag"),
+    pytest.param(lambda mac: mac.scroll(-10, x=310, y=120, app="Demo", coordinate_space="screen"), id="scroll"),
+])
+def test_a_plain_input_holds_no_key_that_the_input_before_it_held(monkeypatch, act) -> None:
+    """The event source gives each new event the modifiers of the last one
+    posted: after a shift-click, a plain click still arrived with Shift."""
+    AS = macos_module.AS
+    mac = _Unattended()
+    posted = _posted_kinds(monkeypatch, mac)
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 800, 600))
+    for name in ("CGEventCreateMouseEvent", "CGEventCreateScrollWheelEvent"):
+        monkeypatch.setattr(AS, name, _with_shift(getattr(AS, name)))
+
+    act(mac)
+
+    assert posted
+    assert {flags for *_, flags in posted} == {0}
+
+
 def test_drag_holds_its_modifiers_on_every_event(monkeypatch) -> None:
     mac = _Unattended()
     posted = _posted_kinds(monkeypatch, mac)
