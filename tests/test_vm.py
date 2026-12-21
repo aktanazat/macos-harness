@@ -705,7 +705,7 @@ def test_stop_fails_and_leaves_the_vm_running_when_the_flush_connection_drops(tm
 
     with (
         _guest_answering(lambda request, sock: sock.close()),
-        pytest.raises(MacOSError, match="connection failed while it flushed its disk") as raised,
+        pytest.raises(MacOSError, match="connection failed while it flushed its disk.*stop t1 --no-flush") as raised,
     ):
         _without_hanging(lambda: vm.stop("t1"))
 
@@ -745,7 +745,7 @@ def test_stop_gives_up_waiting_for_the_flush_at_the_callers_timeout(tmp_path, mo
     try:
         with (
             _guest_answering(lambda request, sock: released.wait()),
-            pytest.raises(MacOSError, match="did not flush its disk within 250s") as raised,
+            pytest.raises(MacOSError, match="did not flush its disk within 250s.*stop t1 --no-flush") as raised,
         ):
             _without_hanging(lambda: vm.stop("t1", timeout=250))
     finally:
@@ -753,6 +753,18 @@ def test_stop_gives_up_waiting_for_the_flush_at_the_callers_timeout(tmp_path, mo
 
     assert raised.value.code == ErrorCode.TIMEOUT
     assert not (fake / "events").exists()
+
+
+def test_stop_no_flush_cuts_the_power_of_a_guest_that_does_not_answer(tmp_path, monkeypatch, capsys):
+    """Only `vm delete` or a raw `tart stop` powered off such a guest."""
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+
+    assert _without_hanging(lambda: cli.main(["vm", "stop", "t1", "--no-flush"])) == 0
+
+    assert (fake / "events").read_text(encoding="utf-8").splitlines() == ["stop"]
+    assert json.loads(capsys.readouterr().out) == {"name": "t1", "state": "stopped"}
 
 
 def _held_files(tmp_path: Path):

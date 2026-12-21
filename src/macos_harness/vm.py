@@ -508,29 +508,45 @@ def _report(text: str) -> None:
     print(f"macos-harness vm: {text}", file=sys.stderr, flush=True)
 
 
-def stop(name: str, *, timeout: float | None = None) -> None:
+def stop(name: str, *, timeout: float | None = None, flush: bool = True) -> None:
     """Power ``name`` off. tart cuts the guest's power instead of shutting
     macOS down, so a running guest first flushes its disk, and the power is
     cut only once it says the flush finished, however long that takes,
     saying on stderr every `_REPORT_SECONDS` what it waits for. It fails
     and leaves the VM running when the guest's connection fails or tart
     lists the VM as no longer running, or with ``timeout`` once that many
-    seconds pass. A suspended VM loses the memory it saved."""
+    seconds pass. Without ``flush``, the power is cut at once, losing the
+    writes the guest had not put on its disk. A suspended VM loses the
+    memory it saved."""
     _base(name)
     state = _tart_vms().get(name)
-    if state == "running":
+    if state == "running" and flush:
         try:
-            flushed = _call(name, {"op": "sync"}, _Waiting(name, timeout), "flush its disk")
-        except OSError as exc:
+            _flush(name, timeout)
+        except MacOSError as exc:
+            if exc.code == "vm.unreachable":
+                raise
             raise MacOSError(
-                f"{name}'s connection failed while it flushed its disk ({exc}); it is still running",
-                code="vm.guest_failed",
+                f"{exc}; it is still running. `macos-harness vm stop {name} --no-flush` cuts "
+                "its power without the flush, losing what the guest had not written to its disk",
+                code=exc.code,
+                details=exc.details,
             ) from None
-        if flushed.get("synced") is not True:
-            raise MacOSError(f"{name} did not say its disk was flushed", code="vm.guest_failed")
-    elif state != "suspended":
+    elif state not in ("running", "suspended"):
         return
     _power_off(name)
+
+
+def _flush(name: str, timeout: float | None) -> None:
+    """Return once ``name``'s guest says it wrote its disk's dirty buffers."""
+    try:
+        flushed = _call(name, {"op": "sync"}, _Waiting(name, timeout), "flush its disk")
+    except OSError as exc:
+        raise MacOSError(
+            f"{name}'s connection failed while it flushed its disk ({exc})", code="vm.guest_failed"
+        ) from None
+    if flushed.get("synced") is not True:
+        raise MacOSError(f"{name} did not say its disk was flushed", code="vm.guest_failed")
 
 
 def _power_off(name: str) -> None:

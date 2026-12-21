@@ -262,7 +262,7 @@ def _run_vm(args: argparse.Namespace) -> int:
         vm.suspend(args.name)
         result = {"name": args.name, "state": "suspended"}
     elif action == "stop":
-        vm.stop(args.name, timeout=args.timeout)
+        vm.stop(args.name, timeout=args.timeout, flush=not args.no_flush)
         result = {"name": args.name, "state": "stopped"}
     elif action == "snapshot":
         result = vm.snapshot(args.name, args.label)
@@ -525,6 +525,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         help="fail, leaving the VM running, after this many seconds; unset, wait until the flush finishes",
+    )
+    vm_stop.add_argument(
+        "--no-flush",
+        action="store_true",
+        help="cut the power without asking the guest to flush its disk, as for a guest that does not answer",
     )
     vm_snapshot = vm_actions.add_parser(
         "snapshot", help="keep a VM, with its memory when running, under a label"

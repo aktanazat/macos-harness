@@ -639,6 +639,11 @@ follows [Semantic Versioning](https://semver.org/).
 - `macos-harness state` prints a window as compact text, a line per control;
   `macos-harness tree` prints the whole accessibility tree as JSON, as `state`
   did.
+- `vm stop NAME --no-flush` cuts the power without asking the guest to
+  flush its disk, for a guest that does not answer; only `vm delete` or
+  a raw `tart stop` could power one off. A plain `vm stop` still waits
+  for the flush, and its errors now name `--no-flush`.
+
 - `vm start NAME` without `--source` keeps the checkout an earlier start
   gave the VM; it dropped it, so later `--vm` runs quietly used the
   guest's installed harness. `--no-source` drops it. A start that would
