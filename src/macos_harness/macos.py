@@ -2988,8 +2988,10 @@ class MacOS:
 
         Reading the text (``print``, ``str``, ``.text``) makes it this
         agent's last look at the window. ``state[12]`` refuses an id whose
-        line changed since that look, or that no read of this window showed,
-        until this state is read. With a named agent, ``diff=True`` then
+        role or label changed since that look, an unlabeled one whose line
+        changed at all, or one no read of this window showed, until this
+        state is read; a labeled control whose value, selection or enabled
+        flag alone changed is handed out. With a named agent, ``diff=True`` then
         returns only what changed since the last look (``~`` changed, ``+``
         added, removed ids), or the whole window when that is shorter.
         ``query`` shows only the lines that mention it, their ancestors, and

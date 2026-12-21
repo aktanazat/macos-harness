@@ -348,6 +348,10 @@ follows [Semantic Versioning](https://semver.org/).
   `forwarddelete`, and names spelled with a hyphen (`page-down`). Each
   takes `repeat=` to press a key several times under one hold of its
   modifiers. `mac.menus` lists only shortcuts `key` presses.
+- `mac.state` ids of labeled controls whose value, selection or enabled
+  flag changed since your last look are no longer refused: a checkbox you
+  saw off and now reads on is still `state[12]`. An unlabeled control, or
+  one whose role or label changed, is still refused until you look again.
 - A suspended VM could fail to resume with `VZErrorDomain Code=12 ... "invalid
   argument"` and then never resume again. `tart clone` keeps its source's
   machine identifier, so every VM made from the base shared one; macOS

@@ -211,6 +211,56 @@ def test_a_printed_query_vouches_only_for_the_lines_it_shows(seen) -> None:
     assert raised.value.code == ErrorCode.ELEMENT_UNKNOWN
 
 
+@pytest.mark.parametrize(
+    ("seen", "now"),
+    [
+        ('[4] checkBox "Wi-Fi" = 0', '[4] checkBox "Wi-Fi" = 1'),
+        ('[4] textField "To" = "ann"', '[4] textField "To" = "ann@example.com"'),
+        ('[4] row "Inbox"', '[4] row "Inbox" (selected)'),
+        ('[4] button "Send" (disabled)', '[4] button "Send"'),
+        ('[4] button "Say \\"hi\\""', '[4] button "Say \\"hi\\"" (disabled)'),
+    ],
+    ids=["value", "text", "selection", "enabled", "quoted label"],
+)
+def test_a_labeled_control_whose_state_alone_changed_keeps_its_id(seen, now) -> None:
+    """A checkbox the agent last saw off and now reads on was refused until
+    the agent printed the window again, though its label proves it is the
+    same control."""
+    state = _state([(4, now)], [(4, seen)], shows=set())
+    read_earlier = AppState(
+        "", {4: {"element_index": 4}}, complete=True, lines={4: seen}, seen={4: seen}, shows={4},
+        on_show=None, owner=lambda _: None, latest=lambda: ({4: now}, True),
+    )
+    str(read_earlier)
+
+    assert state[4] == {"element_index": 4}
+    assert read_earlier[4] == {"element_index": 4}
+
+
+@pytest.mark.parametrize(
+    ("seen", "now"),
+    [
+        ('[4] textField = "Report.pdf"', '[4] textField = "Invoice.pdf"'),
+        ('[4] button "Reply"', '[4] button "Forward"'),
+        ('[4] button "Reply"', '[4] menuButton "Reply"'),
+        ('[4] button "Save"', '[4] button "Save as"'),
+    ],
+    ids=["unlabeled", "label", "role", "longer label"],
+)
+def test_a_control_whose_role_or_label_changed_or_that_has_none_is_refused(seen, now) -> None:
+    state = _state([(4, now)], [(4, seen)], shows=set())
+    read_earlier = AppState(
+        "", {4: {"element_index": 4}}, complete=True, lines={4: seen}, seen={4: seen}, shows={4},
+        on_show=None, owner=lambda _: None, latest=lambda: ({4: now}, True),
+    )
+    str(read_earlier)
+
+    for picked in (state, read_earlier):
+        with pytest.raises(MacOSError) as raised:
+            picked[4]
+        assert raised.value.code == ErrorCode.ELEMENT_UNKNOWN
+
+
 def _inbox(*names: str, inside: int) -> list[dict[str, object]]:
     """Unlabeled rows of mail, the first ``inside`` of them inside the
     window and the rest scrolled out of it."""

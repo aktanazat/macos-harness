@@ -11,9 +11,11 @@ the next, and no id names controls in two windows; a control whose label
 changes in place in the window, as Calculator's "All Clear" turning
 "Clear", keeps its id. The text an agent reads becomes its last look: a
 named agent's next look returns the lines that changed since, or the
-whole window when that is shorter. An id is handed out only as the agent
-last saw it: one whose line changed since, or that no read of its window
-showed, is refused until the agent reads again.
+whole window when that is shorter. An id is handed out only for the
+control the agent last saw under it: one whose role or label changed
+since, an unlabeled one whose line changed at all, or one no read of its
+window showed, is refused until the agent reads again; a labeled control
+whose value, selection or enabled flag alone changed is not.
 """
 
 from __future__ import annotations
@@ -135,7 +137,7 @@ class AppState:
             ) from None
         latest, whole = self._latest()
         mine, newest = self._lines[element_id].strip(), latest.get(element_id, "").strip()
-        if (newest or whole) and newest != mine:
+        if (newest or whole) and not _same_control(mine, newest):
             raise MacOSError(
                 f"[{element_id}] changed since this state was read: it was {mine}, now {newest or 'gone'}. "
                 "Read and print mac.state again, then pick again.",
@@ -147,7 +149,7 @@ class AppState:
         # An id of an unlabeled control is its place among its siblings, so
         # a row inserted above it hands its id to another control.
         was, now = self._seen.get(element_id, "").strip(), self._lines[element_id].strip()
-        if was != now:
+        if not _same_control(was, now):
             change = f"changed since your last look: it was {was}, now {now}" if was else (
                 f"is in no look you read at this window; it is now {now}"
             )
@@ -160,6 +162,23 @@ class AppState:
 
     def __contains__(self, element_id: object) -> bool:
         return element_id in self._matches
+
+
+# A line's id, role and label: `_line_text`'s first three parts, the label
+# quoted as `_quote` writes it.
+_NAMED = re.compile(r'\[\d+\] \S+ "(?:[^"\\]|\\.)*"')
+
+
+def _same_control(was: str, now: str) -> bool:
+    """Whether two lines for one id name the same control: the same line,
+    or a labeled control's with the same role and label, whose value,
+    selection or enabled flag alone changed. An unlabeled control's id is
+    its place among its siblings, so any change to its line may be another
+    row that took that place."""
+    if was == now:
+        return True
+    named, still = _NAMED.match(was), _NAMED.match(now)
+    return named is not None and still is not None and named[0] == still[0]
 
 
 class Reads:
