@@ -45,6 +45,7 @@ from .menu_index import _ranked, read_index
 from .ops import _Deadline
 from .receipts import ErrorPayload, JSONValue, OperationError, Receipt
 from .routes import (
+    DATA_ROLES,
     _ax_role,
     _Check,
     _Click,
@@ -241,9 +242,6 @@ def _event_text(event: _Event) -> str:
 
 def _shortcut(held: list[str] | tuple[str, ...], key: str) -> tuple[frozenset[str], str]:
     return frozenset(held), key
-
-
-_DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
 
 
 class _Watcher:
@@ -899,22 +897,32 @@ class _Watcher:
         role = values.get("AXRole")
         if not isinstance(role, str) or not role:
             return None
-        labels = self._labels(str(role), values)
+        labels = self._labels(str(role), values, loose=not self._in_data(element))
         for locator in labels:
             if self._find(locator) == element:
                 return locator
         return self._place(element, str(role), labels) if place else None
 
     @staticmethod
-    def _labels(role: str, values: Mapping[str, object]) -> list[_Locator]:
+    def _in_data(element: _Element) -> bool:
+        """`_Tree.in_data` for an element read by itself."""
+        while element is not None:
+            if MacOS._copy_attribute(element, "AXRole") in DATA_ROLES:
+                return True
+            element = MacOS._copy_attribute(element, "AXParent")
+        return False
+
+    @staticmethod
+    def _labels(role: str, values: Mapping[str, object], *, loose: bool) -> list[_Locator]:
         """Each way a label names a control, the steadiest first: a label
-        with numbers or dates in it loosely, then exactly."""
+        with numbers or dates in it loosely, then exactly. In a row of data
+        those numbers say which row it is, so there only exactly."""
         found: list[_Locator] = []
         for field, attribute in (("title", "AXTitle"), ("description", "AXDescription"),
                                  ("identifier", "AXIdentifier")):
             value = values.get(attribute)
             if isinstance(value, str) and value:
-                if _loosened(value) != value:
+                if loose and _loosened(value) != value:
                     found.append(_Locator(role, field, value, loose=True))
                 found.append(_Locator(role, field, value))
         return found
@@ -930,7 +938,7 @@ class _Watcher:
             if within is not None:
                 kind = [index for index in tree.inside(scope) if tree.nodes[index].get("role") == role]
                 found = [_Locator(role, label.field, label.value, label.loose, within) for label in labels]
-                if not self._in_data(tree, at, scope):
+                if not tree.in_data(at):
                     found.append(_Locator(role, within=within, position=(kind.index(at), len(kind))))
                 for locator in found:
                     if [index for index in tree.find(locator, self._role_of) if tree.shown(index)] == [at]:
@@ -939,24 +947,12 @@ class _Watcher:
             scope = tree.parents[scope]
         return None
 
-    @staticmethod
-    def _in_data(tree: _Tree, at: int, scope: int) -> bool:
-        """Whether node ``at`` is, or sits in, a row or cell inside ``scope``:
-        the same place holds another message or file once the data changes,
-        so a place there never names a control."""
-        index: int | None = at
-        while index is not None and index != scope:
-            if tree.nodes[index].get("role") in _DATA_ROLES:
-                return True
-            index = tree.parents[index]
-        return False
-
     def _scope(self, tree: _Tree, index: int) -> _Locator | None:
         """A label that finds node ``index`` and no other in ``tree``."""
         node = tree.nodes[index]
         values = {attribute: node.get(field) for field, attribute in (
             ("title", "AXTitle"), ("description", "AXDescription"), ("identifier", "AXIdentifier"))}
-        for locator in self._labels(str(node.get("role")), values):
+        for locator in self._labels(str(node.get("role")), values, loose=not tree.in_data(index)):
             if tree.find(locator, self._role_of) == [index]:
                 return locator
         return None

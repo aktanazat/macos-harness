@@ -673,7 +673,7 @@ class _Desk(FakeHost):
         frame = self.aimed.frame
         return frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2
 
-    def _own_window(self, element: object) -> None:
+    def _own_window(self, element: object, window_id: int | None) -> None:
         return None
 
     def _require_uncovered(self, element: object, pid: int, point: object, window_id: int) -> None:

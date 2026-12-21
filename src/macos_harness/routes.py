@@ -625,6 +625,9 @@ def _load_route(value: object, name: str, app: str) -> _Route:
                   tuple(_load_step(step) for step in steps))
 
 
+DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
+
+
 class _Tree:
     """One walk of an app's accessibility tree, as `MacOS.get_app_state`
     hands it out: its nodes in document order, each with its depth."""
@@ -665,6 +668,16 @@ class _Tree:
                 return False
             at = self.parents[at]
         return True
+
+    def in_data(self, at: int) -> bool:
+        """Whether node ``at`` is, or sits in, a row or cell, whose place and
+        numbers belong to the data shown now."""
+        index: int | None = at
+        while index is not None:
+            if self.nodes[index].get("role") in DATA_ROLES:
+                return True
+            index = self.parents[index]
+        return False
 
     def find(self, target: _Locator, role_of: Callable[[str], str | None]) -> list[int]:
         """Every node ``target`` names: inside any node its ``within``
@@ -1363,6 +1376,9 @@ class _Recorder:
                     if role_ax is None or tree.nodes[at].get("role") == role_ax)
         if index >= count:
             raise _invalid("index", f"there are {count} controls of that role inside within=")
+        at = [at for at in tree.inside(scopes[0]) if role_ax is None or tree.nodes[at].get("role") == role_ax][index]
+        if tree.in_data(at):
+            raise _invalid("index", "counts rows of data, whose places hold other data later; name it by a label")
         return _Locator(role, within=scope, position=(index, count))
 
     def _expectation(self, postcondition: Postcondition | _Check | None) -> _Check | None:

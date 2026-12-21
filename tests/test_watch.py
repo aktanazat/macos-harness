@@ -578,7 +578,9 @@ def test_a_control_without_a_unique_label_is_found_inside_the_nearest_labeled_on
     table = _El("AXTable", window, AXTitle="Inbox", AXFrame=(0, 300, 400, 200))
     rows = [_El("AXRow", table, AXFrame=(0, 300 + 30 * index, 400, 30)) for index in range(3)]
     archive = _El("AXCheckBox", rows[1], AXFrame=(0, 330, 20, 20))
-    order = [window, account, delete, device, other, toolbar, *icons, table, *rows[:2], archive, rows[2]]
+    invoice = _El("AXCell", rows[2], AXTitle="Invoice 1042, due Dec 21", AXFrame=(0, 360, 400, 30))
+    badge = _El("AXButton", window, AXTitle="Inbox (3)", AXFrame=(0, 500, 80, 20))
+    order = [window, account, delete, device, other, toolbar, *icons, table, *rows[:2], archive, rows[2], invoice, badge]
 
     def node(index: int, element: _El) -> dict[str, object]:
         x, y, width, height = element.attributes["AXFrame"]
@@ -600,6 +602,9 @@ def test_a_control_without_a_unique_label_is_found_inside_the_nearest_labeled_on
     monkeypatch.setattr(MacOS, "_copy_attributes", staticmethod(
         lambda element, names, **kwargs: {name: element.attributes.get(name) for name in names}))
 
+    monkeypatch.setattr(MacOS, "_copy_attribute", staticmethod(
+        lambda element, name, **kwargs: element.attributes.get(name)))
+
     assert watcher._locate(delete) == _Locator("AXButton", "title", "Delete",
                                                within=_Locator("AXGroup", "title", "Account"))
     assert watcher._locate(icons[1]) == _Locator("AXButton", within=_Locator("AXGroup", "description", "Toolbar"),
@@ -608,3 +613,6 @@ def test_a_control_without_a_unique_label_is_found_inside_the_nearest_labeled_on
     # Another message sits in the second row tomorrow: its place names neither it nor what is in it.
     assert watcher._locate(rows[1]) is None
     assert watcher._locate(archive) is None
+    # The numbers in a row's label say which row it is; a badge's only count.
+    assert watcher._locate(invoice).loose is False
+    assert watcher._locate(badge) == _Locator("AXButton", "title", "Inbox (3)", loose=True)
