@@ -381,6 +381,18 @@ def validate_click_aim(
         )
 
 
+def validate_repeat(repeat: int) -> int:
+    """``repeat`` as a count of key presses, 1 or more. Shared by
+    `MacOS.key` and its ``mac.do`` counterpart."""
+    if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
+        raise MacOSError(
+            f"repeat must be a count of 1 or more, not {repeat!r}",
+            code=ErrorCode.BAD_REQUEST,
+            details={"parameter": "repeat", "value": repeat},
+        )
+    return repeat
+
+
 def _validate_postcondition(
     *,
     app: str | int | None,

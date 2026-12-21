@@ -343,6 +343,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `mac.key` and `mac.do.key` press `-` (`cmd+-`, `cmd+shift+-`, `-`),
+  shifted characters (`cmd+?` adds Shift), F1 to F20, `minus`, `slash`,
+  `forwarddelete`, and names spelled with a hyphen (`page-down`). Each
+  takes `repeat=` to press a key several times under one hold of its
+  modifiers. `mac.menus` lists only shortcuts `key` presses.
 - A suspended VM could fail to resume with `VZErrorDomain Code=12 ... "invalid
   argument"` and then never resume again. `tart clone` keeps its source's
   machine identifier, so every VM made from the base shared one; macOS

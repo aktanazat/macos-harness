@@ -3011,6 +3011,147 @@ def test_key_posts_real_modifier_transitions(monkeypatch) -> None:
     assert all(pid == 42 for _, pid in posted)
 
 
+class _KeysInBackground(MacOS):
+    """`MacOS` sending keys to pid 42 behind another app, recording each
+    key event it posts as (keycode, down, flags) and nothing else."""
+
+    def __init__(self, monkeypatch) -> None:
+        super().__init__()
+        self.posted: list[tuple[int, bool, int]] = []
+        self.front = [{"name": "Other", "pid": 7}]
+        monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(macos_module, "_resume", lambda pid: None)
+        monkeypatch.setattr(
+            macos_module.AS, "CGEventCreateKeyboardEvent",
+            lambda source, keycode, down: {"keycode": keycode, "down": down, "flags": 0},
+        )
+        monkeypatch.setattr(macos_module.AS, "CGEventSetFlags", lambda event, flags: event.update(flags=flags))
+
+    def _ensure_accessibility(self) -> None:
+        return None
+
+    def _ensure_post_events(self) -> None:
+        return None
+
+    def _pid(self, app: str | int | None) -> int:
+        return 42
+
+    def _frontmost_app(self) -> dict[str, object]:
+        return self.front[0] if len(self.front) == 1 else self.front.pop(0)
+
+    def _hold_before_input(self, pid: int | None, window_id: int | None = None) -> None:
+        return None
+
+    def _keyboard_window(self, pid: int, window_id: int | None) -> int | None:
+        return None
+
+    def _name_warning(self, *args: object) -> None:
+        return None
+
+    def _post(self, event: dict[str, object], pid: int | None) -> None:
+        assert pid == 42
+        self.posted.append((event["keycode"], event["down"], event["flags"]))
+
+
+_CMD = macos_module.AS.kCGEventFlagMaskCommand
+_SHIFT = macos_module.AS.kCGEventFlagMaskShift
+
+
+def _pressed(keycode: int, flags: int = 0) -> list[tuple[int, bool, int]]:
+    return [(keycode, True, flags), (keycode, False, flags)]
+
+
+@pytest.mark.parametrize(
+    ("key", "posted"),
+    [
+        ("cmd+-", [(55, True, _CMD), *_pressed(27, _CMD), (55, False, 0)]),
+        ("-", _pressed(27)),
+        ("cmd+shift+-", [
+            (55, True, _CMD), (56, True, _CMD | _SHIFT), *_pressed(27, _CMD | _SHIFT),
+            (56, False, _CMD), (55, False, 0),
+        ]),
+        ("cmd+?", [
+            (55, True, _CMD), (56, True, _CMD | _SHIFT), *_pressed(44, _CMD | _SHIFT),
+            (56, False, _CMD), (55, False, 0),
+        ]),
+        ("cmd--", [(55, True, _CMD), *_pressed(27, _CMD), (55, False, 0)]),
+        ("cmd-z", [(55, True, _CMD), *_pressed(6, _CMD), (55, False, 0)]),
+        ("f5", _pressed(96)),
+        ("page-down", _pressed(121)),
+        ("forwarddelete", _pressed(117)),
+        ("slash", _pressed(44)),
+        ("minus", _pressed(27)),
+    ],
+)
+def test_key_presses_the_key_it_names(monkeypatch, key, posted) -> None:
+    """"-" was taken for a separator, so cmd+- pressed nothing; "?" and the
+    other names here were refused."""
+    mac = _KeysInBackground(monkeypatch)
+
+    mac.key(key, app=42)
+
+    assert mac.posted == posted
+
+
+@pytest.mark.parametrize(
+    ("number", "keycode"),
+    list(enumerate((122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90), 1)),
+)
+def test_key_presses_each_function_key(monkeypatch, number, keycode) -> None:
+    """kVK_F1 to kVK_F20 from HIToolbox's Events.h."""
+    mac = _KeysInBackground(monkeypatch)
+
+    mac.key(f"F{number}", app=42)
+
+    assert mac.posted == _pressed(keycode)
+
+
+def test_key_repeat_presses_the_key_that_many_times_under_one_hold(monkeypatch) -> None:
+    mac = _KeysInBackground(monkeypatch)
+
+    mac.key("cmd+down", app=42, repeat=3)
+
+    assert mac.posted == [(55, True, _CMD), *_pressed(125, _CMD) * 3, (55, False, 0)]
+
+
+def test_key_repeat_stops_once_the_app_comes_forward(monkeypatch) -> None:
+    mac = _KeysInBackground(monkeypatch)
+    # Asked before the person's pause, before the first press, then before each next one.
+    mac.front = [*[{"name": "Other", "pid": 7}] * 3, {"name": "Target", "pid": 42}]
+
+    with pytest.raises(FocusChangedError):
+        mac.key("down", app=42, repeat=5)
+
+    assert mac.posted == _pressed(125) * 2
+
+
+@pytest.mark.parametrize("repeat", [0, -1, True, 1.5])
+def test_key_refuses_a_repeat_that_is_no_count_and_sends_nothing(monkeypatch, repeat) -> None:
+    mac = _KeysInBackground(monkeypatch)
+
+    with pytest.raises(MacOSError) as refused:
+        mac.key("down", app=42, repeat=repeat)
+
+    assert (refused.value.code, refused.value.details["parameter"], mac.posted) == (
+        ErrorCode.BAD_REQUEST.value, "repeat", []
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "parameter"),
+    [("", "key"), ("cmd+", "key"), ("hyper+a", "modifier"), ("cmd+é", "key")],
+)
+def test_key_refuses_what_names_no_key_and_sends_nothing(monkeypatch, key, parameter) -> None:
+    mac = _KeysInBackground(monkeypatch)
+
+    with pytest.raises(MacOSError) as refused:
+        mac.key(key, app=42)
+
+    assert (refused.value.code, refused.value.details["parameter"], mac.posted) == (
+        ErrorCode.BAD_REQUEST.value, parameter, []
+    )
+
+
 def test_typing_stops_if_target_becomes_frontmost(monkeypatch) -> None:
     mac = MacOS()
     posted = []

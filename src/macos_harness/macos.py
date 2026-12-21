@@ -51,6 +51,7 @@ from .receipts import (
     Receipt,
     validate_click_aim,
     validate_exact_selectors,
+    validate_repeat,
     validate_scope,
 )
 from .state import AppState, Memory, Reads, build_lines, project
@@ -647,6 +648,8 @@ def _menu_shortcut(character: object, modifiers: object) -> str | None:
     if character.isspace() or not character.isprintable():
         return None
     bits = modifiers if isinstance(modifiers, int) else 0
+    if _key_code(character) is None:
+        return None
     names = [name for bit, name in _MENU_MODIFIER_BITS if bits & bit]
     if not bits & 8:
         names.append("cmd")
@@ -757,6 +760,30 @@ _KEYCODES = {
     "right": 124,
     "down": 125,
     "up": 126,
+    "minus": 27,
+    "slash": 44,
+    "forwarddelete": 117,
+    # kVK_F1 to kVK_F20, from HIToolbox's Events.h.
+    "f1": 122,
+    "f2": 120,
+    "f3": 99,
+    "f4": 118,
+    "f5": 96,
+    "f6": 97,
+    "f7": 98,
+    "f8": 100,
+    "f9": 101,
+    "f10": 109,
+    "f11": 103,
+    "f12": 111,
+    "f13": 105,
+    "f14": 107,
+    "f15": 113,
+    "f16": 106,
+    "f17": 64,
+    "f18": 79,
+    "f19": 80,
+    "f20": 90,
 }
 _SHIFTED_CHARACTERS = dict(
     zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./", strict=True)
@@ -929,39 +956,74 @@ def _typing_chunks(text: str, *, packed: bool) -> Iterator[str]:
         yield "".join(run)
 
 
+def _key_code(name: str) -> tuple[int, bool] | None:
+    """The keycode key name ``name`` presses, and whether Shift goes with
+    it: a `_KEYCODES` name, spelled with ``-`` or ``_`` between its words
+    or with neither (``page-down``, ``forward_delete``), or a character
+    typed with Shift (``?`` is Shift and ``/``). None for any other."""
+    folded = name.casefold()
+    for spelling in (folded, folded.replace("-", "_"), folded.replace("-", "").replace("_", "")):
+        if spelling in _KEYCODES:
+            return _KEYCODES[spelling], False
+    if folded in _SHIFTED_CHARACTERS:
+        return _KEYCODES[_SHIFTED_CHARACTERS[folded]], True
+    return None
+
+
+# A leading modifier and the ``+`` or ``-`` after it, with a key still to come.
+_KEY_MODIFIER = re.compile(r"([A-Za-z]+)[+-](?=.)")
+
+
+def _split_key(key: str) -> tuple[list[str], str]:
+    """``key``'s modifiers, in order, and the key they hold. Only a
+    modifier name followed by ``+`` or ``-`` is split off, so the key
+    itself may be ``-``, ``+`` or ``page-down``: ``cmd+-``, ``cmd--``
+    and ``cmd+shift+page-down`` all hold their last part."""
+    modifiers: list[str] = []
+    rest = key
+    while (found := _KEY_MODIFIER.match(rest)) and found[1].casefold() in _MODIFIER_KEYCODES:
+        modifiers.append(found[1].casefold())
+        rest = rest[found.end():]
+    return modifiers, rest
+
+
 def _parse_key(key: str) -> tuple[int, tuple[tuple[int, int], ...]]:
-    parts = [part.casefold() for part in re.split(r"[+-]", key) if part]
-    if not parts:
+    """The keycode ``key`` presses and the modifiers held around it, each
+    as its own keycode and flag, Shift added for a shifted character.
+    The one parser of key names: `_menu_shortcut` lists only shortcuts
+    it accepts."""
+    if not key:
         raise MacOSError(
             "Key must not be empty",
             code=ErrorCode.BAD_REQUEST,
             details={"parameter": "key"},
         )
-    base = parts[-1]
-    try:
-        keycode = _KEYCODES[base]
-    except KeyError as exc:
+    modifiers, base = _split_key(key)
+    code = _key_code(base)
+    if code is None:
+        head, plus, _ = base.partition("+")
+        if plus and head and _key_code(head) is None and head.casefold() not in _MODIFIER_KEYCODES:
+            raise MacOSError(
+                f"Unsupported modifier {head!r}",
+                code=ErrorCode.BAD_REQUEST,
+                details={"parameter": "modifier", "value": head},
+            )
         raise MacOSError(
             f"Unsupported key {base!r}; use mac.type() for arbitrary text",
             code=ErrorCode.BAD_REQUEST,
             details={"parameter": "key", "value": base},
-        ) from exc
+        )
+    keycode, shifted = code
+    if shifted:
+        modifiers.append("shift")
 
     parsed_modifiers: list[tuple[int, int]] = []
     seen_keycodes: set[int] = set()
-    for modifier in parts[:-1]:
-        try:
-            modifier_keycode = _MODIFIER_KEYCODES[modifier]
-            modifier_flag = _MODIFIER_FLAGS[modifier]
-        except KeyError as exc:
-            raise MacOSError(
-                f"Unsupported modifier {modifier!r}",
-                code=ErrorCode.BAD_REQUEST,
-                details={"parameter": "modifier", "value": modifier},
-            ) from exc
+    for modifier in modifiers:
+        modifier_keycode = _MODIFIER_KEYCODES[modifier]
         if modifier_keycode not in seen_keycodes:
             seen_keycodes.add(modifier_keycode)
-            parsed_modifiers.append((modifier_keycode, modifier_flag))
+            parsed_modifiers.append((modifier_keycode, _MODIFIER_FLAGS[modifier]))
     return keycode, tuple(parsed_modifiers)
 
 
@@ -8283,24 +8345,38 @@ class MacOS:
             keycode, _ = _parse_key(key)
         except MacOSError:
             return False
-        base = [part for part in re.split(r"[+-]", key) if part][-1].casefold()
+        base = _split_key(key)[1].casefold()
         if len(base) != 1:
             return True
         event = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
         _, typed = AS.CGEventKeyboardGetUnicodeString(event, 4, None, None)
-        return typed.casefold() == base
+        return typed.casefold() == _SHIFTED_CHARACTERS.get(base, base)
 
     def key(
-        self, key: str, *, app: str | int | None = None, window_id: int | None = None
+        self,
+        key: str,
+        *,
+        app: str | int | None = None,
+        window_id: int | None = None,
+        repeat: int = 1,
     ) -> dict[str, JSONValue]:
-        """Press ``key``, with any modifiers it names, in ``app``.
+        """Press ``key``, with any modifiers it names, in ``app``,
+        ``repeat`` times while the modifiers stay held.
+
+        A key is a name from `_KEYCODES` (``return``, ``page-down``,
+        ``f5``, ``slash``) or one character, after any of ``cmd``,
+        ``shift``, ``alt``/``option`` and ``ctrl``/``control`` joined by
+        ``+`` or ``-``: ``cmd+-``, ``cmd+shift+-`` and ``cmd+?`` (Shift
+        added) all press, as every shortcut `menus` lists does.
 
         ``window_id`` names the window to press it in, as `type` takes it;
         the result, and the wait for the person while ``app`` is in front,
-        are the same as `type`'s."""
+        are the same as `type`'s. In the background, presses stop with
+        `FocusChangedError` once the app comes forward."""
         self._ensure_accessibility()
         self._ensure_post_events()
         keycode, parsed_modifiers = _parse_key(key)
+        repeat = validate_repeat(repeat)
         pid = self._input_pid(app, window_id, "Keyboard input")
         with app_input(pid, _INPUT_WAIT):
             self._yield_to_person(pid, f"pressing {key} in the app in front")
@@ -8308,6 +8384,7 @@ class MacOS:
             self._hold_before_input(pid, window_id)
             target = self._keyboard_window(pid, window_id)
             focus_before = self._frontmost_app()
+            in_front = focus_before is not None and int(focus_before["pid"]) == pid
             active_flags = 0
             pressed: list[tuple[int, int]] = []
             try:
@@ -8321,12 +8398,15 @@ class MacOS:
                     pressed.append((modifier_keycode, modifier_flag))
                     time.sleep(0.005)
 
-                down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
-                up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
-                AS.CGEventSetFlags(down, active_flags)
-                AS.CGEventSetFlags(up, active_flags)
-                self._post(down, pid)
-                self._post(up, pid)
+                for pressing in range(repeat):
+                    if pressing and not in_front:
+                        self._guard_focus(focus_before, pid, f"key {key!r}")
+                    down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
+                    up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
+                    AS.CGEventSetFlags(down, active_flags)
+                    AS.CGEventSetFlags(up, active_flags)
+                    self._post(down, pid)
+                    self._post(up, pid)
             finally:
                 for modifier_keycode, modifier_flag in reversed(pressed):
                     active_flags &= ~modifier_flag
@@ -8339,11 +8419,7 @@ class MacOS:
             self._guard_focus(focus_before, pid, f"key {key!r}")
         activity.action(self._overlay.agent_id, "key", app_pid=pid, window_id=target, key=key)
         return self._keyboard_result(
-            app,
-            pid,
-            target,
-            named_window=window_id is not None,
-            in_front=focus_before is not None and int(focus_before["pid"]) == pid,
+            app, pid, target, named_window=window_id is not None, in_front=in_front
         )
 
     # --- Apple Events escape hatch --------------------------------------

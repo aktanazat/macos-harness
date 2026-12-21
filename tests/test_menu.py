@@ -218,7 +218,9 @@ class _Quitting(_Sona):
         super().perform_action(element_index, action)
         self.gone = self.pressed[-1] == ("AXMenuBar", self.exits_on)
 
-    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def key(
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
+    ) -> None:
         self.gone = key == "cmd+q"
 
     def _identity_from_info(self, info: object) -> object:
@@ -301,6 +303,27 @@ def test_menus_lists_a_menus_items_as_do_menu_presses_them() -> None:
     assert mac.menus("Sona", "File > Export")[0]["shortcut"] == "alt+shift+cmd+p"
     mac.do.menu(items[0]["path"], app="Sona")
     assert mac.pressed == [("AXMenuBar", "File > New Note")]
+
+
+def test_every_shortcut_menus_lists_is_one_do_key_takes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """menus listed cmd+? and cmd+-, which key refused; a shortcut on a
+    glyph no key name covers is left out."""
+    monkeypatch.setitem(_SHORTCUTS, "Window > Minimize", ("?", 0))
+    monkeypatch.setitem(_SHORTCUTS, "Window > Close", ("-", 1))
+    monkeypatch.setitem(_SHORTCUTS, "File > Close", ("←", 0))
+    mac = _Sona()
+
+    listed = {
+        item["path"]: item.get("shortcut")
+        for menu in ("Window", "File")
+        for item in mac.menus("Sona", menu)
+    }
+
+    assert (listed["Window > Minimize"], listed["Window > Close"], listed["File > Close"]) == (
+        "cmd+?", "shift+cmd+-", None,
+    )
+    for shortcut in filter(None, listed.values()):
+        assert mac.do.key(shortcut, app="Sona", dry_run=True).outcome is Outcome.PLANNED
 
 
 class _Searched(_Sona):

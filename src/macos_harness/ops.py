@@ -104,6 +104,7 @@ from .receipts import (
     validate_app_selector,
     validate_click_aim,
     validate_exact_selectors,
+    validate_repeat,
     validate_scope,
 )
 from .steps import StepsResult, run_steps
@@ -1399,7 +1400,7 @@ class _Host(Protocol):
         self, element_index: int | Mapping[str, JSONValue], action: str = "AXPress"
     ) -> None: ...
     def key(
-        self, key: str, *, app: str | int | None = None, window_id: int | None = None
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
     ) -> dict[str, JSONValue]: ...
     def type(
         self, text: str, *, app: str | int | None = None, window_id: int | None = None
@@ -2965,13 +2966,14 @@ class Operations:
         *,
         app: str | int,
         window_id: int | None = None,
+        repeat: int = 1,
         timeout: float = 5.0,
         postcondition: Postcondition | None = None,
         once: str | None = None,
         dry_run: bool = False,
     ) -> Receipt:
-        """Send one key combo to exactly ``app`` -- the ``mac.do``
-        counterpart to ``mac.key``.
+        """Send one key combo to exactly ``app``, ``repeat`` times -- the
+        ``mac.do`` counterpart to ``mac.key``.
 
         Unlike the AX verbs, ``key`` has no ``all_apps``/``apps`` scope: a
         key combo always targets one exact process, so ``app`` is required.
@@ -2979,7 +2981,7 @@ class Operations:
         The key goes only to the element that had keyboard focus when the
         call was prepared, as `type`'s text does.
         """
-
+        validate_repeat(repeat)
         quits = _is_quit_key(key)
         field: int | None = None
 
@@ -2997,7 +2999,7 @@ class Operations:
             host._refuse_secret_input(pid, "key")
             _require_focus(host, pid, field, window_id, "key")
             deadline.check_dispatch()
-            host.key(key, app=pid, window_id=window_id)
+            host.key(key, app=pid, window_id=window_id, repeat=repeat)
 
         def settle(host: _Host, pid: int, deadline: _Deadline) -> dict[str, JSONValue] | None:
             if quits and postcondition is None:
@@ -3007,6 +3009,8 @@ class Operations:
         request: dict[str, JSONValue] = {"key": key}
         if window_id is not None:
             request["window_id"] = window_id
+        if repeat != 1:
+            request["repeat"] = repeat
         return self._input_verb(
             op="key",
             app=app,

@@ -111,6 +111,7 @@ class FakeHost:
         self.action_calls = 0
         self.set_calls = 0
         self.key_calls: list[tuple[str, str | int | None]] = []
+        self.key_repeats: list[int] = []
         self.validated_keys: list[str] = []
         self.ensure_accessibility_calls = 0
         self.ensure_post_events_calls = 0
@@ -365,8 +366,11 @@ class FakeHost:
         if self.toggle_on_press:
             self.value = not bool(self.value)
 
-    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def key(
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
+    ) -> None:
         self.key_calls.append((key, app))
+        self.key_repeats.append(repeat)
         self.keyboard_windows.append(window_id)
         if self.key_hook is not None:
             self.key_hook()
@@ -1905,6 +1909,26 @@ def test_key_dry_run_validates_resolves_and_does_not_reserve() -> None:
     assert done.changed is None
 
 
+def test_key_repeat_presses_the_key_that_many_times_in_one_call() -> None:
+    host, operations = _ops()
+
+    receipt = operations.key("down", app="Demo", repeat=4)
+
+    assert (receipt.outcome, host.key_calls, host.key_repeats) == (Outcome.DONE, [("down", 41)], [4])
+    assert receipt.request["repeat"] == 4
+
+
+def test_key_refuses_a_repeat_that_is_no_count_before_anything_resolves() -> None:
+    host, operations = _ops()
+
+    with pytest.raises(MacOSError) as refused:
+        operations.key("down", app="Demo", repeat=0)
+
+    assert (refused.value.code, host.key_calls, host.ensure_accessibility_calls) == (
+        ErrorCode.BAD_REQUEST.value, [], 0
+    )
+
+
 def test_key_replay_skips_validation_and_resolution() -> None:
     host, operations = _ops()
     original = operations.key("return", app="Demo", once="key-replay")
@@ -2606,11 +2630,13 @@ class FormHost(FakeHost):
         else:
             super().set(element_index, value, attribute)
 
-    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def key(
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
+    ) -> None:
         if key == "backspace":
             self.type("", app=app)
         else:
-            super().key(key, app=app, window_id=window_id)
+            super().key(key, app=app, window_id=window_id, repeat=repeat)
 
     def type(self, text: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
         if self.reject_text:
@@ -3591,7 +3617,9 @@ class _StopsAnsweringOnPaste(_PasteHost):
         super().__init__(board)
         self.answering = True
 
-    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def key(
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
+    ) -> None:
         super().key(key, app=app, window_id=window_id)
         self.answering = key != "cmd+v"
 
@@ -3626,7 +3654,9 @@ class _StopsAnsweringAfterPasting(_PasteHost):
         super().__init__(board)
         self.reads_left: int | None = None
 
-    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+    def key(
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
+    ) -> None:
         super().key(key, app=app, window_id=window_id)
         if key == "cmd+v":
             self.value, self.reads_left = "pasted", 1
