@@ -7,7 +7,7 @@ description: "Drive native/Electron macOS apps, dialogs, menus, file prompts, cr
 
 Typed tools first: `mac_*` in OMP and any MCP client, `macos-harness call TOOL APP '{"text":"Save"}'` in another shell. Every action's reply says what changed, with a picture when only pixels did, so look again only when that does not answer you. `after:"see"` returns a picture, `expect` checks the result, `mac_wait` replaces any sleep, `mac_steps` sends known steps in one call, `mac_route` replays a saved flow: `list` first. Python is for what they lack. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
 
-In Python, one synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE` one line; `run flow.py` a file; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
+In Python, one synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE`, `run flow.py`; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
 
 ```bash
 macos-harness <<'PY'
@@ -15,7 +15,7 @@ print(mac.see("Finder"))
 PY
 ```
 
-`tool.read` the PNG. Bundle reversible steps; stop only for unclear identity, an irreversible action, or unexpected state.
+`tool.read` the PNG. Bundle reversible steps; stop for unclear identity, an irreversible action, or unexpected state.
 
 ## Verbs
 
@@ -55,7 +55,7 @@ Touch ID, a code read off his card or device, or a sign-in approval only he can 
 - `invariants`: cleanup, focus, input, windows
 - `routes`: saved navigation
 - `data-first`: read app data; prove saves
-- `diagnostics`: inspect a failure
+- `diagnostics`: failures
 - `handoff`: the call and what follows
 - `credentials`: logins, permissions
 - `native-backend`: optional backend
