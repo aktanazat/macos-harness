@@ -367,6 +367,68 @@ final class BrowserAgentsTests: XCTestCase {
   }
 }
 
+/// macOS's own prompts, which an agent cannot see or answer.
+final class PopupsTests: XCTestCase {
+  private let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+  private func sighting(_ id: UInt32, display: String? = nil, title: String = "") -> PopupSighting {
+    PopupSighting(windowID: id, pid: 300, owner: "SecurityAgent", title: title, display: display)
+  }
+
+  /// A prompt keeps when it first showed and who raised it; one that closed leaves the list.
+  func testBookKeepsFirstSightAndDropsClosedPrompts() {
+    var book = PopupBook()
+    XCTAssertTrue(book.update([sighting(7), sighting(8, display: "Agents")], now: t0) { _ in 41 })
+    XCTAssertFalse(book.update([sighting(7), sighting(8, display: "Agents")], now: t0.addingTimeInterval(5)) { _ in 99 })
+    XCTAssertTrue(book.update([sighting(8, display: "Agents", title: "Xcode")], now: t0.addingTimeInterval(6)) { _ in 99 })
+    XCTAssertEqual(book.popups.map(\.windowID), [8])
+    XCTAssertEqual(book.popups[0].since, t0.timeIntervalSince1970)
+    XCTAssertEqual(book.popups[0].agentAppPid, 41)
+    XCTAssertEqual(book.popups[0].title, "Xcode")
+  }
+
+  /// Raised by an agent's app: an agent acted on an app it launched shortly before.
+  func testAPromptBelongsToTheAgentAppActedOnJustBefore() {
+    let actions: [(pid: pid_t, at: Date)] = [(40, t0.addingTimeInterval(-30)), (41, t0.addingTimeInterval(-4)),
+                                             (42, t0.addingTimeInterval(-1))]
+    XCTAssertEqual(SystemPrompts.raisedBy(firstSeen: t0, actions: actions, launched: [40, 41]), 41)
+    XCTAssertNil(SystemPrompts.raisedBy(firstSeen: t0, actions: actions, launched: [40]))
+  }
+
+  func testOnlyPromptsOnAgentDisplaysOrFromAgentAppsAreFlagged() {
+    var book = PopupBook()
+    book.update([sighting(1), sighting(2, display: "Agents")], now: t0) { _ in nil }
+    book.update([sighting(1), sighting(2, display: "Agents"), sighting(3)], now: t0) { _ in 41 }
+    XCTAssertEqual(book.popups.filter(\.flagged).map(\.windowID), [2, 3])
+  }
+
+  /// The service reads exactly these keys.
+  func testFileEntriesUseTheServicesKeys() throws {
+    let popup = Popup(windowID: 8, pid: 300, owner: "SecurityAgent", title: "", display: "Agents", agentAppPid: nil, since: 5)
+    let file = PopupsFile(companionPid: 12, updated: 6, popups: [popup])
+    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(file)) as? [String: Any])
+    XCTAssertEqual(Set(json.keys), ["companion_pid", "updated", "popups"])
+    let entry = try XCTUnwrap((json["popups"] as? [[String: Any]])?.first)
+    XCTAssertEqual(Set(entry.keys), ["window_id", "pid", "owner", "title", "display", "agent_app_pid", "since"])
+    XCTAssertTrue(entry["agent_app_pid"] is NSNull)
+  }
+
+  /// Owner-only even over a file others could read, and replaced whole.
+  func testPrivateFileIsOwnerOnlyAndReplacedWhole() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appendingPathComponent("popups.json")
+    try Data("old and longer".utf8).write(to: url)
+    chmod(url.path, 0o644)
+    try PrivateFile.write(Data("new".utf8), to: url)
+    XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "new")
+    let mode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int)
+    XCTAssertEqual(mode, 0o600)
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["popups.json"])
+  }
+}
+
 final class LabelsTests: XCTestCase {
   func testSafariTitlesNameTheAgentOrGroup() {
     XCTAssertEqual(Labels.safariOwner(title: "agent 99234, window 2 — Opinion | The Times").agentPid, 99234)

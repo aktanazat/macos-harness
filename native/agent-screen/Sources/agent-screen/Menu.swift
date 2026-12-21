@@ -4,13 +4,15 @@ import Carbon
 
 /// The menu bar item: peek at the agents' screen, bring the user's windows back (also on
 /// Control-Option-Command-B anywhere), send grabbed windows back, and a quiet mark on the icon
-/// when an agent window waits on him: a sign-in, a passkey, a robot check.
+/// when an agent window waits on him (a sign-in, a passkey, a robot check) or a system pop-up
+/// is the agents' business; choosing one brings it to his screen.
 enum Menu {
   private static var item: NSStatusItem?
   private static var hotKey: EventHotKeyRef?
   private static let target = MenuTarget()
   private static let menu = NSMenu()
   private static var needs: [ServerWindow] = []
+  private static var prompts: [Popup] = []
   static let peek = PeekWindow()
 
   static func install() {
@@ -31,7 +33,8 @@ enum Menu {
       return WindowGuard.ownedByAgents(app, window: w.id)
     }
     needs = found
-    let symbol = found.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
+    prompts = Popups.flagged
+    let symbol = found.isEmpty && prompts.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
     item?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Agents' screen")
       ?? NSImage(systemSymbolName: "display.2", accessibilityDescription: "Agents' screen")
     menu.removeAllItems()
@@ -57,7 +60,32 @@ enum Menu {
         menu.addItem(m)
       }
     }
+    if !prompts.isEmpty {
+      menu.addItem(.separator())
+      let header = NSMenuItem(title: "System Pop-ups", action: nil, keyEquivalent: "")
+      header.isEnabled = false
+      menu.addItem(header)
+      for (i, p) in prompts.enumerated() {
+        let m = entry(promptTitle(p), #selector(MenuTarget.showPrompt(_:)))
+        m.tag = i
+        menu.addItem(m)
+      }
+    }
     peek.refreshGrabs()
+  }
+
+  /// "Password prompt: Xcode wants to make changes (on Agents)".
+  static func promptTitle(_ p: Popup) -> String {
+    let title = p.title.count > 50 ? String(p.title.prefix(49)) + "…" : p.title
+    let what = SystemPrompts.kind(owner: p.owner) + (title.isEmpty ? "" : ": \(title)")
+    if let display = p.display { return "\(what) (on \(display))" }
+    let app = p.agentAppPid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName }
+    return app.map { "\(what) (from \($0))" } ?? what
+  }
+
+  fileprivate static func showPrompt(_ index: Int) {
+    guard prompts.indices.contains(index) else { return }
+    Popups.show(prompts[index])
   }
 
   fileprivate static func grabWaiting(_ index: Int) {
@@ -96,4 +124,6 @@ private final class MenuTarget: NSObject {
   @objc func sendBack() { Grabs.sendAllBack() }
 
   @objc func grabWaiting(_ sender: NSMenuItem) { Menu.grabWaiting(sender.tag) }
+
+  @objc func showPrompt(_ sender: NSMenuItem) { Menu.showPrompt(sender.tag) }
 }

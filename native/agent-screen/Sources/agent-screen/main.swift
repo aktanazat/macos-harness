@@ -7,7 +7,8 @@ let usage = """
   USAGE
     agent-screen run          Stay running (a launch agent runs this): keep your windows off
                               agent displays, keep those displays in the corner, peek at them,
-                              trace what agents do, and pause idle agent apps on battery.
+                              trace what Mac and browser agents do, flag system pop-ups, and
+                              pause idle agent apps on battery.
     agent-screen serve        Host the shared Mac service (macos-harness serve) on this
                               app's permissions (a launch agent runs this).
     agent-screen bring-back   Move every window of your own apps off agent displays.
@@ -50,6 +51,7 @@ private func run() -> Never {
       Battery.resumeAll()
       Grabs.sendAllBack()
       Activity.stop()
+      Popups.stop()
       exit(0)
     }
     src.resume()
@@ -59,12 +61,17 @@ private func run() -> Never {
   Grabs.onChange = { Menu.update() }
   Battery.onChange = { Menu.peek.paceChanged() }
   Browsers.onChange = { Menu.peek.browsersChanged() }
+  Popups.onChange = {
+    Menu.update()
+    Menu.peek.popupsChanged()
+  }
   WindowGuard.start()
   Menu.install()
   AgentApps.start()
   Activity.start()
   Battery.start()
   Browsers.start()
+  Popups.start()
   log("agent-screen on")
   NSApplication.shared.run()
   exit(0)

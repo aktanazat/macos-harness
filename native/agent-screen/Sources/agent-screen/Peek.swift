@@ -10,6 +10,7 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   private let trailView = NSTextView()
   private let sendBack = NSButton(title: "Send Back", target: nil, action: nil)
   private let hint = NSTextField(labelWithString: "Click a window to bring it to your screen")
+  private let promptRows = NSStackView()
   private let stream = LiveStream()
   private let browsers = BrowserColumn()
   private let browserScroll = NSScrollView()
@@ -32,6 +33,7 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     refreshTrail()
     refreshGrabs()
     browsersChanged()
+    popupsChanged()
   }
 
   func windowWillClose(_ notification: Notification) {
@@ -94,6 +96,32 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  /// A row under the picture for each system pop-up that is the agents' business, with a
+  /// button that brings it to his screen; on the picture, one on the agents' screen is outlined.
+  func popupsChanged() {
+    guard isOpen else { return }
+    promptRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
+    for popup in Popups.flagged {
+      let label = NSTextField(labelWithString: Menu.promptTitle(popup))
+      label.font = .systemFont(ofSize: 12, weight: .medium)
+      label.textColor = .systemOrange
+      label.lineBreakMode = .byTruncatingTail
+      label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      let button = PromptButton(title: "Show on My Screen", target: self, action: #selector(showPrompt(_:)))
+      button.bezelStyle = .rounded
+      button.popup = popup
+      let row = NSStackView(views: [label, NSView(), button])
+      row.orientation = .horizontal
+      promptRows.addArrangedSubview(row)
+    }
+    promptRows.isHidden = Popups.flagged.isEmpty
+    picture.marksChanged()
+  }
+
+  @objc private func showPrompt(_ sender: PromptButton) {
+    if let popup = sender.popup { Popups.show(popup) }
+  }
+
   /// Browser agents beside the Mac screen; the column goes when none is active.
   func browsersChanged() {
     guard isOpen else { return }
@@ -123,6 +151,9 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     p.delegate = self
 
     picture.onClick = { point in
+      if let popup = Popups.flagged.first(where: { Popups.frames[$0.windowID]?.contains(point) == true }) {
+        return Popups.show(popup)
+      }
       Grabs.grab(at: point)
     }
     picture.onResize = { [weak self] pixels in
@@ -146,7 +177,12 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     bar.orientation = .horizontal
     bar.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
 
-    let left = NSStackView(views: [picture, bar])
+    promptRows.orientation = .vertical
+    promptRows.alignment = .leading
+    promptRows.spacing = 4
+    promptRows.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 0, right: 8)
+    promptRows.isHidden = true
+    let left = NSStackView(views: [picture, promptRows, bar])
     left.orientation = .vertical
     left.spacing = 0
     picture.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -236,13 +272,23 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     let windows = serverWindows([.optionOnScreenOnly, .excludeDesktopElements]).filter { w in
       w.layer == 0 && display.contains(CGPoint(x: w.frame.midX, y: w.frame.midY))
     }
-    return windows.reversed().compactMap { w in
+    let labels = windows.reversed().compactMap { w -> PeekView.Label? in
       guard w.frame.width >= 160, w.frame.height >= 100 else { return nil }
       let name = names.name(of: w)
       return PeekView.Label(frame: w.frame, text: name.map(Labels.displayName) ?? w.owner, agent: name,
                             needsUser: Labels.needsUser(title: w.title), title: w.title)
     }
+    // System pop-ups sit above every app window.
+    let prompts = Popups.flagged.compactMap { p -> PeekView.Label? in
+      guard let frame = Popups.frames[p.windowID], display.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+      return PeekView.Label(frame: frame, text: SystemPrompts.kind(owner: p.owner), agent: nil, needsUser: true, title: p.title)
+    }
+    return labels + prompts
   }
+}
+
+private final class PromptButton: NSButton {
+  var popup: Popup?
 }
 
 /// Who uses each window on the agents' screen: the agent that last acted on its app, else the
