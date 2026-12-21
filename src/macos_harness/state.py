@@ -463,9 +463,7 @@ def _region(control: _Control, siblings: Mapping[tuple[str, str], int]) -> tuple
     if control.holds or control.by.settled:
         return control.by.block, None
     twin = next((at for at, like in control.by.unnamed if siblings[like] > 1), None)
-    if twin is None:
-        return control.by.block, control.by.frames
-    return min(twin, control.by.block), None
+    return (control.by.block, control.by.frames) if twin is None else (twin, None)
 
 
 class _Contents:

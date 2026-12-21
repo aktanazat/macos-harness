@@ -635,17 +635,21 @@ def test_two_reads_cut_short_inside_a_row_never_pass_an_id_to_another_row() -> N
         agent.state(_tasks(("New task", 0), _RENT), limit=7)[second]
 
 
-def test_a_page_that_changes_leaves_the_browsers_own_buttons_usable() -> None:
+@pytest.mark.parametrize("split", [False, True], ids=["in one group", "in a group of its own"])
+@pytest.mark.parametrize("button", ['button "Reload"', "button"], ids=["named", "nameless"])
+def test_a_page_that_changes_leaves_the_browsers_own_buttons_usable(split: bool, button: str) -> None:
     def browser(*headlines: str) -> list[dict[str, object]]:
         return [
             {"depth": 0, "role": "AXWindow", "title": headlines[0]}, {"depth": 1, "role": "AXGroup"},
-            {"depth": 2, "role": "AXToolbar"}, {"depth": 3, "role": "AXButton", "title": "Reload"},
-            {"depth": 2, "role": "AXWebArea"}, *({"depth": 3, "role": "AXLink", "title": line} for line in headlines),
+            *([{"depth": 2, "role": "AXGroup"}] * split), {"depth": 3, "role": "AXToolbar"},
+            {"depth": 4, "role": "AXButton", "title": "Reload"}, {"depth": 4, "role": "AXButton"},
+            *([{"depth": 2, "role": "AXGroup"}] * split), {"depth": 3, "role": "AXWebArea"},
+            *({"depth": 4, "role": "AXLink", "title": line} for line in headlines),
         ]
 
     agent = _Agent()
-    button = agent.see(browser("Storm nears", "Markets fall"))['button "Reload"']
-    assert agent.state(browser("Storm passes", "Markets rise", "Sport"))[button]["title"] == "Reload"
+    seen = agent.see(browser("Storm nears", "Markets fall"))[button]
+    assert agent.state(browser("Storm passes", "Markets rise", "Sport"))[seen]["role"] == "AXButton"
 
 
 def _editor(*files: str, wrapped: bool) -> list[dict[str, object]]:
