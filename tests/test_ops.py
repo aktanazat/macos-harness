@@ -131,6 +131,8 @@ class FakeHost:
         self.focus_sample_calls = 0
         self.click_calls: list[dict[str, object]] = []
         self.click_error: BaseException | None = None
+        self.element_clicks: list[tuple[object, int]] = []
+        self.element_click_error: MacOSError | None = None
         self.type_calls: list[tuple[str, str | int | None]] = []
         self.type_error: BaseException | None = None
         self.screen_point_error: MacOSError | None = None
@@ -170,6 +172,13 @@ class FakeHost:
 
     _same_process = MacOS._same_process
     _observe_process = MacOS._observe_process
+    _press_or_click = MacOS._press_or_click
+
+    def click(self, *, element: int | Mapping[str, object], app: int) -> None:
+        """`MacOS.click` aimed at an element: recorded, or ``element_click_error`` raised."""
+        if self.element_click_error is not None:
+            raise self.element_click_error
+        self.element_clicks.append((element, app))
 
     def _ensure_accessibility(self) -> None:
         self.ensure_accessibility_calls += 1

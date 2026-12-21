@@ -14,9 +14,10 @@ from typing import NoReturn
 
 import pytest
 
+import macos_harness.macos as macos_module
 from macos_harness.errors import ApplicationNotFoundError, ErrorCode
 from macos_harness.macos import MacOS, MacOSError, SearchMatches, _TargetWindow
-from macos_harness.receipts import Acted, OperationError, Outcome
+from macos_harness.receipts import Acted, Executor, OperationError, Outcome
 
 _SONA, _NOTES = 4512, 4600
 _WINDOW = 31
@@ -414,4 +415,88 @@ def test_an_element_click_dry_run_needs_no_input_turn(hold_app_input) -> None:
 
     assert receipt.outcome is Outcome.PLANNED
     assert receipt.acted is Acted.NO
+    assert mac.posted == []
+
+
+class _NoPress(_Covered):
+    """Sona whose row exposes only ``actions``, as a SwiftUI row exposes no
+    AXPress, with the hit test answering ``answers`` as `_Covered`'s does;
+    an AXPress it does expose fails with ``press_error``."""
+
+    def __init__(self, *answers: Callable[[_Node, _Node], _Node | None], actions: Sequence[str] = ("AXShowMenu",)) -> None:
+        super().__init__(*answers)
+        self.actions = list(actions)
+        self.on = False
+
+    def ax_search(self, **query: object) -> SearchMatches:
+        # A sweep starts its numbering afresh; the row is numbered again.
+        self.row_index = self._remember_element(self.row)
+        return super().ax_search(**query)
+
+    def get(self, element_index: object, attribute: str = "AXValue", *, missing_ok: bool = False) -> object:
+        """The row's frame, or as a switch its value: on once clicked."""
+        return self.on if attribute == "AXValue" else super().get(element_index, attribute, missing_ok=missing_ok)
+
+    def _post_click(self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int) -> None:
+        super()._post_click(pid, point, window, button=button, clicks=clicks)
+        self.on = True
+
+    def _actions(self, element: object) -> list[str]:
+        return self.actions
+
+    def _hold_before_input(self, pid: int | None, window_id: int | None = None) -> None:
+        return None
+
+    def _frontmost_app(self) -> dict[str, object]:
+        return {"name": "Finder", "bundle_id": "com.apple.finder", "pid": 1, "path": None}
+
+
+@pytest.mark.parametrize(
+    "press",
+    [
+        lambda mac: mac.ax.press("Settings", app="Sona"),
+        lambda mac: mac.do.press("Settings", app="Sona"),
+        lambda mac: mac.do.press(app="Sona", element=_EARLIER),
+        lambda mac: mac.do.press("Settings", apps=["Sona"]),
+        lambda mac: mac.do.toggle(True, app="Sona", element=_EARLIER),
+    ],
+    ids=["ax.press", "do.press", "do.press-element", "do.press-resolved", "do.toggle"],
+)
+def test_a_press_on_a_control_without_axpress_clicks_its_center(press: Callable[[_Sona], object]) -> None:
+    """A row with no AXPress failed every press, though click(element=)
+    lands on it: nothing was sent, so the press clicks instead."""
+    mac = _NoPress(lambda row, window: row)
+
+    result = press(mac)
+
+    assert mac.posted == [(_SONA, (250.0, 220.0), _WINDOW)]
+    if isinstance(result, dict):
+        assert result["via"] == "click"
+    else:
+        assert (result.target["via"], result.executor, result.acted) == ("click", Executor.INPUT, Acted.YES)
+        assert "via=click" in str(result)
+
+
+def test_a_press_falling_back_to_a_covered_click_sends_nothing() -> None:
+    mac = _NoPress(lambda row, window: _Node(_Node()))
+
+    with pytest.raises(OperationError) as caught:
+        mac.do.press("Settings", app="Sona")
+
+    assert (caught.value.code, caught.value.receipt.acted, mac.posted) == (ErrorCode.UNSUPPORTED_OP, Acted.NO, [])
+
+
+def test_a_press_the_app_answered_with_an_error_is_never_clicked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A press that returned an AX error may have run, so clicking too could
+    act twice; the error names the click to send once a look says so."""
+    mac = _NoPress(lambda row, window: row, actions=("AXPress",))
+    monkeypatch.setattr(
+        macos_module.AS, "AXUIElementPerformAction", lambda element, action: macos_module.AS.kAXErrorIllegalArgument
+    )
+
+    with pytest.raises(MacOSError, match=r"mac\.click\(element=<this element>, app=4512\)") as caught:
+        mac.ax.press("Settings", app="Sona")
+
+    assert caught.value.details["click"]["app"] == _SONA
+    assert caught.value.details["click"]["element"]["title"] == "Settings"
     assert mac.posted == []

@@ -30,7 +30,7 @@ Results carry `complete` and `visited`. Unset, `limit` and `max_nodes` cut nothi
 
 - `wait` polls until exactly one match; several fail closed, naming each match's `window_id`. `window_id=` or `within=` (a match, as a sheet's) searches only there, on `wait`, `wait_gone`, `press` and `do.press`/`set`/`toggle`/`fill`. Timeouts list `elsewhere` and `nearest` labels.
 - `wait_gone` needs two complete empty searches an `interval` apart; an exiting app counts as gone.
-- `press` needs `AXPress` and never activates.
+- `press` never activates; a control without `AXPress` gets an element click instead (`via: "click"`).
 
 ## Handles
 

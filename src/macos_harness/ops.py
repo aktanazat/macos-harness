@@ -572,18 +572,20 @@ def _redact_focus(sample: Mapping[str, JSONValue]) -> dict[str, JSONValue]:
     return {**sample, "focused": {**focused, "value": _value_summary(focused["value"])}}
 
 
-def _atomic_press_acted(exc: MacOSError) -> Acted:
-    """Classify one atomic `MacOS.ax_press` failure for `press()`, where
+def _press_acted(exc: MacOSError) -> Acted:
+    """Classify one press failure: an atomic `MacOS.ax_press`, where
     resolution and dispatch are one inseparable call and so cannot be
-    told apart by which step actually failed.
+    told apart by which step actually failed, or a held or resolved
+    target's `MacOS._press_or_click`.
 
-    From `ax_press`, ``focus.changed`` only ever comes from the guard
-    that runs *after* `AXPress` has landed, so here it is the one code
-    guaranteed to mean the press happened; a ``key`` or ``type`` that
-    sent nothing marks its own with reason ``focus_moved_before_dispatch``
-    instead. ``element.unknown``/``bad_request``/
-    ``unsupported_op`` are exactly as certain in the other direction --
-    no match, an ambiguous one, or one without the action at all.
+    From a press, ``focus.changed`` only ever comes from a guard that
+    runs *after* `AXPress` or the click it fell back to has landed, so
+    here it is the one code guaranteed to mean the press happened; a
+    ``key`` or ``type`` that sent nothing marks its own with reason
+    ``focus_moved_before_dispatch`` instead. ``element.unknown``/
+    ``bad_request``/``unsupported_op`` are exactly as certain in the
+    other direction -- no match, an ambiguous one, or a click refused
+    before it was sent (covered, without area, outside the app's windows).
     A timeout that sent nothing -- the deadline ran out first, or the
     person at this Mac never paused -- also means no action.
     Other timeouts remain unknown because dispatch may already have happened.
@@ -605,7 +607,8 @@ def _sent_nothing(exc: MacOSError) -> bool:
     """Whether a dispatch that raised ``exc`` stopped before any input
     left: keyboard focus moved off its element first, the deadline ran
     out first, the person at this Mac never paused their own input, a
-    press found no one match to press (``no_match``), a fill typed
+    press found no one match to press (``no_match``), an element click
+    found its target still moving (``still_moving``), a fill typed
     nothing (``nothing_typed``), or a paste never got the clipboard. A
     `_BlockedEffect` always comes after some input left."""
     if isinstance(exc, _BlockedEffect):
@@ -621,6 +624,7 @@ def _sent_nothing(exc: MacOSError) -> bool:
         return True
     return exc.code == ErrorCode.TIMEOUT.value and reason in {
         "deadline_exhausted_before_dispatch", "person_active", "pasteboard_busy", "no_match",
+        "still_moving",
     }
 
 
@@ -698,6 +702,22 @@ def _perform_guarded(
     """
     host.perform_action(element_index, action)
     host._guard_focus(before, target_pid, operation)
+
+
+def _press_guarded(
+    host: _Host, element_index: int | Mapping[str, JSONValue], target_pid: int,
+    operation: str, before: dict[str, JSONValue] | None,
+) -> str:
+    """`_perform_guarded` for a press that clicks a control exposing no
+    ``AXPress`` (`MacOS._press_or_click`): "press" or "click", as it went."""
+    via = host._press_or_click(element_index, target_pid)
+    host._guard_focus(before, target_pid, operation)
+    return via
+
+
+def _via_click(target: JSONValue) -> JSONValue:
+    """``target`` as a receipt records a press that went by an element click."""
+    return {**target, "via": "click"} if isinstance(target, Mapping) else target
 
 
 # --- `run` subprocess handling -------------------------------------------
@@ -1448,6 +1468,7 @@ class _Host(Protocol):
     def perform_action(
         self, element_index: int | Mapping[str, JSONValue], action: str = "AXPress"
     ) -> None: ...
+    def _press_or_click(self, element: int | Mapping[str, JSONValue], pid: int) -> str: ...
     def key(
         self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
     ) -> dict[str, JSONValue]: ...
@@ -2101,7 +2122,7 @@ class Operations:
                         _deadline=deadline,
                     )
                 except MacOSError as exc:
-                    acted = _atomic_press_acted(exc)
+                    acted = _press_acted(exc)
                     receipt = builder.build(
                         outcome=Outcome.FAILED,
                         acted=acted,
@@ -2118,6 +2139,8 @@ class Operations:
                     app_info = owner if isinstance(owner, dict) else host._resolve_app(app)[1]
                     target = self._match_target(match, app_info)
                     builder.executor = self._executor_of(host, element_index)
+                    if match.get("via") == "click":
+                        target, builder.executor = _via_click(target), Executor.INPUT
                     verified = self._verify_postcondition(
                         host, postcondition, deadline, app=app, all_apps=all_apps, apps=apps
                     )
@@ -2173,25 +2196,12 @@ class Operations:
             builder.executor = self._executor_of(host, element_index)
 
             if dry_run:
+                if "AXPress" not in (match.get("actions") or ()):
+                    target, builder.executor = _via_click(target), Executor.INPUT
                 return self._finish(
                     builder.build(
                         outcome=Outcome.PLANNED, acted=Acted.NO, changed=False,
                         verified=False, target=target,
-                    )
-                )
-
-            actions = match.get("actions") or ()
-            if "AXPress" not in actions:
-                error: ErrorPayload = {
-                    "code": ErrorCode.UNSUPPORTED_OP.value,
-                    "message": "Resolved AX target does not expose AXPress; "
-                    f"available actions: {list(actions)}",
-                    "details": {"actions": list(actions)},
-                }
-                return self._finish(
-                    builder.build(
-                        outcome=Outcome.FAILED, acted=Acted.NO, changed=False,
-                        verified=False, target=target, error=error,
                     )
                 )
 
@@ -2233,16 +2243,14 @@ class Operations:
                     return self._finish(self._in_flight_receipt(builder, target=target))
 
             try:
-                _perform_guarded(
-                    host, element_index, "AXPress", target_pid, "mac.do.press", frontmost_before
-                )
+                via = _press_guarded(host, element_index, target_pid, "mac.do.press", frontmost_before)
             except FocusChangedError as exc:
                 receipt = builder.build(
                     outcome=Outcome.FAILED, acted=Acted.YES, changed=None, verified=False,
                     target=target, error=exc.to_json(),
                 )
             except MacOSError as exc:
-                unsent = _sent_nothing(exc)
+                unsent = _press_acted(exc) is Acted.NO
                 receipt = builder.build(
                     outcome=Outcome.FAILED, acted=Acted.NO if unsent else Acted.UNKNOWN,
                     changed=False if unsent else None, verified=False,
@@ -2252,6 +2260,8 @@ class Operations:
                     self._ledger.release(once)
                     return self._finish(receipt)
             else:
+                if via == "click":
+                    target, builder.executor = _via_click(target), Executor.INPUT
                 verified = self._verify_postcondition(
                     host, postcondition, deadline, app=app, all_apps=all_apps, apps=apps
                 )
@@ -2282,7 +2292,7 @@ class Operations:
         dry_run: bool,
     ) -> Receipt:
         """`press` of an element the caller already holds: the app's own,
-        found once and pressed through `_perform_guarded`."""
+        found once and pressed through `_press_guarded`."""
         try:
             _, index, app_info, target = self._held_target(host, builder, element, app=app)
             pid = int(app_info["pid"])
@@ -2314,9 +2324,7 @@ class Operations:
             if action == "in_flight":
                 return self._in_flight_receipt(builder, target=target)
         try:
-            _perform_guarded(
-                host, index, "AXPress", pid, "mac.do.press", host._frontmost_app()
-            )
+            via = _press_guarded(host, index, pid, "mac.do.press", host._frontmost_app())
         except FocusChangedError as exc:
             receipt = builder.build(
                 outcome=Outcome.FAILED, acted=Acted.YES, changed=None, verified=False,
@@ -2324,7 +2332,7 @@ class Operations:
             )
         except MacOSError as exc:
             unsent = _sent_nothing(exc)
-            refused = unsent or exc.code in (ErrorCode.UNSUPPORTED_OP.value, ErrorCode.ELEMENT_UNKNOWN.value)
+            refused = _press_acted(exc) is Acted.NO
             receipt = builder.build(
                 outcome=Outcome.FAILED, acted=Acted.NO if refused else Acted.UNKNOWN,
                 changed=False if refused else None, verified=False,
@@ -2334,6 +2342,8 @@ class Operations:
                 self._ledger.release(once)
                 return receipt
         else:
+            if via == "click":
+                target, builder.executor = _via_click(target), Executor.INPUT
             verified = self._verify_postcondition(
                 host, postcondition, deadline, app=app, all_apps=False, apps=None
             )
@@ -2751,23 +2761,6 @@ class Operations:
                     )
                 )
 
-            # A held element's actions are unread: the press itself refuses
-            # one without AXPress, having done nothing.
-            actions = match.get("actions")
-            if actions is not None and "AXPress" not in actions:
-                error: ErrorPayload = {
-                    "code": ErrorCode.UNSUPPORTED_OP.value,
-                    "message": "Resolved AX target does not expose AXPress; "
-                    f"available actions: {list(actions)}",
-                    "details": {"actions": list(actions)},
-                }
-                return self._finish(
-                    builder.build(
-                        outcome=Outcome.FAILED, acted=Acted.NO, changed=False, verified=False,
-                        target=target, observed=_value_summary(before), error=error,
-                    )
-                )
-
             owner = match.get("app")
             try:
                 target_pid = int(owner["pid"]) if isinstance(owner, dict) else int(app_info["pid"])
@@ -2798,9 +2791,7 @@ class Operations:
                 )
 
             try:
-                _perform_guarded(
-                    host, element_index, "AXPress", target_pid, "mac.do.toggle", frontmost_before
-                )
+                via = _press_guarded(host, element_index, target_pid, "mac.do.toggle", frontmost_before)
             except FocusChangedError as exc:
                 return self._finish(
                     builder.build(
@@ -2809,7 +2800,7 @@ class Operations:
                     )
                 )
             except MacOSError as exc:
-                unsent = _sent_nothing(exc) or exc.code == ErrorCode.UNSUPPORTED_OP.value
+                unsent = _press_acted(exc) is Acted.NO
                 return self._finish(
                     builder.build(
                         outcome=Outcome.FAILED, acted=Acted.NO if unsent else Acted.UNKNOWN,
@@ -2832,9 +2823,11 @@ class Operations:
                         target=target, observed=_value_summary(before), error=exc.to_json(),
                     )
                 )
+            if via == "click":
+                target, builder.executor = _via_click(target), Executor.INPUT
             changed = after != before
             if not converged:
-                error = {
+                error: ErrorPayload = {
                     "code": ErrorCode.AX_ERROR.value,
                     "message": f"{attribute} did not converge to the requested state after AXPress",
                     "details": {

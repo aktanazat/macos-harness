@@ -22,6 +22,13 @@ follows [Semantic Versioning](https://semver.org/).
   it, can be told apart. Without them a tie still fails, and its error
   now names each match's `window_id`. `mac.do.set`, `toggle` and `fill`
   take `element=` as `press` does.
+- `mac.ax.press`, `mac.do.press` and `mac.do.toggle` click the center of
+  a control that exposes no `AXPress`, as `click(element=)` does, with
+  every guard it keeps (covered, still moving, the person's pause); the
+  result says `via: "click"` and the receipt `via=click`. A press the
+  app answered with an AX error is never clicked too: the error names
+  the `mac.click(element=..., app=...)` call to send once a look shows
+  nothing happened.
 
 - `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
   `type`, `key`, `fill`, `paste` and `set` reach a password manager or a

@@ -75,7 +75,7 @@ for key in (9, 12, 13, 24):
 
 - `screenshot="<png>"` on `click`, `drag`, `scroll`, `move`, `ax.at`, `do.click` maps an earlier `see`'s pixels; a moved window raises `window.changed`.
 - Pass a printed match (not an index) to reuse an element later: `mac.ax.perform({"pid": 4512, "role": "AXButton", "title": "Save"}, "AXPress")`; none or several found raises `element.unknown`.
-- A control that ignores `AXPress` (SwiftUI rows) takes `click(element=match)`.
+- A control exposing no `AXPress` (SwiftUI rows) is clicked at its center by `ax.press`, `do.press` and `do.toggle`, with every click guard; the receipt says `via=click`. A press that failed with an AX error is never clicked: its error names the `click(element=)` call to send once a look shows it did nothing.
 
 ## Accessibility
 

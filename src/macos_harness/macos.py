@@ -5076,13 +5076,32 @@ class MacOS:
 
         # Guard only after `AXPress` has returned: an action that raised
         # keeps its own error, so `FocusChangedError` from here always means
-        # the press landed (`ops._atomic_press_acted` relies on that).
+        # the press landed (`ops._press_acted` relies on that).
         before = self._frontmost_app()
         if not single_attempt:
             deadline.check_dispatch()
-        self.perform_action(match, "AXPress")
+        if self._press_or_click(match, target_pid) == "click":
+            match["via"] = "click"
         self._guard_focus(before, target_pid, "AX press")
         return match
+
+    def _press_or_click(self, element: ElementRef, pid: int) -> str:
+        """Press ``element`` in process ``pid``: by ``AXPress`` ("press"),
+        or, for one that exposes no ``AXPress`` -- refused before anything
+        was sent -- by a `click` at its center ("click"), with every guard
+        a click keeps: the person's pause, an element still moving or
+        covered, a point outside the app's windows. A press that returned
+        an AX error is never clicked too: it may have run (`perform_action`
+        names the click to send once a look shows it did not)."""
+        try:
+            self.perform_action(element, "AXPress")
+        except MacOSError as exc:
+            if exc.code != ErrorCode.UNSUPPORTED_OP.value or "available_actions" not in exc.details:
+                raise
+        else:
+            return "press"
+        self.click(element=element, app=pid)
+        return "click"
 
     def set(self, element_index: ElementRef, value: Any, attribute: str = "AXValue") -> None:
         if attribute == "AXSelectedTextRange" and isinstance(value, Mapping):
@@ -5167,18 +5186,27 @@ class MacOS:
         if error == _AX_SUCCESS or self._gone_after_action(element, error):
             self._pulse_element_pointer(marked and normalized == "AXPress")
             return
-        raise _ax_error(
-            f"Perform {normalized} on element {element_index}",
-            error,
-            hint=(
+        hints = []
+        if error == AS.kAXErrorCannotComplete:
+            hints.append(
                 "an app often stops answering while the action opens a "
                 "menu or dialog, so it may have taken effect: look before "
                 "you retry"
-                if error == AS.kAXErrorCannotComplete
-                else None
-            ),
+            )
+        click: dict[str, JSONValue] = {}
+        if normalized == "AXPress" and pid is not None:
+            click = {"element": element_index, "app": pid}
+            hints.append(
+                "the press may have run, so nothing clicks for it; once a look shows "
+                f"it did nothing, mac.click(element=<this element>, app={pid}) clicks its center"
+            )
+        raise _ax_error(
+            f"Perform {normalized} on element {element_index}",
+            error,
+            hint="; ".join(hints) or None,
             element_index=element_index,
             action=normalized,
+            **({"click": click} if click else {}),
         )
 
     def _action_button(self, element: object, name: str) -> object | None:

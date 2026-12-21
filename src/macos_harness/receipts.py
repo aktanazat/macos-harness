@@ -818,14 +818,17 @@ class Receipt:
         """One line for ``print(receipt)``: the verb, its outcome, whether
         it acted, changed, and verified, its seconds, and a failure's code,
         such as ``press done acted=yes changed=yes verified=yes 0.31s``.
-        An effect nothing confirmed ends with the postcondition that
-        would, and a click on a background app with its usual cure.
-        ``repr`` and `to_json` keep the whole record."""
+        A press that clicked a control exposing no AXPress says
+        ``via=click``. An effect nothing confirmed ends with the
+        postcondition that would, and a click on a background app with its
+        usual cure. ``repr`` and `to_json` keep the whole record."""
         line = (
             f"{self.op} {self.outcome.value} acted={self.acted.value} "
             f"changed={_CHANGED_WORD[self.changed]} "
             f"verified={'yes' if self.verified else 'no'} {self.duration_s:.2f}s"
         )
+        if isinstance(self.target, Mapping) and self.target.get("via") == "click":
+            line += " via=click"
         if self.replayed:
             line += " replayed"
         if self.error is not None:
