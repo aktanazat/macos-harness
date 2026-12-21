@@ -72,7 +72,6 @@ final class LiveStream: NSObject, SCStreamDelegate {
   func pace(fps: Int) {
     guard fps != self.fps else { return }
     self.fps = fps
-    watch = watch.map { StreamWatch(startedAt: $0.lastHeard, framesPerSecond: fps) }
     reconfigure()
   }
 
@@ -102,7 +101,7 @@ final class LiveStream: NSObject, SCStreamDelegate {
       return onStatus(.noDisplay)
     }
     display = id
-    watch = StreamWatch(startedAt: Date(), framesPerSecond: fps)
+    watch = StreamWatch(startedAt: Date())
     onStatus(.starting)
     let config = configuration()
     let samples = samples

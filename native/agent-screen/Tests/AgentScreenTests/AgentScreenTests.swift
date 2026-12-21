@@ -164,25 +164,21 @@ final class GeometryTests: XCTestCase {
 final class StreamWatchTests: XCTestCase {
   private let t0 = Date(timeIntervalSince1970: 1_000_000)
 
-  func testAStreamThatNeverAnswersIsSilentAfterThreeSeconds() {
-    let watch = StreamWatch(startedAt: t0, framesPerSecond: 30)
-    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(3)))
-    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(3.1)))
+  func testAStreamThatNeverAnswersIsSilentAfterEightSeconds() {
+    let watch = StreamWatch(startedAt: t0)
+    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(8)))
+    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(8.1)))
   }
 
-  /// A still screen sends idle samples, which count as answers.
-  func testIdleSamplesKeepAStillScreenLive() {
-    var watch = StreamWatch(startedAt: t0, framesPerSecond: 30)
-    for second in 1...10 { watch.sampled(at: t0.addingTimeInterval(Double(second))) }
-    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(12)))
-    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(13.5)))
-  }
-
-  /// At a slow battery pace, four frame intervals pass before a stream counts as stopped.
-  func testASlowPaceWaitsFourFrames() {
-    let watch = StreamWatch(startedAt: t0, framesPerSecond: 1)
-    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(3.9)))
-    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(4.1)))
+  /// A still screen sends idle samples, which count as answers, with pauses of up to 4.7 s that
+  /// a healthy stream takes (measured 12-21).
+  func testIdleSamplesAndTheirPausesKeepAStillScreenLive() {
+    var watch = StreamWatch(startedAt: t0)
+    for second in [1.0, 2, 3] { watch.sampled(at: t0.addingTimeInterval(second)) }
+    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(7.76)))
+    watch.sampled(at: t0.addingTimeInterval(7.76))
+    XCTAssertFalse(watch.silent(at: t0.addingTimeInterval(15.7)))
+    XCTAssertTrue(watch.silent(at: t0.addingTimeInterval(15.8)))
   }
 }
 
