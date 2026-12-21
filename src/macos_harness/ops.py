@@ -3330,7 +3330,7 @@ class Operations:
             if (
                 host.get(element_index, "AXRole") not in _PLAIN_TEXT_ROLES
                 or host.get(element_index, "AXSubrole", missing_ok=True) not in _PLAIN_TEXT_SUBROLES
-                or host.get(element_index, "AXEnabled") is not True
+                or host.get(element_index, "AXEnabled", missing_ok=True) is False
             ):
                 raise MacOSError(
                     "fill requires an enabled, non-secure text control",

@@ -2706,7 +2706,8 @@ class FormHost(FakeHost):
         self.model = ""
         self.other_value = "untouched"
         self.focused = False
-        self.enabled = True
+        # None for a control that reports no such attribute, as TextEdit's text area.
+        self.enabled: bool | None = True
         self.subrole = "AXUnknown"
         self.selection = {"location": 0, "length": 0}
         self.selects_all = True
@@ -2728,6 +2729,8 @@ class FormHost(FakeHost):
         if attribute == "AXValue":
             assert self.subrole != "AXSecureTextField", "a secure value was read"
             return self.value
+        if attribute == "AXEnabled" and self.enabled is None and not missing_ok:
+            raise MacOSError("AXError -25205", code=ErrorCode.AX_ERROR)
         return {
             "AXRole": "AXTextField", "AXSubrole": self.subrole,
             "AXEnabled": self.enabled, "AXFocused": self.focused,
@@ -2957,6 +2960,13 @@ def test_fill_updates_the_app_model_even_when_visible_text_matches() -> None:
     assert receipt.outcome is Outcome.DONE
     assert receipt.verified is True
     assert "doubleclick.net" not in canonical_json(receipt.to_json())
+
+
+def test_fill_takes_a_field_that_does_not_say_whether_it_is_enabled() -> None:
+    host, operations = _form_ops()
+    host.enabled = None
+    assert operations.fill("new", app="Demo").outcome is Outcome.DONE
+    assert host.model == "new"
 
 
 def test_fill_clears_a_field_containing_non_bmp_text() -> None:
