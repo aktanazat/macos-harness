@@ -31,7 +31,14 @@ from macos_harness.macos import (
 )
 from macos_harness.native import NativeQueryResult
 from macos_harness.ops import Operations
-from macos_harness.receipts import Acted, Postcondition, equals, gone, present
+from macos_harness.receipts import (
+    Acted,
+    OperationError,
+    Postcondition,
+    equals,
+    gone,
+    present,
+)
 
 # Read at import, before the autouse `no_secure_input` fixture swaps it out.
 real_secure_input_holder = macos_module._secure_input_holder
@@ -2028,6 +2035,43 @@ def test_ax_press_tie_lists_every_match_with_its_frame_and_enabled_state() -> No
         for match in caught.value.details["matches"]
     ] == [(index, index <= 2, 70.0 * index) for index in range(1, 6)]
     assert mac.pressed == []
+
+
+class _Demo(_ScriptedAX):
+    """`_ScriptedAX` over one app, Demo, this test process, named by its
+    name or pid, whose search answers ``search``."""
+
+    def __init__(self, search) -> None:
+        super().__init__(apps={"Demo": os.getpid()}, search=search)
+
+    def _resolve_app(self, query):
+        return None, {"name": "Demo", "pid": os.getpid()}
+
+
+def test_a_press_that_found_nothing_says_nothing_was_pressed() -> None:
+    """ax.press's not-found timeout carried no reason, so do.press reported
+    a press that never found its target as acted=unknown."""
+    mac = _Demo(lambda **kwargs: _found())
+
+    with pytest.raises(MacOSError, match="nothing was pressed") as raw:
+        mac.ax.press("Allow", role="button", app="Demo", timeout=0)
+    with pytest.raises(OperationError) as done:
+        mac.do.press("Allow", role="button", app="Demo", timeout=0)
+
+    assert (raw.value.code, raw.value.details["reason"]) == (ErrorCode.TIMEOUT.value, "no_match")
+    assert (done.value.receipt.acted, done.value.receipt.changed) == (Acted.NO, False)
+    assert mac.pressed == []
+
+
+def test_expect_present_that_never_appears_stays_unmet() -> None:
+    """The press's no-match reason stays out of what a postcondition's
+    wait raises, which reads any reason as a deadline that left no look."""
+    mac = _Demo(lambda **kwargs: _found())
+
+    with pytest.raises(OperationError) as failed:
+        mac.do.expect(present("Allow", app="Demo", timeout=0))
+
+    assert failed.value.receipt.observed["state"] == "unmet"
 
 
 def test_ax_press_reports_target_activation(monkeypatch) -> None:

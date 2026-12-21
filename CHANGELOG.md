@@ -352,6 +352,11 @@ follows [Semantic Versioning](https://semver.org/).
   flag changed since your last look are no longer refused: a checkbox you
   saw off and now reads on is still `state[12]`. An unlabeled control, or
   one whose role or label changed, is still refused until you look again.
+- `mac.do.press` that never found its target, and `mac.do.fill` that
+  typed nothing (focus or selection not confirmed, the field changed
+  first), fail with `acted=no` instead of `unknown`, and free their
+  `once` token. `mac.ax.press`'s not-found timeout says nothing was
+  pressed (reason `no_match`).
 - A suspended VM could fail to resume with `VZErrorDomain Code=12 ... "invalid
   argument"` and then never resume again. `tart clone` keeps its source's
   machine identifier, so every VM made from the base shared one; macOS

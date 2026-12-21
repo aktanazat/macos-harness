@@ -558,9 +558,10 @@ _SECRET_REFUSALS = frozenset({"secret_keeper_app", "secure_input_elsewhere", "se
 def _sent_nothing(exc: MacOSError) -> bool:
     """Whether a dispatch that raised ``exc`` stopped before any input
     left: keyboard focus moved off its element first, the deadline ran
-    out first, the person at this Mac never paused their own input, or a
-    paste never got the clipboard. A `_BlockedEffect` always comes after
-    some input left."""
+    out first, the person at this Mac never paused their own input, a
+    press found no one match to press (``no_match``), a fill typed
+    nothing (``nothing_typed``), or a paste never got the clipboard. A
+    `_BlockedEffect` always comes after some input left."""
     if isinstance(exc, _BlockedEffect):
         return False
     reason = exc.details.get("reason")
@@ -570,8 +571,10 @@ def _sent_nothing(exc: MacOSError) -> bool:
         return True
     if reason in _SECRET_REFUSALS:
         return True
+    if reason == "nothing_typed":
+        return True
     return exc.code == ErrorCode.TIMEOUT.value and reason in {
-        "deadline_exhausted_before_dispatch", "person_active", "pasteboard_busy",
+        "deadline_exhausted_before_dispatch", "person_active", "pasteboard_busy", "no_match",
     }
 
 
@@ -3273,10 +3276,9 @@ class Operations:
 
         before: str | None = None
 
-        def dispatch(host: _Host, pid: int, deadline: _Deadline) -> None:
+        def select(host: _Host, pid: int, deadline: _Deadline) -> None:
+            """Focus the field and select all its text, typing nothing."""
             nonlocal before
-            host._yield_to_person(pid, "filling a field in the app in front")
-            host._refuse_secret_input(pid, "fill")
             assert element_index is not None
             frontmost = host._frontmost_app()
             if deadline.exhausted():
@@ -3300,6 +3302,19 @@ class Operations:
                 raise FocusChangedError("fill target changed before typing")
             if deadline.exhausted():
                 raise MacOSError("fill deadline expired before typing", code=ErrorCode.TIMEOUT)
+
+        def dispatch(host: _Host, pid: int, deadline: _Deadline) -> None:
+            host._yield_to_person(pid, "filling a field in the app in front")
+            host._refuse_secret_input(pid, "fill")
+            try:
+                select(host, pid, deadline)
+            except MacOSError as exc:
+                raise MacOSError(
+                    f"{exc}. fill typed nothing; the field may have taken focus, or its "
+                    "text be selected",
+                    code=exc.code,
+                    details={**exc.details, "reason": "nothing_typed"},
+                ) from exc
             try:
                 if value:
                     host.type(value, app=pid)

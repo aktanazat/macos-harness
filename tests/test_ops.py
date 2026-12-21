@@ -2852,22 +2852,34 @@ def test_fill_clears_a_field_containing_non_bmp_text() -> None:
     assert receipt.verified is True
 
 
-@pytest.mark.parametrize(("failure", "code", "acted"), [
-    ("selection", ErrorCode.TIMEOUT, Acted.UNKNOWN),
-    ("focus", ErrorCode.FOCUS_CHANGED, Acted.YES),
+@pytest.mark.parametrize(("failure", "code"), [
+    ("selection", ErrorCode.TIMEOUT),
+    ("focus", ErrorCode.FOCUS_CHANGED),
 ])
-def test_fill_leaves_text_untouched_when_it_cannot_replace_safely(
-    failure: str, code: ErrorCode, acted: Acted,
-) -> None:
+def test_fill_leaves_text_untouched_when_it_cannot_replace_safely(failure: str, code: ErrorCode) -> None:
+    """A fill that typed nothing said acted=unknown, or yes, so a caller
+    could not tell it apart from one that typed."""
     host, operations = _form_ops()
     host.selects_all = failure != "selection"
     host.lose_focus = failure == "focus"
-    error = _failed(lambda: operations.fill("replacement", app="Demo", timeout=0.1))
+    error = _failed(lambda: operations.fill("replacement", app="Demo", timeout=0.1, once="fill"))
     assert error.code == code
-    assert error.receipt.acted is acted
+    assert (error.receipt.acted, error.receipt.changed) == (Acted.NO, False)
+    assert error.details["reason"] == "nothing_typed"
     assert host.value == "doubleclick.net"
     assert host.other_value == "untouched"
     assert host.model == ""
+
+
+def test_a_fill_that_typed_nothing_frees_its_once_token() -> None:
+    host, operations = _form_ops()
+    host.selects_all = False
+    _failed(lambda: operations.fill("replacement", app="Demo", timeout=0.1, once="fill"))
+    host.selects_all = True
+
+    retried = operations.fill("replacement", app="Demo", timeout=0.1, once="fill")
+
+    assert (retried.replayed, retried.outcome, host.model) == (False, Outcome.DONE, "replacement")
 
 
 @pytest.mark.parametrize("restriction", ["secure", "disabled"])

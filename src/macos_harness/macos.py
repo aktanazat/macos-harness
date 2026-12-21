@@ -4916,25 +4916,35 @@ class MacOS:
 
         if not single_attempt:
             deadline.check_dispatch()
-        match = self.ax_wait(
-            app=app,
-            all_apps=all_apps,
-            apps=selectors,
-            search_key=search_key,
-            text=text,
-            title=title,
-            identifier=identifier,
-            description=description,
-            visible_only=visible_only,
-            direction=direction,
-            immediate_descendants_only=immediate_descendants_only,
-            attributes=attributes,
-            include_actions=True,
-            max_nodes=max_nodes,
-            timeout=deadline.remaining(),
-            interval=interval,
-            actionable=True,
-        )
+        try:
+            match = self.ax_wait(
+                app=app,
+                all_apps=all_apps,
+                apps=selectors,
+                search_key=search_key,
+                text=text,
+                title=title,
+                identifier=identifier,
+                description=description,
+                visible_only=visible_only,
+                direction=direction,
+                immediate_descendants_only=immediate_descendants_only,
+                attributes=attributes,
+                include_actions=True,
+                max_nodes=max_nodes,
+                timeout=deadline.remaining(),
+                interval=interval,
+                actionable=True,
+            )
+        except MacOSError as exc:
+            # A wait that ran out found no one match, so nothing was
+            # pressed; its reason says so (`ops._sent_nothing`).
+            if exc.code != ErrorCode.TIMEOUT.value or "reason" in exc.details:
+                raise
+            raise MacOSError(
+                f"{exc}; nothing was pressed", code=exc.code,
+                details={**exc.details, "reason": "no_match"},
+            ) from exc
         owner = match.get("app")
         target_pid = int(owner["pid"]) if isinstance(owner, dict) else self._pid(app)
         if target_pid is None:
