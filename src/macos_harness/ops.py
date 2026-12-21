@@ -834,7 +834,10 @@ def _validate_fill_value(value: str) -> None:
     """
     _validate_type_text(value)
     if _has_control_character(value):
-        raise MacOSError("fill does not accept control characters", code=ErrorCode.BAD_REQUEST)
+        raise MacOSError(
+            "fill does not accept control characters: a new line would press Return, which sends or submits in "
+            "many fields. Where it only starts a line, type it", code=ErrorCode.BAD_REQUEST,
+        )
 
 
 class _Process(Protocol):

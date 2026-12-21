@@ -179,15 +179,58 @@ def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None,
         raise MacOSError(exc.args[0], code=ErrorCode.ELEMENT_UNKNOWN) from None
 
 
+def still(
+    mac: MacOS, app: str | int, state_id: int, window_id: object, start: AppState, element: object,
+) -> object:
+    """The control a batch's step names, on that step's turn: by the rule for
+    any id, or as the very ``element`` it named when the batch began. A keypad's
+    display changes with each key, which leaves its other keys what they were."""
+    now = mac.state(app, window_id=window_id)
+    try:
+        return now[state_id]
+    except (KeyError, MacOSError) as exc:
+        match = now.stands(state_id, start) if state_id in now else None
+        if match is not None and mac._element(match) == element:
+            return match
+        if isinstance(exc, KeyError):
+            raise MacOSError(exc.args[0], code=ErrorCode.ELEMENT_UNKNOWN) from None
+        raise
+
+
+def labelled(mac: MacOS, app: str | int, values: dict[str, object]) -> object:
+    """The one control whose label, as `mac_state` shows it, is ``title``:
+    apps keep it as a title or as a description, and the text does not say."""
+    label, role, window_id = values.pop("title"), values.pop("role", None), values.pop("window_id", None)
+    end = time.monotonic() + float(values.get("timeout") or 5.0)
+    while True:
+        for name in ("title", "description"):
+            found = mac.ax.query(app=app, role=role, limit=2, **{name: label})
+            if len(found) == 1 and window_id is None:
+                return found[0]
+            if found:
+                # Several, or a window to look in: the wait settles it or says what they are.
+                return mac.ax.wait(app=app, role=role, window_id=window_id, timeout=0.0, **{name: label})
+        if time.monotonic() >= end:
+            return mac.ax.wait(app=app, role=role, window_id=window_id, timeout=0.0, title=label)
+        time.sleep(0.1)
+
+
+def by_label(values: dict[str, object]) -> bool:
+    return "title" in values and not {"element", "text", "identifier", "description"} & values.keys()
+
+
 def targeted(mac: MacOS, app: str | int, values: dict[str, object], states: dict) -> None:
     state_id = values.pop("state_id", None)
     if state_id is not None:
         # The control found is the scope, and names its own window.
         values["element"] = held(mac, app, state_id, values.pop("window_id", None), states)
+    elif by_label(values):
+        values["element"] = labelled(mac, app, values)
 
 
 def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
     calls = []
+    states: dict = {}
     for index, step in enumerate(values["steps"]):
         op = step.get("op") if isinstance(step, dict) else None
         if op not in STEP_OPS:
@@ -203,7 +246,13 @@ def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, ob
         args = arguments({key: value for key, value in step.items() if key not in ("op", "expect")}, BY_VERB[op].arguments if op in BY_VERB else set())
         state_id = args.pop("state_id", None)
         if state_id is not None:
-            args["element"] = partial(held, mac, app, state_id, args.pop("window_id", None))
+            window_id = args.pop("window_id", None)
+            match = held(mac, app, state_id, window_id, states)
+            args["element"] = partial(still, mac, app, state_id, window_id, states[window_id], mac._element(match))
+        elif by_label(args):
+            args["element"] = partial(labelled, mac, app, args.copy())
+            for name in ("title", "role", "window_id"):
+                args.pop(name, None)
         if expect is not None:
             args["postcondition"] = postcondition(expect)
         calls.append({"op": "menu_search" if op == "menu" else op, **args})
@@ -735,6 +784,10 @@ def interrupt(_signal: int, _frame: object) -> None:
     raise KeyboardInterrupt
 
 
+def _next(exc: MacOSError) -> str:
+    return ". mac_launch starts an app that is not running" if exc.code == ErrorCode.APP_NOT_FOUND.value else ""
+
+
 def answer(session: Session, line: str) -> dict[str, object]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
@@ -743,7 +796,7 @@ def answer(session: Session, line: str) -> dict[str, object]:
         receipt = exc.receipt.to_json() if isinstance(exc, OperationError) else None
         reply = {
             "ok": False, "error": exc.to_json(), "receipt": receipt,
-            "text": "\n".join(part for part in (str(exc), exc.changes) if part),
+            "text": "\n".join(part for part in (str(exc) + _next(exc), exc.changes) if part),
         }
     except Exception as exc:  # noqa: BLE001 - the process outlives any one call's failure
         message = f"{type(exc).__name__}: {exc}"

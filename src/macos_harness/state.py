@@ -61,6 +61,9 @@ DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
 _RESTLESS = frozenset({"AXScrollBar", "AXValueIndicator", "AXProgressIndicator", "AXBusyIndicator"})
 # The mark of a control that names alone lead to.
 _NAMED_ALONE = "!"
+# What a mark starts with when no holder on the way to its control has its
+# like beside it, and none is a row of data: nothing there can trade places.
+_ONLY_PLACE = "~"
 # Shown with their value; their arrows and pages are left out (`mac.scroll`).
 _LEAF_ROLES = frozenset({"AXScrollBar"})
 # A query match's subtree is shown with it when it is at most this many lines.
@@ -187,6 +190,18 @@ class AppState:
                 details={"id": element_id, "was": was, "now": now},
             )
         return match
+
+    def stands(self, element_id: int, earlier: AppState) -> Node | None:
+        """The match for ``element_id`` when its line reads as in ``earlier``
+        and its place is one no other control can take, though something else
+        around it changed. Whether it is still the same element is for the
+        caller, who held on to it, to say."""
+        marks = self.marks.get(element_id, ""), earlier.marks.get(element_id, "")
+        if all(mark.startswith(_ONLY_PLACE) for mark in marks) and (
+            self._lines[element_id].strip() == earlier.lines[element_id].strip()
+        ):
+            return self._matches[element_id]
+        return None
 
     def _same(self, element_id: int, here: str, there: str, marks: Mapping[int, str]) -> bool:
         """Whether ``element_id`` names one control in this read, as line
@@ -511,7 +526,7 @@ class _Contents:
             if not bare and role not in _RESTLESS and role != "AXWindow":
                 total.update(f"{depth} {_line_text(node, 0)}\n".encode("utf-8", "replace"))
             at += 1
-        return total.hexdigest()
+        return ("" if frames is None else _ONLY_PLACE) + total.hexdigest()
 
     def _after(self, holder: int) -> int:
         """Where the walk leaves ``holder``."""

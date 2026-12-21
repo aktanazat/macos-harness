@@ -26,7 +26,7 @@ import Quartz
 import macos_harness
 from macos_harness import capture, client, worker
 from macos_harness.errors import MacOSError
-from macos_harness.state import AppState, Read
+from macos_harness.state import AppState, Read, build_lines
 
 
 @dataclass
@@ -374,6 +374,62 @@ def test_only_prompts_that_agents_raised_or_hid_are_told_to_agents(
     (folder / "popups.json").write_text(json.dumps({"companion_pid": os.getpid(), "popups": [his, hidden, raised]}))
     told = "\n".join(worker.prompts())
     assert ("chase.com" in told, "window_id 10" in told, "window_id 11" in told) == (False, True, True)
+
+
+class _Keypad:
+    """An app read as `worker` reads one: a display, and buttons that are the
+    same objects until ``rebuilt``, in one unnamed group or in rows of a table."""
+
+    def __init__(self, *, rows: bool = False) -> None:
+        self.shown, self.rows, self.elements = "0", rows, {name: object() for name in ("7", "8")}
+        self.ids: dict[str, int] = {}
+        self.seen: dict[int, str] = {}
+        self.known: dict[int, str] = {}
+
+    def nodes(self) -> list[dict[str, object]]:
+        holder = [{"depth": 1, "role": "AXRow" if self.rows else "AXGroup"}]
+        return [{"depth": 0, "role": "AXWindow", "title": "Keypad"}, *holder,
+                {"depth": 2, "role": "AXStaticText", "description": "Display", "value": self.shown},
+                *({"depth": 2, "role": "AXButton", "title": name} for name in self.elements)]
+
+    def state(self, app: str, window_id: int | None = None) -> AppState:
+        lines, _outside, _next, _slots = build_lines(self.nodes(), self.ids, len(self.ids) + 1, None, {}, "1")
+        read, marks = {line.id: line.text for line in lines}, {line.id: line.mark for line in lines}
+        return AppState("", {line.id: line.node for line in lines}, complete=True, lines=read, seen=self.seen,
+                        shows=(), on_show=None, owner=lambda _id: None, latest=lambda: Read(read, marks, True),
+                        marks=marks, known=self.known)
+
+    def look(self) -> int:
+        """Print the window; the id of its 7."""
+        now = self.state("")
+        self.seen, self.known = dict(now.lines), dict(now.marks)
+        return next(number for number, line in now.lines.items() if '"7"' in line)
+
+    def _element(self, match: dict[str, object]) -> object:
+        return self.elements[match["title"]]
+
+
+@pytest.mark.parametrize(("rows", "rebuilt", "found"), [
+    pytest.param(False, False, True, id="the display changed"),
+    pytest.param(False, True, False, id="another button took its place"),
+    pytest.param(True, False, False, id="its table row changed"),
+])
+def test_a_batchs_id_holds_through_its_own_changes_only_for_the_same_control(
+    rows: bool, rebuilt: bool, found: bool
+) -> None:
+    """Every keypad batch stopped at its second key: the display had changed."""
+    app = _Keypad(rows=rows)
+    seven = app.look()
+    start = app.state("")
+    held = app._element(start[seven])
+    app.shown = "7"
+    if rebuilt:
+        app.elements["7"] = object()
+    if found:
+        assert worker.still(app, "Keypad", seven, None, start, held)["title"] == "7"
+    else:
+        with pytest.raises(MacOSError, match="since your last look"):
+            worker.still(app, "Keypad", seven, None, start, held)
 
 
 def _children(pid: int) -> list[str]:

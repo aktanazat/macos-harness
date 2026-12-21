@@ -17,7 +17,7 @@ Schema = dict[str, JSONValue]
 _SELECTORS: Schema = {
     "text": {"type": "string", "description": "Any words of its label, as mac_state shows it."},
     "role": {"type": "string", "description": "Accessibility role, such as AXButton."},
-    "title": {"type": "string", "description": "Exact AXTitle; a label mac_state shows may be a description instead, so prefer text."},
+    "title": {"type": "string", "description": "Its whole label, as mac_state shows it."},
     "identifier": {"type": "string", "description": "Accessibility identifier."},
     "description": {"type": "string", "description": "Exact accessibility description."},
 }

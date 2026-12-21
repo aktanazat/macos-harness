@@ -5,36 +5,27 @@ description: "Drive native/Electron macOS apps, dialogs, menus, file prompts, cr
 
 # macOS Harness
 
-Typed tools first: `mac_*` in OMP and any MCP client, `macos-harness call TOOL APP '{"text":"Save"}'` in another shell. Every action's reply says what changed, with a picture when only pixels did, so look again only when that does not answer you. `after:"see"` returns a picture, `expect` checks the result, `mac_wait` replaces any sleep, `mac_steps` sends known steps in one call, `mac_route` replays a saved flow: `list` first. Python is for what they lack. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
-
-In Python, one synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE`, `run flow.py`; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
+Use the typed tools: the syntax below is all of it, so skip `--help`. Each action's reply says what changed (a picture when only pixels did), so look again only if that does not answer you. Never sleep.
 
 ```bash
-macos-harness <<'PY'
-print(mac.see("Finder"))
-PY
+mac_launch App                        # start it in the background, before anything else
+mac_state App                         # its window as text; lines start with an id
+mac_press App --state-id 12           # or --title "Whole label", or --text words
+mac_set App "new text" --state-id 7   # a field; true/false a checkbox; a number a slider
+mac_type App "text"; mac_key App cmd+s --repeat 1; mac_menu App "File > Export"
+mac_steps App -j '{"steps":[{"op":"press","state_id":12},{"op":"key","key":"return"},{"op":"type","text":"hi"}]}'
+mac_wait App -j '{"for":{"state":"present","text":"Done"},"timeout":60}'
+mac_see App; mac_windows App; mac_open_files App -j '{"files":["/abs/path"]}'
+mac_scroll App -j '{"delta_y":-600}'; mac_route App list; mac_route App run --name saved-flow
 ```
 
-`tool.read` the PNG. Bundle reversible steps; stop for unclear identity, an irreversible action, or unexpected state.
+Send every step you already know as one `mac_steps`, with ids from one `mac_state`. Every action takes `--after see|none` and `expect`. Other shells: `macos-harness call press App '{"text":"Save"}'`. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
 
-## Verbs
-
-- `mac.state(app)`: window as text, then only changes; `state[id]` is a match.
-- `mac.see(app)`: capture a window; clicks map through the latest or `screenshot=<png>`.
-- `mac.key("cmd+k", app=)`, `mac.type(text, app=)`, `mac.click(x, y, app=)` or `element=match`.
-- `mac.ax.query/wait/press(text, role=, app=)`: keep matches, not indexes.
-- `mac.script(source)`: AppleScript with the harness's Accessibility.
-- `mac.windows(all_layers=True)` lists menus and panels for `window_id=`; `see(display=0)` or `region=` replaces `screencapture`.
-- `mac.launch(app)` opens unfocused, on the Agents display where there is one, as the agents' app. Never `sleep`: `mac.wait_change(app)`.
+Python only for what these lack (`macos-harness skill signatures`): `macos-harness -c 'print(mac.windows(all_layers=True))'`, `run flow.py`, or a heredoc; `mac` is preloaded.
 
 ## Receipts
 
-Changes go through `mac.do.press/set/fill/type/menu/...`; `mac.menu_search(text, app=)` finds any menu item. Each returns a `Receipt` or raises `OperationError` (`exc.receipt`). `postcondition=` proves the effect; `once=` guards an action you cannot repeat.
-
-```python
-mac.do.menu("Product > Archive", app="Xcode")
-mac.ax.wait("Distribute App", role="button", app="Xcode", timeout=600)
-```
+In Python, changes go through `mac.do.*`. `postcondition=` proves the effect; `once=` guards an action you cannot repeat.
 
 ## Focus
 
