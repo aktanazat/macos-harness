@@ -129,11 +129,14 @@ def postcondition(expect: dict[str, object], timeout: object = None):
 
 
 def condition(mac: MacOS, expect: object, what: str, timeout: object = None) -> object:
-    """A route's condition: a role and one exact label, its numbers free to
-    change with ``loose``, or the label inside a named control with ``within``."""
+    """A route's condition: a role and one label, exact, or with its numbers
+    free to change (``loose``), a part of it (``contains``), or inside a named
+    control (``within``)."""
     if not isinstance(expect, dict):
         raise MacOSError(f"{what} is required", code=ErrorCode.BAD_REQUEST)
-    values = arguments(expect, {"state", "role", *NAMES, "loose", "within", "value", "attribute"})
+    values = arguments(expect, {
+        "state", "role", *NAMES, "placeholder", "loose", "contains", "within", "value", "attribute",
+    })
     state = values.pop("state", None)
     if timeout is not None:
         values["timeout"] = timeout

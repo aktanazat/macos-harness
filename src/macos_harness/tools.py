@@ -30,6 +30,8 @@ _CONDITION: Schema = {
         "value": {"type": ["string", "number", "boolean"], "description": "Required for equals."},
         "attribute": {"type": "string", "description": "Attribute equals compares; default AXValue."},
         "loose": {"type": "boolean", "description": "Routes only: numbers and dates in the label may change."},
+        "contains": {"type": "boolean", "description": "Routes only: the label is a part of a longer one."},
+        "placeholder": {"type": "string", "description": "Routes only: a field's placeholder text."},
         "within": {"type": "object", "description": "Routes only: role and label of a control it lies inside."},
     },
     "required": ["state"],
