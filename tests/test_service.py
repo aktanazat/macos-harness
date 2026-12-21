@@ -158,6 +158,20 @@ def test_new_code_on_disk_waits_for_running_calls_and_refuses_late_ones_unrun(ho
     assert running.process.wait(timeout=30) == 0
 
 
+def test_a_call_running_when_the_service_is_told_to_stop_still_gets_its_reply(home: Path, tmp_path: Path) -> None:
+    late = tmp_path / "late"
+    running = _start(home, dict(os.environ))
+    with client.connect() as line:
+        _wait_file(line, late, "one")
+        running.wait_for(lambda: bool(running.status()["workers"]), "worker")
+        running.process.send_signal(signal.SIGTERM)
+        running.wait_for(lambda: not (home / "service.sock").exists(), "closed socket")
+        time.sleep(1)
+        late.touch()
+        assert line.receive()[0]["ok"] is True
+    assert running.process.wait(timeout=30) == 0
+
+
 def test_a_second_service_leaves_the_first_one_answering(service: Running) -> None:
     second = subprocess.run(
         [sys.executable, "-m", "macos_harness.cli", "serve"], env=service.env, capture_output=True, timeout=30,
@@ -191,6 +205,13 @@ def test_an_mcp_client_lists_and_calls_the_tools(service: Running, tmp_path: Pat
     assert {"mac_state", "mac_press", "mac_launch", "mac_scroll"} <= {t["name"] for t in tools["result"]["tools"]}
     assert result["result"]["isError"] is False
     assert str(there) in result["result"]["content"][0]["text"]
+
+
+def test_a_picture_from_before_an_input_goes_to_that_agents_next_wait_once(service: Running) -> None:
+    client.hold("one", 7, {"taken": 1.5}, b"pixels")
+    assert client.held("two", 7) is None
+    assert client.held("one", 7) == ({"taken": 1.5}, b"pixels")
+    assert client.held("one", 7) is None
 
 
 def test_a_tool_error_reaches_the_shell_as_text_and_a_failing_exit(service: Running) -> None:

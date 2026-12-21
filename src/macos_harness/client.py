@@ -192,3 +192,29 @@ def capture(request: dict[str, object]) -> tuple[dict[str, object], bytes] | Non
             return None
         raise MacOSError(error["message"], code=error.get("code", ErrorCode.AX_ERROR), details=error.get("details"))
     return reply, pixels
+
+
+def hold(agent_id: str, window_id: int, picture: dict[str, object], pixels: bytes) -> None:
+    """Keep the picture of a window an agent is about to change."""
+    _tell({"op": "hold", "agent_id": agent_id, "window_id": window_id, "picture": picture}, pixels)
+
+
+def held(agent_id: str, window_id: int) -> tuple[dict[str, object], bytes] | None:
+    """Take back the picture `hold` kept, once."""
+    answer = _tell({"op": "held", "agent_id": agent_id, "window_id": window_id})
+    if answer is None or answer[0].get("picture") is None:
+        return None
+    return answer[0]["picture"], answer[1]
+
+
+def _tell(message: dict[str, object], pixels: bytes = b"") -> tuple[dict[str, object], bytes] | None:
+    """The service's answer, or None without one."""
+    connection = connect()
+    if connection is None:
+        return None
+    with connection:
+        try:
+            answer = connection.ask(message, pixels)
+        except ConnectionError:
+            return None
+    return answer if answer[0].get("ok") is True else None

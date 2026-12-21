@@ -488,6 +488,12 @@ def from_wire(fields: Mapping[str, Any], rows: bytes) -> WindowCapture:
     )
 
 
+def leaves_windows_out() -> bool:
+    """Whether a screen picture taken now can leave the pointer's window out:
+    ``screencapture``, the last resort, cannot."""
+    return _owns_capture() or client.status()["status"] == "active"
+
+
 def _from_service(request: dict[str, Any]) -> WindowCapture | None:
     """The picture as the shared service renders it, or None without one."""
     answer = client.capture(request)

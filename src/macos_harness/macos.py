@@ -31,7 +31,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, Self, TypeVar
 
-from . import activity
+from . import activity, client
 from ._input_lock import app_input
 from ._paths import config_dir, user_temp_dir
 from ._pool import pooled_methods
@@ -159,6 +159,35 @@ class BeforeInputStore(Protocol):
     def load(self, agent_id: str | None, window_id: int) -> _Picture | None: ...
 
     def save(self, agent_id: str | None, window_id: int, picture: _Picture) -> None: ...
+
+
+class ServicePictures:
+    """The pictures kept by the shared service, for a named agent: one that
+    acts in one process and waits in the next still measures from before its
+    input. A picture is given back once, since a wait moves its baseline on;
+    without a service it keeps nothing."""
+
+    def load(self, agent_id: str | None, window_id: int) -> _Picture | None:
+        from .capture import from_wire
+
+        held = None if agent_id is None else client.held(agent_id, window_id)
+        if held is None:
+            return None
+        about, pixels = held
+        return _Picture(
+            window_id, from_wire(about["capture"], pixels), about["taken"], about["owner"],
+            about["first_of"], acted=True,
+        )
+
+    def save(self, agent_id: str | None, window_id: int, picture: _Picture) -> None:
+        from .capture import to_wire
+
+        if agent_id is None:
+            return
+        fields, pixels = to_wire(picture.capture)
+        client.hold(agent_id, window_id, {
+            "capture": fields, "taken": picture.taken, "owner": picture.owner, "first_of": picture.first_of,
+        }, pixels)
 
 
 # What a wait that measures from when it begins says about why.
@@ -6527,10 +6556,10 @@ class MacOS:
         not own capture, cannot leave a window out as ScreenCaptureKit
         does, so the pointer's helper closes for it and the pointer shows
         again after."""
-        from .capture import _owns_capture, capture_screen
+        from .capture import capture_screen, leaves_windows_out
 
         shown_at = None
-        if self._overlay.running and not _owns_capture():
+        if self._overlay.running and not leaves_windows_out():
             shown_at = self._pointer_position if self._overlay.visible else None
             self._overlay.close()
         try:
@@ -6742,8 +6771,11 @@ class MacOS:
                 window_id = int(self._indexed_window(windows, window_index)["window_id"])
             pid = int(info["pid"])
             picture = self._held_picture(window_id)
-            if picture is None and self.before_input_store is not None:
-                picture = self.before_input_store.load(self._overlay.agent_id, window_id)
+            if self.before_input_store is not None:
+                # Taken even when this instance holds its own: a later wait
+                # elsewhere must not measure from before the change this one sees.
+                kept = self.before_input_store.load(self._overlay.agent_id, window_id)
+                picture = picture or kept
             fresh = picture is not None and picture.checked
             unpictured = fresh or (picture is None and pid in self._unpictured)
             framed = picture is not None and picture is self._last_capture

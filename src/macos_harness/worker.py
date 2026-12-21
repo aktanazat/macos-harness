@@ -28,7 +28,7 @@ from typing import Protocol
 
 from ._ax_changes import AppChanges
 from .errors import ErrorCode, MacOSError
-from .macos import MacOS
+from .macos import MacOS, ServicePictures
 from .receipts import (
     OperationError,
     Postcondition,
@@ -181,12 +181,12 @@ def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None,
 
 
 def targeted(mac: MacOS, app: str | int, verb: str, values: dict[str, object], states: dict) -> None:
-    window_id = values.pop("window_id", None) if verb == "press" else values.get("window_id")
     state_id = values.pop("state_id", None)
     if state_id is not None:
-        values["element"] = held(mac, app, state_id, window_id, states)
-    elif verb == "press" and window_id is not None:
-        raise MacOSError("window_id goes with a state_id from that window", code=ErrorCode.BAD_REQUEST)
+        values["element"] = held(mac, app, state_id, values.get("window_id"), states)
+        if verb in ("press", "set"):
+            # The control found is the scope already.
+            values.pop("window_id", None)
 
 
 def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
@@ -370,6 +370,7 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
     mac = session.macs.get(agent_id)
     if mac is None:
         mac = session.macs[agent_id] = MacOS(agent_id=agent_id)
+        mac.before_input_store = ServicePictures()
     if verb == "route":
         return shown_route(route(session, mac, agent_id, app, values))
     sends = tool.acts or verb in ("steps", "script", "shortcut")
@@ -411,9 +412,6 @@ def act(
     do = getattr(mac.do, VERBS.get(verb, verb), None)
     if verb == "set":
         do = {bool: mac.do.toggle, str: mac.do.fill}.get(type(values["value"]), mac.do.set)
-        element = values.pop("element", None)
-        if element is not None:
-            values.update(named(mac, app, element))
         value = values.pop("value")
         if expect is not None:
             values["postcondition"] = postcondition(expect)

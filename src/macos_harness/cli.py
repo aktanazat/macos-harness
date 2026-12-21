@@ -23,10 +23,11 @@ def _namespace(
     import subprocess
 
     from .browser import BrowserHarness
-    from .macos import MacOS
+    from .macos import MacOS, ServicePictures
     from .receipts import equals, gone, present
 
     with MacOS(agent_id=agent_id) as mac:
+        mac.before_input_store = ServicePictures()
         yield {
             "__name__": "__macos_harness__",
             "args": dict(program_args or {}),

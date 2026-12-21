@@ -194,7 +194,7 @@ class Service:
                 )
                 return {"ok": True}, b""
             case "held":
-                found = self.pictures.get((str(request["agent_id"]), int(request["window_id"])))
+                found = self.pictures.pop((str(request["agent_id"]), int(request["window_id"])), None)
                 return ({"ok": True, "picture": None}, b"") if found is None else (
                     {"ok": True, "picture": found[0]}, found[1]
                 )
