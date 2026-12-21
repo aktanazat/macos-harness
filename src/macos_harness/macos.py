@@ -8096,6 +8096,12 @@ class MacOS:
         point = self._screen_point(x, y, coordinate_space, pid=pid)
         return pid, point, self._pictured_window(window_id, coordinate_space)
 
+    def _own_window(self, element: ElementRef) -> int | None:
+        """The window ``element`` lies in, where its click goes: one in a
+        panel or popover must not reach the document window behind it. None
+        for a line of text, which names no control."""
+        return None if names_text_line(element) else self._element_window_id(self._element(element))
+
     def _aimed_window(
         self, pid: int, point: tuple[float, float] | None, element: ElementRef | None, window_id: int | None
     ) -> tuple[tuple[float, float], _TargetWindow]:
@@ -8104,6 +8110,7 @@ class MacOS:
         holds still, refused where another element covers it."""
         if element is not None:
             point = self._element_point(element, pid)
+            window_id = window_id or self._own_window(element)
         assert point is not None
         window = self._target_window(pid, point, window_id)
         if element is not None:

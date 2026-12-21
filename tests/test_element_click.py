@@ -93,6 +93,10 @@ class _Sona(MacOS):
             },
         )
 
+    def _window_description(self, window_id: int) -> dict[str, object] | None:
+        listed = self._server_windows(on_screen_only=False)
+        return next((window for window in listed if window["kCGWindowNumber"] == window_id), None)
+
     def ax_search(self, **query: object) -> SearchMatches:
         found = [
             {
@@ -507,7 +511,9 @@ class _CoveredInNoWindow(_Covered):
     """`_Covered` whose window numbers are read as macOS reads them, so an
     element that lies in no window names none."""
 
-    _ax_window_id = staticmethod(MacOS._ax_window_id)
+    @staticmethod
+    def _ax_window_id(window: object) -> int | None:
+        return window if isinstance(window, int) else MacOS._ax_window_id(window)
 
 
 @pytest.mark.parametrize(
@@ -559,3 +565,25 @@ def test_hover_on_a_covered_element_moves_nothing() -> None:
         mac.hover(element=_EARLIER, app="Sona")
 
     assert (refused.value.code, mac.moved) == (ErrorCode.UNSUPPORTED_OP, [])
+
+
+class _Panel(_Covered):
+    """Sona's row in a floating panel over its one ordinary window."""
+
+    def __init__(self) -> None:
+        super().__init__(lambda row, window: row)
+        self.row.window = 77
+
+    def _server_windows(self, *, on_screen_only: bool) -> tuple[dict[str, object], ...]:
+        window = super()._server_windows(on_screen_only=on_screen_only)[0]
+        return ({**window, "kCGWindowNumber": 77, "kCGWindowLayer": 3}, window)
+
+
+@pytest.mark.parametrize("click", [
+    pytest.param(lambda mac, row: mac.click(element=row, app="Sona"), id="click"),
+    pytest.param(lambda mac, row: mac.do.click(element=row, app="Sona"), id="do-click"),
+])
+def test_a_click_on_a_control_in_a_floating_panel_goes_to_the_panel(click: Callable[[MacOS, int], object]) -> None:
+    mac = _Panel()
+    click(mac, mac.row_index)
+    assert [window for _pid, _point, window in mac.posted] == [77]

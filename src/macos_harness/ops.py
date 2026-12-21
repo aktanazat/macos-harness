@@ -1494,6 +1494,7 @@ class _Host(Protocol):
     def _reveal(
         self, node: int, area: int | None, pid: int, deadline: _Deadline
     ) -> dict[str, JSONValue] | None: ...
+    def _own_window(self, element: int | Mapping[str, JSONValue]) -> int | None: ...
     def _use_screenshot(self, screenshot: str | Path | None) -> None: ...
     def _screen_point(
         self,
@@ -3144,6 +3145,7 @@ class Operations:
                 aimed_window = host._pictured_window(window_id, coordinate_space)
             else:
                 screen = host._element_point(element, pid, within=deadline.remaining())
+                aimed_window = window_id or host._own_window(element)
             window = host._target_window(pid, screen, aimed_window)
             if element is not None:
                 host._require_uncovered(element, pid, screen, window.window_id)
