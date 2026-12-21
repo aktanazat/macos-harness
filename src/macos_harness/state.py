@@ -13,9 +13,10 @@ changes in place in the window, as Calculator's "All Clear" turning
 named agent's next look returns the lines that changed since, or the
 whole window when that is shorter. An id is handed out only for the
 control the agent last saw under it: one whose role or label changed
-since, an unlabeled one whose line changed at all, or one no read of its
-window showed, is refused until the agent reads again; a labeled control
-whose value, selection or enabled flag alone changed is not.
+since, one whose line changed at all while it has no label or shares it
+with another control, or one no read of its window showed, is refused
+until the agent reads again; the window's only control of its role and
+label is not refused for a new value, selection or enabled flag.
 """
 
 from __future__ import annotations
@@ -137,7 +138,7 @@ class AppState:
             ) from None
         latest, whole = self._latest()
         mine, newest = self._lines[element_id].strip(), latest.get(element_id, "").strip()
-        if (newest or whole) and not _same_control(mine, newest):
+        if (newest or whole) and not _same_control(mine, newest, self._lines, latest):
             raise MacOSError(
                 f"[{element_id}] changed since this state was read: it was {mine}, now {newest or 'gone'}. "
                 "Read and print mac.state again, then pick again.",
@@ -149,7 +150,7 @@ class AppState:
         # An id of an unlabeled control is its place among its siblings, so
         # a row inserted above it hands its id to another control.
         was, now = self._seen.get(element_id, "").strip(), self._lines[element_id].strip()
-        if not _same_control(was, now):
+        if not _same_control(was, now, self._seen, self._lines):
             change = f"changed since your last look: it was {was}, now {now}" if was else (
                 f"is in no look you read at this window; it is now {now}"
             )
@@ -164,21 +165,28 @@ class AppState:
         return element_id in self._matches
 
 
-# A line's id, role and label: `_line_text`'s first three parts, the label
-# quoted as `_quote` writes it.
-_NAMED = re.compile(r'\[\d+\] \S+ "(?:[^"\\]|\\.)*"')
+# A line's role and label, after its id: `_line_text`'s second and third
+# parts, the label quoted as `_quote` writes it.
+_NAMED = re.compile(r'\s*\[\d+\] (\S+ "(?:[^"\\]|\\.)*")')
 
 
-def _same_control(was: str, now: str) -> bool:
-    """Whether two lines for one id name the same control: the same line,
-    or a labeled control's with the same role and label, whose value,
-    selection or enabled flag alone changed. An unlabeled control's id is
-    its place among its siblings, so any change to its line may be another
-    row that took that place."""
+def _same_control(was: str, now: str, before: Mapping[int, str], after: Mapping[int, str]) -> bool:
+    """Whether two lines for one id, among the window's lines at each read,
+    name the same control: the same line, or a labeled control's whose value,
+    selection or enabled flag alone changed, while no other line of either
+    read has its role and label. A "Done" in every row of a table goes by
+    its row's place, so a row inserted above hands its id to another "Done"."""
     if was == now:
         return True
     named, still = _NAMED.match(was), _NAMED.match(now)
-    return named is not None and still is not None and named[0] == still[0]
+    return (
+        named is not None and still is not None and named[1] == still[1]
+        and all(_bearers(named[1], lines) == 1 for lines in (before, after))
+    )
+
+
+def _bearers(name: str, lines: Mapping[int, str]) -> int:
+    return sum(found[1] == name for line in lines.values() if (found := _NAMED.match(line)) is not None)
 
 
 class Reads:

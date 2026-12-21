@@ -499,3 +499,42 @@ def test_ids_continue_after_those_an_older_harness_handed_out(tmp_path) -> None:
     look = _look(tmp_path, _toolbar("Archive"))
 
     assert min(element_id for element_id, _ in look) == 40
+
+
+def _tasks(*tasks: tuple[str, int]) -> list[dict[str, object]]:
+    nodes: list[dict[str, object]] = [
+        {"depth": 0, "role": "AXWindow", "title": "Tasks"}, {"depth": 1, "role": "AXTable", "title": "Today"},
+    ]
+    for name, done in tasks:
+        nodes += [
+            {"depth": 2, "role": "AXRow"},
+            {"depth": 3, "role": "AXCheckBox", "title": "Done", "value": done},
+            {"depth": 3, "role": "AXStaticText", "value": name},
+        ]
+    return nodes
+
+
+def _box(tasks: list[dict[str, object]], ids: dict[str, int], seen: dict[int, str]) -> tuple[AppState, int, dict[int, str]]:
+    lines, _outside, _next_id, _slots = build_lines(tasks, ids, len(ids) + 1, None, {}, "1")
+    read = {line.id: line.text for line in lines}
+    box = next(line.id for line in lines if line.node["role"] == "AXCheckBox")
+    state = AppState(
+        "", {line.id: line.node for line in lines}, complete=True, lines=read, seen=seen, shows=(),
+        on_show=None, owner=lambda _id: None, latest=lambda: (read, True),
+    )
+    return state, box, read
+
+
+def test_an_id_in_a_table_row_is_refused_once_a_row_above_it_moves_it_onto_another_tasks_box() -> None:
+    ids: dict[str, int] = {}
+    _state, box, seen = _box(_tasks(("Pay rent", 0)), ids, {})
+    after, _same, _read = _box(_tasks(("Delete account", 1), ("Pay rent", 0)), ids, seen)
+    with pytest.raises(MacOSError, match="changed since your last look"):
+        after[box]
+
+
+def test_the_only_control_of_its_label_keeps_its_id_when_its_value_changes() -> None:
+    ids: dict[str, int] = {}
+    _state, box, seen = _box(_tasks(("Pay rent", 0)), ids, {})
+    after, _same, _read = _box(_tasks(("Pay rent", 1)), ids, seen)
+    assert after[box]["value"] == 1
