@@ -1360,7 +1360,12 @@ class _Recorder:
         its role inside ``within``, which the route saves with how many
         there are now."""
         if index is None:
-            return _locator(role, title, identifier, description, loose=loose, within=within)
+            named = _locator(role, title, identifier, description, loose=loose, within=within)
+            if loose:
+                tree = self._routes._tree(self._identity.pid, enhance=True)
+                if any(tree.in_data(at) for at in tree.find(named, self._routes._role_of)):
+                    raise _invalid("target.loose", "frees the numbers in a row's label, which say which row it is")
+            return named
         _text(role, "target.role")
         scope = _within(within)
         if scope is None or loose or (title, identifier, description) != (None, None, None):

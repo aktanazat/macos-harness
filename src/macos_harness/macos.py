@@ -3163,7 +3163,8 @@ class MacOS:
             "\n".join([header, *body, *notes]), matches, complete=complete, lines=read,
             seen=seen, shows=shows, on_show=remember, owner=owner,
             latest=self._state_reads.latest((pid, window_key), read, complete=complete), window_id=number,
-            steady={line.id for line in lines if line.steady}, whole=previous is not None,
+            steady={line.id for line in lines if line.steady},
+            looked=None if previous is None else {element_id: text for element_id, text, _ in previous},
         )
 
     def _state_window(self, pid: int, window_id: int | None) -> object:

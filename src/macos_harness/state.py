@@ -80,12 +80,13 @@ class AppState:
     this one, and ``latest`` reads the window's newest read in this process,
     which may have found an id's line changed since this one. ``window_id``
     is the window's id, None where Accessibility gives it none. ``steady``
-    are the ids that names alone lead to (`Line.steady`), and ``whole`` says
-    that ``seen`` lists all of the window's last look."""
+    are the ids that names alone lead to (`Line.steady`), and ``looked`` is
+    each line of the window's last whole look, scrolled out of view or not,
+    None when there was none."""
 
     __slots__ = (
-        "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_steady", "_text",
-        "_whole", "complete", "window_id",
+        "_latest", "_lines", "_looked", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_steady",
+        "_text", "complete", "window_id",
     )
 
     def __init__(
@@ -102,10 +103,10 @@ class AppState:
         latest: Callable[[], tuple[Mapping[int, str], bool]],
         window_id: int | None = None,
         steady: Container[int] = (),
-        whole: bool = False,
+        looked: Mapping[int, str] | None = None,
     ) -> None:
         self._steady = steady
-        self._whole = whole
+        self._looked = looked
         self._text = text
         self.complete = complete
         self.window_id = window_id
@@ -161,7 +162,7 @@ class AppState:
         # An id of an unlabeled control is its place among its siblings, so
         # a row inserted above it hands its id to another control.
         was, now = self._seen.get(element_id, "").strip(), self._lines[element_id].strip()
-        if not self._same(element_id, was, now, self._seen if self._whole else None):
+        if not self._same(element_id, was, now, self._looked):
             change = f"changed since your last look: it was {was}, now {now}" if was else (
                 f"is in no look you read at this window; it is now {now}"
             )
@@ -174,19 +175,21 @@ class AppState:
 
     def _same(self, element_id: int, one: str, other: str, lines: Mapping[int, str] | None) -> bool:
         """Whether ``element_id`` named the same control in this read as in
-        another, whose ``lines`` are None when it did not list them all: its
-        line is the same, or only its value, selection or enabled flag
-        changed while names alone lead to it and neither read has another of
-        its role and label. Everything else goes by a place that a row
-        inserted, removed or replaced hands to another control."""
-        if one == other:
-            return True
+        another, whose ``lines`` are None when it did not list them all. An
+        id goes by a place among siblings, which a control inserted, removed
+        or replaced hands to another. So its line must be the same, with as
+        many of its role and label now as then; or only its value, selection
+        or enabled flag changed, while names alone lead to it and it is the
+        only one of its role and label in both reads."""
         named, still = _NAMED.match(one), _NAMED.match(other)
-        return (
-            element_id in self._steady and self.complete and lines is not None
-            and named is not None and still is not None and named[1] == still[1]
-            and _bearers(named[1], self._lines) == 1 == _bearers(named[1], lines)
-        )
+        if named is None or still is None or named[1] != still[1]:
+            return one == other
+        if lines is None:
+            return one == other
+        there, here = _bearers(named[1], lines), _bearers(named[1], self._lines)
+        if one == other:
+            return there == here
+        return element_id in self._steady and self.complete and there == here == 1
 
     def __contains__(self, element_id: object) -> bool:
         return element_id in self._matches
