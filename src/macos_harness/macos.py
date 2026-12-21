@@ -5805,11 +5805,12 @@ class MacOS:
         return found[0]
 
     @staticmethod
-    def _ax_window_id(window: object) -> int | None:
-        """The window server's number for AX ``window``, None when it
-        cannot be read."""
+    def _ax_window_id(window: object | None) -> int | None:
+        """The window server's number for AX ``window``, None when there is
+        no window, as for an element that lies in none, or it cannot be
+        read."""
         number = ctypes.c_uint32()
-        if _window_number is None or _window_number(
+        if window is None or _window_number is None or _window_number(
             objc.pyobjc_id(window), ctypes.byref(number)
         ) != _AX_SUCCESS:
             return None

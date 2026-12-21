@@ -501,3 +501,30 @@ def test_a_press_the_app_answered_with_an_error_is_never_clicked(monkeypatch: py
     assert caught.value.details["click"]["app"] == _SONA
     assert caught.value.details["click"]["element"]["title"] == "Settings"
     assert mac.posted == []
+
+
+class _CoveredInNoWindow(_Covered):
+    """`_Covered` whose window numbers are read as macOS reads them, so an
+    element that lies in no window names none."""
+
+    _ax_window_id = staticmethod(MacOS._ax_window_id)
+
+
+@pytest.mark.parametrize(
+    "click",
+    [
+        lambda mac: mac.click(element=_EARLIER, app="Sona"),
+        lambda mac: mac.do.click(element=_EARLIER, app="Sona"),
+    ],
+    ids=["click", "do-click"],
+)
+def test_a_click_covered_by_an_element_in_no_window_posts_nothing(click: Callable[[_Sona], object]) -> None:
+    """An element over the center with no AXWindow, as another app's
+    window over Calculator gave, crashed the click with TypeError."""
+    mac = _CoveredInNoWindow(lambda row, window: _Node(window=None))
+
+    with pytest.raises(MacOSError) as caught:
+        click(mac)
+
+    assert (caught.value.code, mac.posted) == (ErrorCode.UNSUPPORTED_OP, [])
+    assert not isinstance(caught.value, OperationError) or caught.value.receipt.acted is Acted.NO

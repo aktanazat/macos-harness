@@ -363,6 +363,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A click aimed at an element (`click(element=)`, `do.click(element=)`)
+  whose center was covered by an element that lies in no window, such as
+  another app's window over it, crashed with `TypeError: not an
+  Objective-C object`. It is refused as covered, having clicked nothing.
 - `mac.key` and `mac.do.key` press `-` (`cmd+-`, `cmd+shift+-`, `-`),
   shifted characters (`cmd+?` adds Shift), F1 to F20, `minus`, `slash`,
   `forwarddelete`, and names spelled with a hyphen (`page-down`). Each
