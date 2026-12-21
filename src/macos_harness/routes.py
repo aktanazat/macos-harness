@@ -168,6 +168,15 @@ class _Locator:
             raise _invalid("target", "only an exact label is one search")
         return {"role": self.role, self.field: self.value}
 
+    def keywords(self) -> dict[str, object]:
+        """This target as the recorder's verbs take it."""
+        found: dict[str, object] = {"role": self.role, "loose": self.loose, "within": self.within}
+        if self.position is not None:
+            found["index"] = self.position[0]
+        elif self.field is not None:
+            found[self.field] = self.value
+        return found
+
     def to_json(self) -> dict[str, JSONValue]:
         data: dict[str, JSONValue] = {"role": self.role}
         if self.field is not None:

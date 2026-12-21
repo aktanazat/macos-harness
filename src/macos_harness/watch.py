@@ -1083,6 +1083,13 @@ class RouteWatch:
                            path=path, check=check, error=None if error is None else error.to_json())
 
 
+def locate(mac: MacOS, pid: int, element: _Element) -> _Locator | None:
+    """How a route finds ``element`` of ``pid`` again, as a watch would name it."""
+    watcher = _Watcher(pid, _Deadline(None, time.monotonic))
+    watcher._finder = mac
+    return watcher._locate(element)
+
+
 def watch(routes: Routes, name: str, *, app: str, entry: _Check, goal: _Check,
           timeout: float | None) -> RouteWatch:
     ops = routes._host.do

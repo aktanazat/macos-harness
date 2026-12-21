@@ -24,14 +24,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
 
 from ._ax_changes import AppChanges
 from .errors import ErrorCode, MacOSError
 from .macos import MacOS, ServicePictures
 from .receipts import (
     OperationError,
-    Postcondition,
     Receipt,
     equals,
     gone,
@@ -40,7 +38,7 @@ from .receipts import (
 from .state import AppState, Memory
 from .steps import change_text
 from .tools import BY_VERB, SELECTORS
-from .watch import RouteWatch
+from .watch import RouteWatch, locate
 
 # The fields a route finds a control by, in the order mac.state labels it.
 NAMES = ("title", "description", "identifier")
@@ -63,20 +61,11 @@ _BUSY = 1.0
 _SHOWN = re.compile(r"^[~+]?( *\[(\d+)\] .*)$", re.MULTILINE)
 
 
-class Recorder(Protocol):
-    def press(
-        self, *, role: str, postcondition: Postcondition, title: str | None = None,
-        identifier: str | None = None, description: str | None = None,
-    ) -> Receipt: ...
-
-    def key(self, key: str, *, postcondition: Postcondition) -> Receipt: ...
-
-
 @dataclass
 class Recording:
     name: str
-    context: contextlib.AbstractContextManager[Recorder]
-    recorder: Recorder
+    context: contextlib.AbstractContextManager[object]
+    recorder: object
     steps: int = 0
 
     def drop(self, reason: MacOSError) -> None:
@@ -131,22 +120,20 @@ def postcondition(expect: dict[str, object], timeout: object = None):
     raise MacOSError(f"Unknown expectation state: {state!r}", code=ErrorCode.BAD_REQUEST)
 
 
-def exact(expect: object, what: str, timeout: object = None):
+def condition(mac: MacOS, expect: object, what: str, timeout: object = None) -> object:
+    """A route's condition: a role and one exact label, its numbers free to
+    change with ``loose``, or the label inside a named control with ``within``."""
     if not isinstance(expect, dict):
         raise MacOSError(f"{what} is required", code=ErrorCode.BAD_REQUEST)
-    named = [name for name in NAMES if expect.get(name)]
-    if not expect.get("role") or len(named) != 1 or expect.get("text") is not None:
-        raise MacOSError(
-            f"{what} needs role and exactly one of title, description or identifier, "
-            "without text: a route finds a control again by those alone",
-            code=ErrorCode.BAD_REQUEST,
-        )
-    if expect.get("state") == "equals" and type(expect.get("value")) not in (bool, int, float):
-        raise MacOSError(
-            f"{what} can compare only true, false or a number in a route",
-            code=ErrorCode.BAD_REQUEST,
-        )
-    return postcondition(expect, timeout)
+    values = arguments(expect, {"state", "role", *NAMES, "loose", "within", "value", "attribute"})
+    state = values.pop("state", None)
+    if timeout is not None:
+        values["timeout"] = timeout
+    if state == "equals":
+        return mac.route.equals(values.pop("value", None), **values)
+    if state not in ("present", "gone"):
+        raise MacOSError(f"Unknown expectation state: {state!r}", code=ErrorCode.BAD_REQUEST)
+    return getattr(mac.route, state)(**values)
 
 
 def annotated(exc: MacOSError, note: str) -> MacOSError:
@@ -225,58 +212,63 @@ def data(mac: MacOS, values: dict[str, object]) -> dict[str, object]:
     return {"data": plain(getattr(mac.data, action)(**arguments(values, DATA[action])))}
 
 
-def locator(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, str]:
+def lasting(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    """How a route finds this call's control again, by the steadiest name it has."""
     state_id = values.pop("state_id", None)
+    element = values.pop("element", None)
+    window_id = values.pop("window_id", None)
     if state_id is not None:
-        element = held(mac, app, state_id)
-    else:
-        matches = mac.ax.query(app=app, limit=2, **{key: values[key] for key in SELECTORS & values.keys()})
-        if len(matches) != 1:
-            raise MacOSError(
-                "These selectors do not match exactly one control; nothing was sent and the "
-                "recording stays open",
-                code=ErrorCode.ELEMENT_UNKNOWN,
-            )
-        element = matches[0]
-    try:
-        return named(mac, app, element)
-    except MacOSError as exc:
-        raise annotated(exc, "Nothing was sent and the recording stays open") from None
+        element = held(mac, app, state_id, window_id)
+    elif element is None:
+        chosen = {key: values.pop(key) for key in SELECTORS & values.keys()}
+        element = mac.ax.wait(app=app, window_id=window_id, timeout=0.0, **chosen)
+    pid = int(mac.status(app)["app"]["pid"])
+    found = locate(mac, pid, mac._element(element))
+    if found is None:
+        raise MacOSError(
+            "Nothing names this control alone, nor its place inside a named one, so a route could not find it "
+            "again; nothing was sent and the recording stays open",
+            code=ErrorCode.ELEMENT_UNKNOWN,
+        )
+    return found.keywords()
+
+
+# The recorder's verb for each tool a recording can hold.
+RECORDED = {"press": "press", "click": "click", "key": "key", "type": "type", "set": "set", "menu": "menu_search"}
 
 
 def record(
-    session: Session, mac: MacOS, agent_id: str, app: str | int, verb: str,
-    values: dict[str, object], expect: object,
+    mac: MacOS, recording: Recording, app: str | int, verb: str, values: dict[str, object], expect: object,
 ) -> dict[str, object]:
-    recording = session.recordings[agent_id]
-    if verb not in ("press", "key") or "window_id" in values:
+    """Send one action and save it as the recording's next step."""
+    if verb not in RECORDED or set(values) & {"x", "y", "button", "clicks", "modifiers", "repeat"}:
         raise MacOSError(
-            f"The recording {recording.name} saves mac_press and mac_key steps without window_id, "
-            f"so this {verb} was not sent; save or cancel the recording first",
+            f"The recording {recording.name} holds mac_press, mac_click by id or label, mac_key, mac_type, "
+            "mac_set and mac_menu, so this was not sent; save or cancel the recording first",
             code=ErrorCode.BAD_REQUEST,
         )
-    if expect is None:
+    if expect is None and verb not in ("type", "set"):
         raise MacOSError(
             "A recorded step needs expect, which replay checks after it; nothing was sent and "
             "the recording stays open",
             code=ErrorCode.BAD_REQUEST,
         )
+    timeout = values.pop("timeout", None)
     try:
-        condition = exact(expect, "expect", values.get("timeout"))
+        checked = {} if expect is None else {"postcondition": condition(mac, expect, "expect", timeout)}
     except MacOSError as exc:
         raise annotated(exc, "Nothing was sent and the recording stays open") from None
-    target = None if verb == "key" else locator(mac, app, values)
-    try:
-        if target is None:
-            receipt = recording.recorder.key(values["key"], postcondition=condition)
-        else:
-            receipt = recording.recorder.press(postcondition=condition, **target)
-    except MacOSError as exc:
-        del session.recordings[agent_id]
-        recording.drop(exc)
-        raise annotated(
-            exc, f"The recording {recording.name} ended without saving; mac_route record starts it again"
-        ) from exc
+    parameter = values.pop("parameter", None)
+    if parameter is not None:
+        values.pop("text" if verb == "type" else "value", None)
+        checked["parameter"] = parameter
+    if verb in ("press", "click", "set"):
+        call = [values.pop("value")] if "value" in values else []
+        checked.update(lasting(mac, app, values))
+    else:
+        call = [values.pop(name) for name in ("key", "text") if name in values]
+        values.pop("window_id", None)
+    receipt = getattr(recording.recorder, RECORDED[verb])(*call, **values, **checked)
     recording.steps += 1
     return {
         "receipt": receipt.to_json(),
@@ -334,16 +326,16 @@ def route(
         return reply
     if action == "watch":
         handle = mac.route.watch(
-            name, app=bundle, entry=exact(values.get("entry"), "entry"),
-            goal=exact(values.get("goal"), "goal"), timeout=values.get("timeout"),
+            name, app=bundle, entry=condition(mac, values.get("entry"), "entry"),
+            goal=condition(mac, values.get("goal"), "goal"), timeout=values.get("timeout"),
         )
         session.watches[agent_id] = Watching(name, handle)
         threading.Thread(target=handle.wait, daemon=True).start()
         return {"watching": name, "app": bundle}
     if action == "record":
         context = mac.route.record(
-            name, app=bundle, entry=exact(values.get("entry"), "entry"),
-            goal=exact(values.get("goal"), "goal"), timeout=values.get("timeout"),
+            name, app=bundle, entry=condition(mac, values.get("entry"), "entry"),
+            goal=condition(mac, values.get("goal"), "goal"), timeout=values.get("timeout"), inputs=values.get("inputs"),
         )
         try:
             recorder = context.__enter__()
@@ -386,8 +378,24 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
                 f"A recording takes one action per call; close the recording before {verb}",
                 code=ErrorCode.BAD_REQUEST,
             )
-        reply = record(session, mac, agent_id, app, verb, values, request.get("expect"))
-        return {**reply, "text": reply["summary"]}
+        recording = session.recordings[agent_id]
+        try:
+            return observed(
+                mac, app, values.get("window_id"), request.get("after") or "changes",
+                lambda _states: record(mac, recording, app, verb, values, request.get("expect")),
+            )
+        except MacOSError as exc:
+            if getattr(recording.recorder, "_failed", False):
+                # A step that was sent and did not hold leaves nothing worth saving.
+                del session.recordings[agent_id]
+                recording.drop(exc)
+                raise annotated(
+                    exc, f"The recording {recording.name} ended without saving; mac_route record starts it again"
+                ) from exc
+            raise
+    if "parameter" in values:
+        raise MacOSError("parameter names an input while a route is recorded; no recording is open here",
+                         code=ErrorCode.BAD_REQUEST)
     if tool.acts or verb == "wait":
         after = request.get("after") or "changes"
         return observed(
@@ -541,21 +549,6 @@ def prompts() -> list[str]:
         f"(window_id {each.get('window_id')}); mac_see window_id shows it."
         for each in found if isinstance(each, dict)
     ]
-
-
-def named(mac: MacOS, app: str | int, element: dict[str, object]) -> dict[str, object]:
-    """Selectors that name ``element`` alone, for a verb that takes no element."""
-    role = element.get("role")
-    for name in NAMES:
-        label = element.get(name)
-        if isinstance(role, str) and isinstance(label, str) and label:
-            found = mac.ax.query(app=app, role=role, limit=2, **{name: label})
-            if len(found) == 1 and found.complete:
-                return {"role": role, name: label}
-    raise MacOSError(
-        "No title, description or identifier names this control alone; click it, then mac_type",
-        code=ErrorCode.ELEMENT_UNKNOWN,
-    )
 
 
 def read_window(session: Session, mac: MacOS, app: str | int | None, values: dict[str, object]) -> dict[str, object]:

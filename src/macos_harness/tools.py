@@ -29,9 +29,16 @@ _CONDITION: Schema = {
         **_SELECTORS,
         "value": {"type": ["string", "number", "boolean"], "description": "Required for equals."},
         "attribute": {"type": "string", "description": "Attribute equals compares; default AXValue."},
+        "loose": {"type": "boolean", "description": "Routes only: numbers and dates in the label may change."},
+        "within": {"type": "object", "description": "Routes only: role and label of a control it lies inside."},
     },
     "required": ["state"],
     "additionalProperties": False,
+}
+
+
+_PARAMETER: Schema = {
+    "type": "string", "description": "While recording a route: the input to use, saved by name in place of the text.",
 }
 
 
@@ -186,7 +193,7 @@ TOOLS: tuple[Tool, ...] = (
         **_POINT, "window_id": _WINDOW,
     }, "delta_y"),
     _acting("type", "Type in app", "Type text into a Mac app; secrets need explicit allowance.", {
-        "text": {"type": "string"}, "window_id": _WINDOW, "timeout": _TIMEOUT,
+        "text": {"type": "string"}, "window_id": _WINDOW, "timeout": _TIMEOUT, "parameter": _PARAMETER,
     }, "text"),
     _acting("key", "Send key", "Send a key or shortcut (e.g. cmd+n) to a Mac app.", {
         "key": {"type": "string", "minLength": 1},
@@ -198,7 +205,7 @@ TOOLS: tuple[Tool, ...] = (
             "type": ["string", "number", "boolean"],
             "description": "Text replaces a field's text, true/false a checkbox, a number a slider.",
         },
-        **_SELECTORS, "state_id": _STATE_ID, "window_id": _WINDOW, "timeout": _TIMEOUT,
+        **_SELECTORS, "state_id": _STATE_ID, "window_id": _WINDOW, "timeout": _TIMEOUT, "parameter": _PARAMETER,
     }, "value"),
     Tool("wait", "Wait for app", "Wait for a control to appear, go or change, or for any change.", {
         "for": _condition("Unset, waits until the window looks different and has settled."),
@@ -238,7 +245,7 @@ TOOLS: tuple[Tool, ...] = (
         "goal": _condition("record or watch: true once the route is done, and false now."),
         "inputs": {
             "type": "object", "additionalProperties": {"type": "string"},
-            "description": "run: text for each input the route lists; never secrets.",
+            "description": "record and run: text for each input by name; never secrets.",
         },
         "timeout": {**_TIMEOUT, "description": "Seconds for a whole replay, watch or recording; unset, no limit."},
     }, ("action",), approval="write"),
