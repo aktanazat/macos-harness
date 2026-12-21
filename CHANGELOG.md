@@ -436,6 +436,11 @@ follows [Semantic Versioning](https://semver.org/).
   pressed (reason `no_match`).
 - `mac.route.list` lists a route file that does not load by its name and
   error instead of failing for every route of the app.
+- `macos-harness --vm NAME see APP --path FILE` saves the picture, with
+  its capture record beside it, at FILE on this Mac, and prints that path.
+  It saved it at FILE inside the guest, where it never came back. A guest
+  that sends no picture back fails with `vm.guest_failed`.
+
 - In a VM, once the guest's loaded process failed to start, every later
   `--vm` run started cold until the guest restarted, and the failed start
   left two pipes open. The next run now starts it again.

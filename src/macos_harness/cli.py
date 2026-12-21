@@ -208,17 +208,19 @@ def _program_arg(value: str) -> tuple[str, str]:
 
 
 def _for_guest(argv: Iterable[str], command: str | None) -> list[str]:
-    """``argv`` without what only this Mac reads: ``--vm NAME`` and, before
-    ``command``, ``--timeout SECONDS``, each spaced or joined by ``=`` and
-    ``--timeout`` shortened as argparse lets it be."""
+    """``argv`` without what only this Mac reads: ``--vm NAME``; before
+    ``command``, ``--timeout SECONDS``; and after it, `see`'s ``--path
+    FILE``, whose file this Mac saves. Each is spaced or joined by ``=``,
+    the last two shortened as argparse lets them be."""
     kept: list[str] = []
     skip = False
     before_command = True
     for token in argv:
         flag = token.partition("=")[0]
+        host_only = "--timeout" if before_command else "--path" if command == "see" else None
         if skip:
             skip = False
-        elif flag == "--vm" or (before_command and len(flag) > 2 and "--timeout".startswith(flag)):
+        elif flag == "--vm" or (host_only and len(flag) > 2 and host_only.startswith(flag)):
             skip = "=" not in token
         else:
             before_command = before_command and token != command
@@ -246,6 +248,8 @@ def _forward_to_vm(
             parser.print_help()
             return 2
         stdin = sys.stdin.read()
+    elif args.command == "see" and args.path is not None:
+        return vm.see(args.vm, forwarded, args.path, timeout=args.vm_timeout)
     return vm.run(args.vm, forwarded, stdin, timeout=args.vm_timeout)
 
 

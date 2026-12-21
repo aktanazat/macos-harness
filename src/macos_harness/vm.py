@@ -906,6 +906,43 @@ def run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | N
     return reply["exit"]
 
 
+def see(name: str, argv: Sequence[str], path: str | os.PathLike[str], *, timeout: float | None = None) -> int:
+    """Run `see` with ``argv`` inside ``name`` and save the picture it
+    took, with its capture record, at ``path`` on this Mac, as `see --path`
+    does here: given to the guest, ``path`` would name a file in the guest
+    that never comes back. Prints what `see` printed, with ``path`` as the
+    picture's, and returns its exit status."""
+    reply = _run(name, argv, None, timeout=timeout)
+    sys.stderr.write(reply["stderr"])
+    if reply["exit"]:
+        sys.stdout.write(reply["stdout"])
+        return reply["exit"]
+    root = (_home(name) / "files").resolve()
+    lost = MacOSError(f"{name} did not send back the picture `see` took", code="vm.guest_failed")
+    try:
+        shown = json.loads(reply["stdout"])
+        taken = Path(shown["path"])
+    except (ValueError, TypeError, KeyError):
+        raise lost from None
+    if not taken.is_relative_to(root) or taken.relative_to(root).as_posix() not in reply["files"]:
+        raise lost
+    target = Path(path).expanduser().resolve()
+    record = Path(f"{taken}.json")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(taken, target)
+        if record.is_file():
+            shutil.move(record, f"{target}.json")
+    except OSError as exc:
+        raise MacOSError(
+            f"cannot save the picture at {target}: {exc.strerror or exc}; it is at {taken}",
+            code=ErrorCode.BAD_REQUEST,
+        ) from None
+    shown["path"] = str(target)
+    print(json.dumps(shown, indent=2, ensure_ascii=False))
+    return 0
+
+
 def _run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | None = None) -> _Ran:
     """One run: the request, then stdin, the files ``argv`` and ``stdin``
     name, and the package when the guest lacks it, each as a stream; back

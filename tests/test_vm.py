@@ -342,6 +342,68 @@ def test_a_run_finds_the_guest_at_the_lease_that_lasts_longest(tmp_path, monkeyp
         assert _without_hanging(lambda: vm._guest_program("t1", "print('ran')")) == "ran\n"
 
 
+def _seeing_guest(home: Path, *, sends_picture: bool = True) -> socket.socket:
+    """A guest whose `see` saves a picture and its capture record where the
+    real one does: at ``--path``, a path of the guest's own, kept under
+    ``home``, else in its temporary folder; and prints the picture's path.
+    Without ``sends_picture`` it prints no path. Closing the returned
+    listener stops it."""
+    listener = socket.create_server(("127.0.0.1", vm.GUEST_PORT))
+    requests = home / "requests"
+    requests.mkdir(parents=True)
+
+    def serve() -> None:
+        while True:
+            try:
+                sock = listener.accept()[0]
+            except OSError:
+                return
+            with sock:
+                taken = vm._take_run(vm._receive(sock), requests, sock)
+                work = requests / "work"
+                work.mkdir(exist_ok=True)
+                argv = taken.argv
+                picture = (
+                    home / argv[argv.index("--path") + 1].lstrip("/")
+                    if "--path" in argv
+                    else work / "macos-harness-see.png"
+                )
+                picture.parent.mkdir(parents=True, exist_ok=True)
+                picture.write_bytes(b"png")
+                Path(f"{picture}.json").write_text('{"scale": 2}', encoding="utf-8")
+                shown = {"path": str(picture).replace(str(requests), taken.host_root)} if sends_picture else {}
+                vm._give_back(
+                    sock, 0, json.dumps({**shown, "width": 2}, indent=2) + "\n", "",
+                    vm._written(work, requests, set(taken.placed)),
+                )
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener
+
+
+@pytest.mark.parametrize("given", ["shots/calc.png", "{tmp}/shots/calc.png"])
+def test_see_path_in_a_vm_saves_the_picture_on_this_mac(tmp_path, monkeypatch, capsys, running_t1, given):
+    """The guest saved it at that path in the guest, and it never came back."""
+    monkeypatch.chdir(tmp_path)
+    saved = tmp_path / "shots" / "calc.png"
+
+    with _seeing_guest(tmp_path / "guest"):
+        assert cli.main(["--vm", "t1", "see", "Calculator", "--path", given.format(tmp=tmp_path)]) == 0
+
+    assert saved.read_bytes() == b"png"
+    assert Path(f"{saved}.json").read_text(encoding="utf-8") == '{"scale": 2}'
+    assert json.loads(capsys.readouterr().out) == {"path": str(saved), "width": 2}
+
+
+def test_see_path_in_a_vm_fails_when_the_guest_sends_no_picture(tmp_path, capsys, running_t1):
+    with _seeing_guest(tmp_path / "guest", sends_picture=False):
+        error = _vm_error(["--vm", "t1", "see", "Calculator", "--path", str(tmp_path / "calc.png")], capsys)
+
+    assert error["code"] == "vm.guest_failed"
+    assert error["message"] == "t1 did not send back the picture `see` took"
+    assert not (tmp_path / "calc.png").exists()
+
+
 def test_put_lands_a_folder_whole(tmp_path, guest_home):
     kit = tmp_path / "kit"
     kit.mkdir()
