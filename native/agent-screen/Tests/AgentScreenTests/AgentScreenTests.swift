@@ -398,15 +398,13 @@ final class PopupsTests: XCTestCase {
     XCTAssertEqual(book.popups.filter(\.flagged).map(\.windowID), [2, 3])
   }
 
-  /// The service reads exactly these keys.
-  func testFileEntriesUseTheServicesKeys() throws {
+  /// The service reads exactly these keys, `null` included.
+  func testFileHoldsEveryKeyTheServiceReads() throws {
     let popup = Popup(windowID: 8, pid: 300, owner: "SecurityAgent", title: "", display: "Agents", agentAppPid: nil, since: 5)
-    let file = PopupsFile(companionPid: 12, updated: 6, popups: [popup])
-    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(file)) as? [String: Any])
-    XCTAssertEqual(Set(json.keys), ["companion_pid", "updated", "popups"])
-    let entry = try XCTUnwrap((json["popups"] as? [[String: Any]])?.first)
-    XCTAssertEqual(Set(entry.keys), ["window_id", "pid", "owner", "title", "display", "agent_app_pid", "since"])
-    XCTAssertTrue(entry["agent_app_pid"] is NSNull)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let json = String(decoding: try encoder.encode(PopupsFile(companionPid: 12, updated: 6, popups: [popup])), as: UTF8.self)
+    XCTAssertEqual(json, #"{"companion_pid":12,"popups":[{"agent_app_pid":null,"display":"Agents","owner":"SecurityAgent","pid":300,"since":5,"title":"","window_id":8}],"updated":6}"#)
   }
 
   /// Owner-only even over a file others could read, and replaced whole.

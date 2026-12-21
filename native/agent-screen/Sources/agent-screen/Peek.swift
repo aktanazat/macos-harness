@@ -461,18 +461,13 @@ final class PeekView: NSView {
     return CGSize(width: bounds.width * scale, height: bounds.height * scale)
   }
 
-  /// A new frame, and the windows as it arrived.
+  /// A new frame, and the windows as it arrived. The layer shows the frame's surface as is.
   func show(_ frame: LiveStream.Frame, windows: [Label]) {
-    show(picture: frame.surface, display: frame.display, windows: windows)
-  }
-
-  /// `picture` is an IOSurface (live) or a CGImage, either of which a layer shows as is.
-  func show(picture: Any, display: CGRect, windows: [Label]) {
-    let moved = display != self.display
-    self.display = display
+    let moved = frame.display != display
+    display = frame.display
     self.windows = windows
     hasPicture = true
-    frameView.layer?.contents = picture
+    frameView.layer?.contents = frame.surface
     if moved { needsLayout = true }
     marks.needsDisplay = true
   }
