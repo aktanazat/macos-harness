@@ -851,32 +851,34 @@ class Routes:
 
     def present(self, *, role: str, title: str | None = None, identifier: str | None = None,
                 description: str | None = None, loose: bool = False, contains: bool = False,
-                placeholder: str | None = None, within: Mapping[str, object] | None = None, timeout: float | None = None,
-                interval: float = 0.1, visible_only: bool = True) -> _Check:
+                placeholder: str | None = None, within: Mapping[str, object] | None = None,
+                timeout: float | None = None, interval: float = 0.1, visible_only: bool = True) -> _Check:
         """A route condition met by exactly one control: ``present`` with
-        ``loose`` to let numbers and dates in its label change, and
-        ``within`` to name a control it lies inside."""
-        return _check("present", _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
-                               contains=contains, within=within),
-                      timeout=timeout, interval=interval, visible_only=visible_only)
+        ``loose`` to let numbers and dates in its label change, ``contains``
+        to match a part of it, and ``within`` to name a control it lies inside."""
+        target = _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                          contains=contains, within=within)
+        return _check("present", target, timeout=timeout, interval=interval, visible_only=visible_only)
 
     def gone(self, *, role: str, title: str | None = None, identifier: str | None = None,
              description: str | None = None, loose: bool = False, contains: bool = False,
-             placeholder: str | None = None, within: Mapping[str, object] | None = None, timeout: float | None = None,
-             interval: float = 0.1, visible_only: bool = True) -> _Check:
+             placeholder: str | None = None, within: Mapping[str, object] | None = None,
+             timeout: float | None = None, interval: float = 0.1, visible_only: bool = True) -> _Check:
         """A route condition met once no control matches, as `present` finds them."""
-        return _check("gone", _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
-                               contains=contains, within=within),
-                      timeout=timeout, interval=interval, visible_only=visible_only)
+        target = _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                          contains=contains, within=within)
+        return _check("gone", target, timeout=timeout, interval=interval, visible_only=visible_only)
 
     def equals(self, value: bool | float | str | _Input, *, role: str, title: str | None = None,
-               identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
-               placeholder: str | None = None, within: Mapping[str, object] | None = None, attribute: str = "AXValue",
+               identifier: str | None = None, description: str | None = None, loose: bool = False,
+               contains: bool = False, placeholder: str | None = None,
+               within: Mapping[str, object] | None = None, attribute: str = "AXValue",
                timeout: float | None = None, interval: float = 0.1, visible_only: bool = True) -> _Check:
-        """A route condition met once the one control `present` finds reads ``value``."""
-        return _check("equals", _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
-                               contains=contains, within=within),
-                      timeout=timeout, interval=interval, visible_only=visible_only,
+        """A route condition met once the one control `present` finds reads
+        ``value``: a boolean, number or text, or `input` text a run supplies."""
+        target = _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                          contains=contains, within=within)
+        return _check("equals", target, timeout=timeout, interval=interval, visible_only=visible_only,
                       attribute=attribute, value=value)
 
     # --- files ----------------------------------------------------------
@@ -1475,32 +1477,35 @@ class _Recorder:
         return None if postcondition is None else _condition(postcondition, self._app)
 
     def press(self, *, role: str, postcondition: Postcondition | _Check, title: str | None = None,
-              identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
-              placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
+              identifier: str | None = None, description: str | None = None, loose: bool = False,
+              contains: bool = False, placeholder: str | None = None, within: _Within = None,
+              index: int | None = None) -> Receipt:
         self._begin()
-        return self._apply(_Press(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
-                                  _condition(postcondition, self._app)))
+        target = self._target(role, title, identifier, description, loose, within, index, placeholder, contains)
+        return self._apply(_Press(target, _condition(postcondition, self._app)))
 
     def click(self, *, role: str, postcondition: Postcondition | _Check, title: str | None = None,
-              identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
-              placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
+              identifier: str | None = None, description: str | None = None, loose: bool = False,
+              contains: bool = False, placeholder: str | None = None, within: _Within = None,
+              index: int | None = None) -> Receipt:
         """Click the center of the control, for one that ignores a press."""
         self._begin()
-        return self._apply(_Click(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
-                                  _condition(postcondition, self._app)))
+        target = self._target(role, title, identifier, description, loose, within, index, placeholder, contains)
+        return self._apply(_Click(target, _condition(postcondition, self._app)))
 
     def reveal(self, *, role: str, title: str | None = None, identifier: str | None = None,
-               description: str | None = None, loose: bool = False, contains: bool = False, placeholder: str | None = None, within: _Within = None,
-               index: int | None = None) -> Receipt:
+               description: str | None = None, loose: bool = False, contains: bool = False,
+               placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         """Scroll the control into view."""
         self._begin()
-        return self._apply(_Reveal(self._target(role, title, identifier, description, loose, within, index, placeholder, contains)))
+        return self._apply(_Reveal(self._target(role, title, identifier, description, loose, within, index,
+                                                placeholder, contains)))
 
     def set(self, value: bool | float | str | None = None, *, role: str, title: str | None = None,
             identifier: str | None = None, description: str | None = None,
             attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None,
-            parameter: str | None = None, loose: bool = False, contains: bool = False, placeholder: str | None = None, within: _Within = None,
-            index: int | None = None) -> Receipt:
+            parameter: str | None = None, loose: bool = False, contains: bool = False,
+            placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         """Converge ``attribute`` to ``value``, a boolean, number or text, or
         to the text supplied as input ``parameter``. Text on a pop up button
         chooses the item of that title."""
@@ -1509,26 +1514,27 @@ class _Recorder:
             raise _invalid("value", "set takes a value or a parameter")
         desired = _Input(_text(parameter, "parameter")) if parameter is not None else (
             _text(value, "value") if isinstance(value, str) else _value(value))
-        return self._apply(_Set(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
-                                desired, _text(attribute, "attribute"), self._expectation(postcondition)))
+        target = self._target(role, title, identifier, description, loose, within, index, placeholder, contains)
+        return self._apply(_Set(target, desired, _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def toggle(self, desired: bool, *, role: str, title: str | None = None,
                identifier: str | None = None, description: str | None = None,
                attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None,
-               loose: bool = False, contains: bool = False, placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
+               loose: bool = False, contains: bool = False, placeholder: str | None = None,
+               within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
         if not isinstance(desired, bool):
             raise _invalid("value", "toggle requires a boolean")
-        return self._apply(_Toggle(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
-            desired, _text(attribute, "attribute"), self._expectation(postcondition)))
+        target = self._target(role, title, identifier, description, loose, within, index, placeholder, contains)
+        return self._apply(_Toggle(target, desired, _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def fill(self, parameter: str, *, role: str = "text field", title: str | None = None,
              identifier: str | None = None, description: str | None = None,
              postcondition: Postcondition | _Check | None = None, loose: bool = False, contains: bool = False,
              placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
-        return self._apply(_Fill(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
-                                 _text(parameter, "parameter"), self._expectation(postcondition)))
+        target = self._target(role, title, identifier, description, loose, within, index, placeholder, contains)
+        return self._apply(_Fill(target, _text(parameter, "parameter"), self._expectation(postcondition)))
 
     def key(self, key: str, *, postcondition: Postcondition | _Check) -> Receipt:
         self._begin()
