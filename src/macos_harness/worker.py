@@ -559,10 +559,14 @@ def looked(mac: MacOS, app: str | int, window_id: int) -> bool:
 
 
 def glance(mac: MacOS, app: str | int, state: AppState | MacOSError, text: str) -> None:
-    """Count the controls ``text`` lists as seen, so their ids can be used."""
+    """Count the controls ``text`` lists as seen, so their ids can be used:
+    those that still read so in ``state``, whose marks they take."""
     if not isinstance(state, AppState) or state.window_id is None:
         return
-    lines = {int(number): line for line, number in _SHOWN.findall(text) if int(number) in state.marks}
+    lines = {
+        int(number): line for line, number in _SHOWN.findall(text)
+        if state.lines.get(int(number), "").strip() == line.strip()
+    }
     if lines:
         with Memory.locked(*mac._memory_place(int(mac.status(app)["app"]["pid"]))) as memory:
             memory.glance(str(state.window_id), lines, state.marks)

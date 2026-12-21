@@ -160,7 +160,9 @@ class AppState:
             ) from None
         latest = self._latest()
         mine, newest = self._lines[element_id].strip(), latest.lines.get(element_id, "").strip()
-        if (newest or latest.complete) and not self._same(element_id, mine, newest, latest.marks):
+        if latest.lines is not self._lines and (newest or latest.complete) and not self._same(
+            element_id, mine, newest, latest.marks,
+        ):
             raise MacOSError(
                 f"[{element_id}] changed since this state was read: it was {mine}, now {newest or 'gone'}. "
                 "Read and print mac.state again, then pick again.",
@@ -173,6 +175,9 @@ class AppState:
         if not self._same(element_id, now, was, self._known):
             change = (
                 f"is in no look you read at this window; it is now {now}" if not was else
+                "cannot be told from another like it, since part of the window around it did not read. "
+                "Name it by its text, or click it in a picture"
+                if was == now and not (self.marks.get(element_id) and self._known.get(element_id)) else
                 f"changed since your last look: it was {was}, now {now}" if was != now else
                 f"reads the same, but what is around it changed since your last look, so it may be another {now}"
             )
@@ -187,7 +192,7 @@ class AppState:
         """Whether ``element_id`` names one control in this read, as line
         ``here``, and in the one that gave it ``there`` and ``marks``."""
         mark = self.marks.get(element_id)
-        if mark is None or mark != marks.get(element_id):
+        if not mark or mark != marks.get(element_id):
             return False
         if here == there or mark != _NAMED_ALONE:
             return here == there
@@ -240,6 +245,8 @@ class _Parent(NamedTuple):
     # that names lead to.
     block: int
     settled: bool
+    # The parts of the window's frame passed on the way here from ``block``.
+    frames: tuple[int, ...]
 
 
 class _Control(NamedTuple):
@@ -251,6 +258,7 @@ class _Control(NamedTuple):
     outside: bool
     steady: bool
     block: int
+    frames: tuple[int, ...] | None
 
 
 def _role(node: Node) -> str:
@@ -331,6 +339,9 @@ def build_lines(
     window_frame: Mapping[str, float] | None,
     last: Mapping[str, tuple[int, str]],
     window: str,
+    *,
+    unread: Container[int] = (),
+    cut: bool = False,
 ) -> tuple[list[Line], list[bool], int, Slots]:
     """Lines for ``nodes`` (a depth-first walk of ``window``), whether each
     lies outside ``window_frame``, the next free id, and each line's slot (a
@@ -344,8 +355,12 @@ def build_lines(
     label, as one that moved does, and none claims the id by its key.
     Otherwise it takes a new id, saved in ``ids``. Outside the window, where
     a diff shows no change, a control never takes an id the last look showed
-    under another label."""
-    root = _Parent(window, 0, False, False, "", False, True, 0, False)
+    under another label.
+
+    ``unread`` are the nodes whose children did not read, and ``cut`` says the
+    walk stopped after the last one. What either may have left out could tell
+    two controls apart, so a mark it touches is empty and vouches for none."""
+    root = _Parent(window, 0, False, False, "", False, True, 0, False, ())
     controls: list[_Control] = []
     stack: list[_Parent] = []
     siblings: dict[tuple[str, str], int] = {}
@@ -374,6 +389,7 @@ def build_lines(
             block, settled = parent.block, parent.settled
         else:
             block, settled = at, False
+        frames = () if block == at else (*parent.frames, at) if node.get("role") in _FRAMES else parent.frames
         folded = parent.children_left_out or (
             node.get("role") in _FOLDED_ROLES
             and not node.get("selected")
@@ -384,14 +400,17 @@ def build_lines(
             )
         )
         if folded:
-            stack.append(parent._replace(key=key, outside=outside, in_menu=in_menu, steady=leads, block=block, settled=settled))
+            stack.append(parent._replace(
+                key=key, outside=outside, in_menu=in_menu, steady=leads, block=block, settled=settled, frames=frames,
+            ))
             continue
         slot = hashlib.blake2b(f"{parent.key}/{kind}@{position}".encode(), digest_size=8).hexdigest()
         controls.append(_Control(
             node, key, part, slot, parent.depth, outside, parent.steady and named, block if holds else parent.block,
+            None if holds or parent.settled else parent.frames,
         ))
         stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu,
-                             leads, block, settled))
+                             leads, block, settled, frames))
     was = {element_id: part for element_id, part in last.values()}
     claimed: list[int | None] = []
     for control in controls:
@@ -402,7 +421,7 @@ def build_lines(
     taken = {element_id for element_id in claimed if element_id is not None}
     parts = {control.part for control in controls}
     bearers = Counter((control.node.get("role"), _label(control.node)) for control in controls)
-    contents = _Contents(nodes)
+    contents = _Contents(nodes, unread, cut)
     lines: list[Line] = []
     offscreen: list[bool] = []
     slots: Slots = {}
@@ -421,7 +440,10 @@ def build_lines(
         text = _line_text(node, element_id)
         full_value = node.get("value") if isinstance(node.get("value"), str) else ""
         alone = control.steady and bearers[node.get("role"), _label(node)] == 1
-        mark = _NAMED_ALONE if alone else contents.digest(control.block)
+        mark = (
+            contents.digest(control.block, control.frames) if not alone else
+            _NAMED_ALONE if contents.lists(control.block) else ""
+        )
         lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node, mark))
         offscreen.append(control.outside)
     return lines, offscreen, next_id, slots
@@ -430,25 +452,57 @@ def build_lines(
 class _Contents:
     """Digests of what holders in one walk contain, each worked out once."""
 
-    def __init__(self, nodes: Sequence[Node]) -> None:
+    def __init__(self, nodes: Sequence[Node], unread: Container[int], cut: bool) -> None:
         self._nodes = nodes
-        self._digests: dict[int, str] = {}
+        self._unread = unread
+        self._cut = cut
+        self._digests: dict[tuple[int, tuple[int, ...] | None], str] = {}
 
-    def digest(self, holder: int) -> str:
-        found = self._digests.get(holder)
+    def lists(self, holder: int) -> bool:
+        """Whether the walk saw every child of ``holder``."""
+        return holder not in self._unread and not (self._cut and self._after(holder) == len(self._nodes))
+
+    def digest(self, holder: int, frames: tuple[int, ...] | None) -> str:
+        """All that ``holder`` contains, or "" when the walk may have missed
+        some. Of a window's other scroll areas, toolbars and web pages, those
+        not among ``frames``, only that they are there: a page that changes
+        does not move the toolbar's buttons. ``frames`` is None for a row of
+        data, where everything inside counts."""
+        found = self._digests.get((holder, frames))
         if found is None:
-            top = int(self._nodes[holder]["depth"])
-            total = hashlib.blake2b(digest_size=8)
-            for at in range(holder, len(self._nodes)):
-                node = self._nodes[at]
-                depth = int(node["depth"])
-                if at > holder and depth <= top:
-                    break
-                # A window's title follows its content, as a document's or a tab's.
-                if node.get("role") not in _RESTLESS and node.get("role") != "AXWindow":
-                    total.update(f"{depth - top} {_line_text(node, 0)}\n".encode("utf-8", "replace"))
-            found = self._digests[holder] = total.hexdigest()
+            found = self._digests[holder, frames] = self._digest(holder, frames)
         return found
+
+    def _digest(self, holder: int, frames: tuple[int, ...] | None) -> str:
+        top = int(self._nodes[holder]["depth"])
+        total = hashlib.blake2b(digest_size=8)
+        at, end = holder, self._after(holder)
+        if self._cut and end == len(self._nodes):
+            return ""
+        while at < end:
+            node = self._nodes[at]
+            role, depth = node.get("role"), int(node["depth"]) - top
+            if frames is not None and at != holder and role in _FRAMES and at not in frames:
+                total.update(f"{depth} {role}\n".encode())
+                at = self._after(at)
+                continue
+            if at in self._unread:
+                return ""
+            # A window's title follows its content, as a document's or a tab's.
+            # A bare layout group says nothing, and some come and go by themselves.
+            bare = role in _FOLDED_ROLES and role not in DATA_ROLES and not _label(node) and not node.get("value")
+            if not bare and role not in _RESTLESS and role != "AXWindow":
+                total.update(f"{depth} {_line_text(node, 0)}\n".encode("utf-8", "replace"))
+            at += 1
+        return total.hexdigest()
+
+    def _after(self, holder: int) -> int:
+        """Where the walk leaves ``holder``."""
+        top = int(self._nodes[holder]["depth"])
+        at = holder + 1
+        while at < len(self._nodes) and int(self._nodes[at]["depth"]) > top:
+            at += 1
+        return at
 
 
 def diff(old: Sequence[tuple[int, str]], new: Sequence[tuple[int, str]], present: Container[int]) -> str | None:

@@ -1491,8 +1491,9 @@ class _TreeSnapshot(NamedTuple):
     read_cut: bool
     # The first read that cut the walk: its depth, attribute, and AXError.
     read_failure: dict[str, JSONValue] | None = None
-    # Some node's children did not read, so a subtree may be missing.
-    children_cut: bool = False
+    # The nodes, by place in ``nodes``, whose children did not read, so a
+    # subtree may be missing under each.
+    unread: tuple[int, ...] = ()
 
 
 _BACKENDS = ("python", "native", "auto")
@@ -2830,7 +2831,8 @@ class MacOS:
         nodes: list[dict[str, Any]] = []
         seen: set[Any] = set()
         read_failure: dict[str, JSONValue] | None = None
-        node_cut = depth_cut = read_cut = children_cut = False
+        node_cut = depth_cut = read_cut = False
+        unread: list[int] = []
         requested_attributes = tuple(
             dict.fromkeys(
                 (
@@ -2877,7 +2879,8 @@ class MacOS:
                 if int(error) in _AX_ERROR_MEANINGS:
                     read_failure["meaning"] = _AX_ERROR_MEANINGS[int(error)]
             read_cut = read_cut or bool(failures)
-            children_cut = children_cut or "AXChildren" in failures
+            if "AXChildren" in failures:
+                unread.append(len(nodes))
             role = raw.get("AXRole")
             if role == "AXMenuBar" and not include_menu_bar:
                 continue
@@ -2930,7 +2933,7 @@ class MacOS:
                 elements = [child for child in children if self._is_ax_element(child)]
                 pending.extend((child, depth + 1) for child in reversed(elements))
 
-        return _TreeSnapshot(nodes, node_cut, depth_cut, read_cut, read_failure, children_cut)
+        return _TreeSnapshot(nodes, node_cut, depth_cut, read_cut, read_failure, tuple(unread))
 
     def _closed_menu(self, menu: object) -> bool:
         """Whether ``menu`` is closed: AppKit keeps a closed menu at zero
@@ -3085,11 +3088,12 @@ class MacOS:
         # A label that did not read shortens one line; children that did
         # not read may hide a subtree, which a diff would call removed, and
         # a control that moved, which `build_lines` would take as relabelled.
-        complete = not (snapshot.node_cut or snapshot.depth_cut or snapshot.children_cut)
+        complete = not (snapshot.node_cut or snapshot.depth_cut or snapshot.unread)
         with Memory.locked(*place) as memory:
             held = memory.window(window_key)
             lines, offscreen, memory.next_id, slots = build_lines(
                 snapshot.nodes, held.ids, memory.next_id, frame, held.slots if complete else {}, window_key,
+                unread=snapshot.unread, cut=snapshot.node_cut,
             )
             previous = held.look
             seen, known = memory.seen(window_key), held.marks

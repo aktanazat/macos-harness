@@ -543,15 +543,15 @@ class _Agent:
         self.lines: dict[int, str] = {}
         self.known: dict[int, str] = {}
 
-    def see(self, nodes: list[dict[str, object]]) -> dict[str, int]:
-        """Each line's id by its words, once the agent read the whole window."""
-        read = self._read(nodes)
+    def see(self, nodes: list[dict[str, object]], *, limit: int | None = None) -> dict[str, int]:
+        """Each line's id by its words, once the agent read the window, or its first ``limit`` nodes."""
+        read = self._read(nodes, limit)
         self.lines = {line.id: line.text for line in read}
         self.known = {line.id: line.mark for line in read}
         return {line.text.partition(" ")[2]: line.id for line in reversed(read)}
 
-    def state(self, nodes: list[dict[str, object]]) -> AppState:
-        read = self._read(nodes)
+    def state(self, nodes: list[dict[str, object]], *, limit: int | None = None) -> AppState:
+        read = self._read(nodes, limit)
         lines, marks = {line.id: line.text for line in read}, {line.id: line.mark for line in read}
         return AppState(
             "", {line.id: line.node for line in read}, complete=True, lines=lines, seen=self.lines, shows=(),
@@ -559,8 +559,10 @@ class _Agent:
             known=self.known,
         )
 
-    def _read(self, nodes: list[dict[str, object]]) -> list[Line]:
-        return build_lines(nodes, self.ids, len(self.ids) + 1, None, {}, "1")[0]
+    def _read(self, nodes: list[dict[str, object]], limit: int | None) -> list[Line]:
+        return build_lines(
+            nodes[:limit], self.ids, len(self.ids) + 1, None, {}, "1", cut=limit is not None and limit < len(nodes),
+        )[0]
 
 
 _RENT, _MOM = ("Pay rent", 0), ("Call mom", 0)
@@ -612,11 +614,35 @@ def test_a_nameless_button_is_refused_once_the_toolbar_around_it_changed() -> No
         agent.state(toolbar(None, None, "Save"))[button]
 
 
-def test_a_windows_new_title_and_a_moved_scroll_bar_refuse_no_id() -> None:
+def test_a_new_title_a_moved_scroll_bar_and_an_empty_group_refuse_no_id() -> None:
+    """Calculator's window gains and loses a group with nothing in it, untouched."""
+
     def page(title: str, at: float) -> list[dict[str, object]]:
         return [{"depth": 0, "role": "AXWindow", "title": title}, {"depth": 1, "role": "AXButton"},
-                {"depth": 1, "role": "AXScrollBar", "value": at}]
+                {"depth": 1, "role": "AXScrollBar", "value": at}, *([{"depth": 1, "role": "AXGroup"}] * (at > 0.5))]
 
     agent = _Agent()
     button = agent.see(page("Draft", 0.1))["button"]
     assert agent.state(page("Draft, edited", 0.9))[button]["role"] == "AXButton"
+
+
+def test_two_reads_cut_short_inside_a_row_never_pass_an_id_to_another_row() -> None:
+    """Each stopped after its second row's check box, before the text that names the task."""
+    agent = _Agent()
+    agent.see(_tasks(_RENT, _MOM), limit=7)
+    second = max(element_id for element_id, line in agent.lines.items() if "Done" in line)
+    with pytest.raises(MacOSError, match="part of the window around it did not read"):
+        agent.state(_tasks(("New task", 0), _RENT), limit=7)[second]
+
+
+def test_a_page_that_changes_leaves_the_browsers_own_buttons_usable() -> None:
+    def browser(*headlines: str) -> list[dict[str, object]]:
+        return [
+            {"depth": 0, "role": "AXWindow", "title": headlines[0]}, {"depth": 1, "role": "AXGroup"},
+            {"depth": 2, "role": "AXToolbar"}, {"depth": 3, "role": "AXButton", "title": "Reload"},
+            {"depth": 2, "role": "AXWebArea"}, *({"depth": 3, "role": "AXLink", "title": line} for line in headlines),
+        ]
+
+    agent = _Agent()
+    button = agent.see(browser("Storm nears", "Markets fall"))['button "Reload"']
+    assert agent.state(browser("Storm passes", "Markets rise", "Sport"))[button]["title"] == "Reload"
