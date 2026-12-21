@@ -5,7 +5,7 @@ description: "Drive native/Electron macOS apps, dialogs, menus, file prompts, cr
 
 # macOS Harness
 
-Use the typed tools first: `mac_*` in OMP and any MCP client, `macos-harness call TOOL APP '{"text":"Save"}'` in another shell. One shared service runs them warm, and every action's reply says what changed (with a picture when only pixels did), so do not look again after it unless that does not answer you. `after:"see"` returns a picture, `expect` checks the result, `mac_wait` replaces any sleep, `mac_steps` sends what you already know in one call. Python is for what they lack. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
+Typed tools first: `mac_*` in OMP and any MCP client, `macos-harness call TOOL APP '{"text":"Save"}'` in another shell. Every action's reply says what changed, with a picture when only pixels did, so look again only when that does not answer you. `after:"see"` returns a picture, `expect` checks the result, `mac_wait` replaces any sleep, `mac_steps` sends known steps in one call, `mac_route` replays a saved flow: `list` first. Python is for what they lack. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
 
 In Python, one synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE` one line; `run flow.py` a file; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
 
@@ -15,7 +15,7 @@ print(mac.see("Finder"))
 PY
 ```
 
-In omp, `tool.read` the PNG. Bundle reversible steps and verify once at the end; stop only for unclear identity, an irreversible action, or unexpected state.
+`tool.read` the PNG. Bundle reversible steps; stop only for unclear identity, an irreversible action, or unexpected state.
 
 ## Verbs
 
@@ -25,7 +25,7 @@ In omp, `tool.read` the PNG. Bundle reversible steps and verify once at the end;
 - `mac.ax.query/wait/press(text, role=, app=)`: keep matches, not indexes.
 - `mac.script(source)`: AppleScript with the harness's Accessibility.
 - `mac.windows(all_layers=True)` lists menus and panels for `window_id=`; `see(display=0)` or `region=` replaces `screencapture`.
-- `mac.launch(app)` opens unfocused; on a Mac with an Agents display it starts through `agent-display launch`, on that display, as the agents' app. Never `sleep`: `mac.wait_change(app)` or `see(app, after_change=True)`.
+- `mac.launch(app)` opens unfocused, on the Agents display where there is one, as the agents' app. Never `sleep`: `mac.wait_change(app)`.
 
 ## Receipts
 
@@ -60,4 +60,4 @@ Touch ID, a code read off his card or device, or a sign-in approval only he can 
 - `credentials`: logins, permissions
 - `native-backend`: optional backend
 - `vm`: apps off the user's screen
-- `spare`: zsh, fallbacks
+- `spare`: warm Python steps

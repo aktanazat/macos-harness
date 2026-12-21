@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import plistlib
 import re
 import signal
@@ -538,16 +539,18 @@ def see(mac: MacOS, app: str | int) -> str:
 
 
 def prompts() -> list[str]:
-    """The system prompts open now, which often explain why nothing moved;
-    agent-screen keeps the list."""
+    """The system prompts agent-screen flagged and still shows, which often
+    explain why nothing moved. A list its writer left behind says nothing."""
     try:
-        found = json.loads(Path("~/.agent-display/popups.json").expanduser().read_text())
-    except (OSError, ValueError):
+        listed = json.loads(Path("~/.agent-display/popups.json").expanduser().read_text())
+        os.kill(int(listed["companion_pid"]), 0)
+        found = listed["popups"]
+    except (OSError, ValueError, KeyError, TypeError):
         return []
     return [
-        f"A system prompt is open: {each.get('owner')} {json.dumps(each.get('title') or 'untitled')} "
-        f"(window_id {each.get('window_id')}); mac_see window_id shows it."
-        for each in found if isinstance(each, dict)
+        f"A system prompt is open: {each['owner']} {json.dumps(each['title'] or 'untitled')} "
+        f"(window_id {each['window_id']}); mac_see window_id shows it."
+        for each in found
     ]
 
 
