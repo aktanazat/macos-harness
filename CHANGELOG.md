@@ -657,8 +657,10 @@ follows [Semantic Versioning](https://semver.org/).
   and use it only while the same `tart run` runs the VM from before the
   lookup until the connection is made, so an address the VM held before
   it stopped no longer reaches the VM that holds it now. A refused or
-  failed try is tried again after 0.05 s instead of 1 s, so `vm start`
-  notices a guest that came up sooner.
+  failed try is tried again after 0.05 s instead of 1 s, and a try the
+  guest does not answer ends after 0.25 s instead of 1 s, so `vm start`
+  notices a guest that came up sooner: in 8 resumes it returned at most
+  0.08 s after the guest first accepted, where it had lagged up to 1.35 s.
 
 - `vm stop NAME --no-flush` cuts the power without asking the guest to
   flush its disk, for a guest that does not answer; only `vm delete` or

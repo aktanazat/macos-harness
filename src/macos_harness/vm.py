@@ -59,13 +59,16 @@ _RUN_FLAGS = (
 )
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SOURCES_KEPT = 3
-# How often a wait for a guest or for tart says what it waits for; how long
-# one try to connect to a guest lasts, and how often a wait for a reply
-# looks whether the VM still runs; and how soon a failed try is made
+# How often a wait for a guest or for tart says what it waits for; how
+# often a wait for a reply looks whether the VM still runs; how long one
+# try to connect to a guest lasts, 16 times the slowest of 300 connections
+# to a running guest on a loaded host, so a try whose packet a starting
+# guest dropped is made again soon; and how soon a failed try is made
 # again, which costs a file read and a packet on the VM's own network.
 # None of them ends a wait.
 _REPORT_SECONDS = 10.0
 _RETRY_SECONDS = 1.0
+_CONNECT_SECONDS = 0.25
 _POLL_SECONDS = 0.05
 _LOCK_RETRY_SECONDS = 0.1
 # Where `tart ip` looks for a VM's address: a DHCP reservation for its MAC
@@ -824,7 +827,7 @@ def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
         try:
             if run is None:
                 raise ConnectionError(f"tart has not started {name} yet")
-            sock = socket.create_connection((_address(name), GUEST_PORT), timeout=_RETRY_SECONDS)
+            sock = socket.create_connection((_address(name), GUEST_PORT), timeout=_CONNECT_SECONDS)
         except ConnectionRefusedError as exc:
             if run == _accepted_in(name):
                 raise _server_gone(name) from None
