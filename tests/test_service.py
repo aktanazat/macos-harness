@@ -26,7 +26,7 @@ import Quartz
 import macos_harness
 from macos_harness import capture, client, worker
 from macos_harness.errors import MacOSError
-from macos_harness.state import AppState
+from macos_harness.state import AppState, Read
 
 
 @dataclass
@@ -354,7 +354,7 @@ def test_an_actions_reply_quotes_what_changed_in_a_long_text_not_the_text(
 
     state = MacOSError("no window") if before is None else AppState(
         "", {}, complete=True, lines={7: line(before)}, seen={}, shows=(), on_show=None,
-        owner=lambda _id: None, latest=lambda: ({}, True),
+        owner=lambda _id: None, latest=lambda: Read({}, {}, True), marks={}, known={},
     )
     text = worker.brief("~" + line(after), state)
     assert shown in text

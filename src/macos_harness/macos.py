@@ -54,7 +54,7 @@ from .receipts import (
     validate_repeat,
     validate_scope,
 )
-from .state import AppState, Memory, Reads, build_lines, project
+from .state import AppState, Memory, Read, Reads, build_lines, project
 from .state import diff as state_diff
 from .text import (
     Match,
@@ -3092,7 +3092,7 @@ class MacOS:
                 snapshot.nodes, held.ids, memory.next_id, frame, held.slots if complete else {}, window_key,
             )
             previous = held.look
-            seen = memory.seen(window_key)
+            seen, known = memory.seen(window_key), held.marks
         header = f"{info['name']} window {json.dumps(title, ensure_ascii=False)}" + (
             f" (window_id {number})" if number is not None else ""
         )
@@ -3112,6 +3112,7 @@ class MacOS:
                 "use mac.see for what is missing.]"
             )
         look = [(line.id, line.render(), out) for line, out in zip(lines, offscreen, strict=True)]
+        marks = {line.id: line.mark for line in lines}
         if query is not None:
             shown = project(lines, query)
             shows = {line.id for line in shown or ()}
@@ -3141,9 +3142,11 @@ class MacOS:
         def remember() -> None:
             with Memory.locked(*place) as memory:
                 if query is None and complete:
-                    memory.remember(window_key, look, slots)
+                    memory.remember(window_key, look, slots, marks)
                 else:
-                    memory.glance(window_key, {element_id: text for element_id, text, _ in look if element_id in shows})
+                    memory.glance(
+                        window_key, {element_id: text for element_id, text, _ in look if element_id in shows}, marks,
+                    )
 
         def owner(element_id: int) -> int | None:
             with Memory.locked(*place) as memory:
@@ -3162,9 +3165,8 @@ class MacOS:
         return AppState(
             "\n".join([header, *body, *notes]), matches, complete=complete, lines=read,
             seen=seen, shows=shows, on_show=remember, owner=owner,
-            latest=self._state_reads.latest((pid, window_key), read, complete=complete), window_id=number,
-            steady={line.id for line in lines if line.steady},
-            looked=None if previous is None else {element_id: text for element_id, text, _ in previous},
+            latest=self._state_reads.latest((pid, window_key), Read(read, marks, complete)), window_id=number,
+            marks=marks, known=known,
         )
 
     def _state_window(self, pid: int, window_id: int | None) -> object:

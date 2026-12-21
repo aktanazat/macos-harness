@@ -52,6 +52,7 @@ from .receipts import (
     Receipt,
     canonicalize,
 )
+from .state import DATA_ROLES
 
 if TYPE_CHECKING:
     from .macos import _AppIdentity
@@ -623,9 +624,6 @@ def _load_route(value: object, name: str, app: str) -> _Route:
                   recorded["version"], recorded["build"],
                   _load_condition(data["entry"]), _load_condition(data["goal"]),
                   tuple(_load_step(step) for step in steps))
-
-
-DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
 
 
 class _Tree:

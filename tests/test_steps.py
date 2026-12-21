@@ -9,7 +9,7 @@ from test_ops import FakeHost
 
 from macos_harness.errors import ErrorCode, MacOSError
 from macos_harness.ops import Operations
-from macos_harness.state import AppState
+from macos_harness.state import AppState, Read
 
 
 class _StepsHost(FakeHost):
@@ -23,7 +23,7 @@ class _StepsHost(FakeHost):
         lines = {1: f'[1] text "{len(self.press_calls)} pressed"'}
         return AppState(
             "", {}, complete=True, lines=lines, seen={}, shows=lines, on_show=None,
-            owner=lambda _: None, latest=lambda: (lines, True), window_id=5,
+            owner=lambda _: None, latest=lambda: Read(lines, {}, True), marks={}, known={}, window_id=5,
         )
 
     def _state_window(self, pid: int, window_id: int | None) -> object:

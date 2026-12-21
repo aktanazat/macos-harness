@@ -16,7 +16,7 @@ import pytest
 
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import MacOS, MacOSError, _TreeSnapshot
-from macos_harness.state import AppState, Memory, Reads, build_lines, diff
+from macos_harness.state import AppState, Line, Memory, Read, Reads, build_lines, diff
 
 _WINDOW = {"x": 0.0, "y": 0.0, "width": 230.0, "height": 400.0}
 
@@ -72,7 +72,7 @@ def _look(tmp_path, nodes, window: str = "window") -> list[tuple[int, str]]:
         held = memory.window(window)
         lines, offscreen, memory.next_id, slots = build_lines(nodes, held.ids, memory.next_id, _WINDOW, held.slots, window)
         look = [(line.id, line.render(), out) for line, out in zip(lines, offscreen, strict=True)]
-        memory.remember(window, look, slots)
+        memory.remember(window, look, slots, {line.id: line.mark for line in lines})
     return [(element_id, text) for element_id, text, _ in look]
 
 
@@ -133,13 +133,17 @@ def test_a_new_control_in_the_place_of_one_that_moved_takes_a_new_id(tmp_path) -
 
 def _state(
     lines: list[tuple[int, str]], seen: list[tuple[int, str]], shows: set[int] | None = None,
-    steady: set[int] | None = None,
+    marks: dict[int, str] | None = None, known: dict[int, str] | None = None,
 ) -> AppState:
+    """A read listing ``lines`` by an agent that last saw ``seen``: each by a
+    control that names alone lead to, unless ``marks`` and ``known`` say else."""
     read = dict(lines)
+    marks = dict.fromkeys(read, "!") if marks is None else marks
     return AppState(
         "", {element_id: {"element_index": element_id} for element_id, _ in lines}, complete=True,
         lines=read, seen=dict(seen), shows=read if shows is None else shows, on_show=None,
-        owner=lambda _: None, latest=lambda: (read, True), steady=read if steady is None else steady, looked=dict(seen),
+        owner=lambda _: None, latest=lambda: Read(read, marks, True), marks=marks,
+        known=dict.fromkeys(dict(seen), "!") if known is None else known,
     )
 
 
@@ -230,7 +234,7 @@ def test_a_labeled_control_whose_state_alone_changed_keeps_its_id(seen, now) -> 
     state = _state([(4, now)], [(4, seen)], shows=set())
     read_earlier = AppState(
         "", {4: {"element_index": 4}}, complete=True, lines={4: seen}, seen={4: seen}, shows={4},
-        on_show=None, owner=lambda _: None, latest=lambda: ({4: now}, True), steady={4}, looked={4: seen},
+        on_show=None, owner=lambda _: None, latest=lambda: Read({4: now}, {4: "!"}, True), marks={4: "!"}, known={4: "!"},
     )
     str(read_earlier)
 
@@ -252,7 +256,8 @@ def test_a_control_whose_role_or_label_changed_or_that_has_none_is_refused(seen,
     state = _state([(4, now)], [(4, seen)], shows=set())
     read_earlier = AppState(
         "", {4: {"element_index": 4}}, complete=True, lines={4: seen}, seen={4: seen}, shows={4},
-        on_show=None, owner=lambda _: None, latest=lambda: ({4: now}, True),
+        on_show=None, owner=lambda _: None, latest=lambda: Read({4: now}, {4: "!"}, True),
+        marks={4: "!"}, known={4: "!"},
     )
     str(read_earlier)
 
@@ -405,7 +410,7 @@ def test_lines_glimpsed_in_every_window_are_kept(tmp_path) -> None:
     """Lines seen outside a whole look were kept for eight windows."""
     with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
         for index in range(9):
-            memory.glance(f"window-{index}", {1: f'[1] button "Reply {index}"'})
+            memory.glance(f"window-{index}", {1: f'[1] button "Reply {index}"'}, {1: "!"})
 
     with Memory.locked(tmp_path, "agent", 4512, 1.5) as memory:
         assert memory.seen("window-0") == {1: '[1] button "Reply 0"'}
@@ -435,12 +440,12 @@ def test_a_read_still_sees_its_windows_newest_read_after_many_windows() -> None:
     """Reads were kept for the last eight windows, so an earlier state of
     a window read again took its own stale read for the newest."""
     reads = Reads()
-    first = reads.latest((4512, "window-0"), {1: "old"}, complete=True)
-    reads.latest((4512, "window-0"), {1: "new"}, complete=True)
+    first = reads.latest((4512, "window-0"), Read({1: "old"}, {}, True))
+    reads.latest((4512, "window-0"), Read({1: "new"}, {}, True))
     for index in range(1, 9):
-        reads.latest((4512, f"window-{index}"), {1: "other"}, complete=True)
+        reads.latest((4512, f"window-{index}"), Read({1: "other"}, {}, True))
 
-    assert first() == ({1: "new"}, True)
+    assert first().lines == {1: "new"}
 
 
 def _count_reads(monkeypatch) -> list[tuple[Path, int]]:
@@ -522,61 +527,96 @@ def _wifi(on: int) -> list[dict[str, object]]:
     ]
 
 
-def _sharing(*services: tuple[int, bool]) -> list[dict[str, object]]:
-    """A named group of check boxes that share a label: each on or off, and in view or scrolled out."""
+def _sharing(*services: int) -> list[dict[str, object]]:
+    """A named group of check boxes that share a label, each on or off."""
     return [
         {"depth": 0, "role": "AXWindow", "title": "Settings"}, {"depth": 1, "role": "AXGroup", "title": "Sharing"},
-        *({"depth": 2, "role": "AXCheckBox", "title": "Enabled", "value": on,
-           "frame": {"x": 0, "y": 10 if shown else 900, "width": 20, "height": 20}} for on, shown in services),
+        *({"depth": 2, "role": "AXCheckBox", "title": "Enabled", "value": on} for on in services),
     ]
 
 
-def _box(
-    nodes: list[dict[str, object]], ids: dict[str, int], seen: dict[int, str], *, looked: dict[int, str] | None = None,
-) -> tuple[AppState, int, dict[int, str]]:
-    """A look at a window holding ``nodes``, the id of its first check box, and its lines."""
-    lines, _outside, _next_id, _slots = build_lines(nodes, ids, len(ids) + 1, None, {}, "1")
-    read = {line.id: line.text for line in lines}
-    state = AppState(
-        "", {line.id: line.node for line in lines}, complete=True, lines=read, seen=seen, shows=(),
-        on_show=None, owner=lambda _id: None, latest=lambda: (read, True),
-        steady={line.id for line in lines if line.steady}, looked=looked,
-    )
-    return state, next(line.id for line in lines if line.node["role"] == "AXCheckBox"), read
+class _Agent:
+    """An agent's looks at one window: `see` prints it, `state` reads it without printing."""
+
+    def __init__(self) -> None:
+        self.ids: dict[str, int] = {}
+        self.lines: dict[int, str] = {}
+        self.known: dict[int, str] = {}
+
+    def see(self, nodes: list[dict[str, object]]) -> dict[str, int]:
+        """Each line's id by its words, once the agent read the whole window."""
+        read = self._read(nodes)
+        self.lines = {line.id: line.text for line in read}
+        self.known = {line.id: line.mark for line in read}
+        return {line.text.partition(" ")[2]: line.id for line in reversed(read)}
+
+    def state(self, nodes: list[dict[str, object]]) -> AppState:
+        read = self._read(nodes)
+        lines, marks = {line.id: line.text for line in read}, {line.id: line.mark for line in read}
+        return AppState(
+            "", {line.id: line.node for line in read}, complete=True, lines=lines, seen=self.lines, shows=(),
+            on_show=None, owner=lambda _id: None, latest=lambda: Read(lines, marks, True), marks=marks,
+            known=self.known,
+        )
+
+    def _read(self, nodes: list[dict[str, object]]) -> list[Line]:
+        return build_lines(nodes, self.ids, len(self.ids) + 1, None, {}, "1")[0]
 
 
-@pytest.mark.parametrize("now", [
-    pytest.param(_tasks(("Delete account", 1), ("Pay rent", 0)), id="a row inserted above"),
-    pytest.param(_tasks(("Delete account", 1)), id="the only row replaced"),
+_RENT, _MOM = ("Pay rent", 0), ("Call mom", 0)
+
+
+@pytest.mark.parametrize("picked", ["row", 'checkBox "Done" = 0'], ids=["the row", "its check box"])
+@pytest.mark.parametrize(("before", "now"), [
+    pytest.param([_RENT], [("Delete account", 0), _RENT], id="a row inserted above"),
+    pytest.param([_RENT], [("Delete account", 0)], id="the only row replaced"),
+    pytest.param([_RENT, _MOM], [_MOM], id="removed"),
+    pytest.param([_RENT, _MOM], [_MOM, ("New task", 0)], id="removed as another was added"),
 ])
-def test_an_id_inside_a_row_is_refused_once_its_place_may_hold_another_tasks_box(now) -> None:
-    ids: dict[str, int] = {}
-    _state_then, box, seen = _box(_tasks(("Pay rent", 0)), ids, {})
-    after, _same, _read = _box(now, ids, seen, looked=seen)
-    with pytest.raises(MacOSError, match="changed since your last look"):
-        after[box]
+def test_an_id_in_a_table_is_refused_once_its_place_holds_another_task(before, now, picked: str) -> None:
+    agent = _Agent()
+    task = agent.see(_tasks(*before))[picked]
+    with pytest.raises(MacOSError, match="since your last look"):
+        agent.state(_tasks(*now))[task]
 
 
-def test_a_control_that_names_alone_lead_to_keeps_its_id_through_a_new_value() -> None:
-    ids: dict[str, int] = {}
-    _state_then, box, seen = _box(_wifi(0), ids, {})
-    after, _same, _read = _box(_wifi(1), ids, seen, looked=seen)
-    assert after[box]["value"] == 1
-
-
-def test_an_id_is_refused_when_the_last_look_did_not_list_the_whole_window() -> None:
-    """The control it saw may have had a twin the partial look left out."""
-    ids: dict[str, int] = {}
-    _state_then, box, seen = _box(_wifi(0), ids, {})
-    after, _same, _read = _box(_wifi(1), ids, seen, looked=None)
-    with pytest.raises(MacOSError, match="changed since your last look"):
-        after[box]
+def test_an_id_in_a_table_still_works_after_a_change_in_another_row() -> None:
+    agent = _Agent()
+    task = agent.see(_tasks(_RENT, _MOM))['checkBox "Done" = 0']
+    assert agent.state(_tasks(_RENT, ("Call mom", 1)))[task]["title"] == "Done"
 
 
 @pytest.mark.parametrize("twin", [0, 1], ids=["reading the same", "reading otherwise"])
-def test_an_id_is_refused_once_its_scrolled_out_twin_took_its_place(twin: int) -> None:
-    ids: dict[str, int] = {}
-    _state_then, box, everything = _box(_sharing((0, True), (twin, False)), ids, {})
-    after, _same, _read = _box(_sharing((twin, True)), ids, {box: everything[box]}, looked=everything)
-    with pytest.raises(MacOSError, match="changed since your last look"):
-        after[box]
+def test_an_id_is_refused_once_its_twin_in_a_named_group_took_its_place(twin: int) -> None:
+    agent = _Agent()
+    box = agent.see(_sharing(0, twin))['checkBox "Enabled" = 0']
+    with pytest.raises(MacOSError, match="since your last look"):
+        agent.state(_sharing(twin))[box]
+
+
+def test_a_control_that_names_alone_lead_to_keeps_its_id_through_a_new_value() -> None:
+    agent = _Agent()
+    box = agent.see(_wifi(0))['checkBox "Wi-Fi" = 0']
+    assert agent.state(_wifi(1))[box]["value"] == 1
+
+
+def test_a_nameless_button_is_refused_once_the_toolbar_around_it_changed() -> None:
+    def toolbar(*labels: str | None) -> list[dict[str, object]]:
+        return [{"depth": 0, "role": "AXWindow"}, {"depth": 1, "role": "AXToolbar"},
+                *({"depth": 2, "role": "AXButton", "title": label} for label in labels)]
+
+    agent = _Agent()
+    button = agent.see(toolbar(None, "Save"))["button"]
+    assert agent.state(toolbar(None, "Save"))[button]["role"] == "AXButton"
+    with pytest.raises(MacOSError, match="since your last look"):
+        agent.state(toolbar(None, None, "Save"))[button]
+
+
+def test_a_windows_new_title_and_a_moved_scroll_bar_refuse_no_id() -> None:
+    def page(title: str, at: float) -> list[dict[str, object]]:
+        return [{"depth": 0, "role": "AXWindow", "title": title}, {"depth": 1, "role": "AXButton"},
+                {"depth": 1, "role": "AXScrollBar", "value": at}]
+
+    agent = _Agent()
+    button = agent.see(page("Draft", 0.1))["button"]
+    assert agent.state(page("Draft, edited", 0.9))[button]["role"] == "AXButton"

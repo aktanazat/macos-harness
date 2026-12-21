@@ -11,12 +11,16 @@ the next, and no id names controls in two windows; a control whose label
 changes in place in the window, as Calculator's "All Clear" turning
 "Clear", keeps its id. The text an agent reads becomes its last look: a
 named agent's next look returns the lines that changed since, or the
-whole window when that is shorter. An id is handed out only for the
-control the agent last saw under it: one whose role or label changed
-since, one whose line changed at all while it goes by its place, or one no
-read of its window showed, is refused until the agent reads again; only a
-control that names alone lead to keeps its id through a new value,
-selection or enabled flag (`AppState._same`).
+whole window when that is shorter.
+
+An id is handed out only for the control the agent last saw under it. Most
+ids go by a place among siblings, which a control inserted, removed or
+replaced hands to another, and the line may read the same. So each line
+carries a mark of what it belongs to (`Line.mark`), kept with what the agent
+saw: a table row's is everything in the row. An id whose line or mark differs
+now is refused until the agent reads again. Only a control that names alone
+lead to, one of its role and label in the window, keeps its id through a new
+value, selection or enabled flag.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ import json
 import os
 import re
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,10 +53,14 @@ Slots = dict[str, tuple[int, str]]
 _FOLDED_ROLES = frozenset({
     "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXUnknown", "AXCell", "AXStaticText",
 })
-# Holders a window has as part of its frame. A control in one goes by its own
-# name; one in an unlabeled group, row or cell goes by that one's place, where
-# another row of the same controls may stand at the next read.
+# Holders a window has as part of its frame: names still lead through one.
 _FRAMES = frozenset({"AXWindow", "AXSheet", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTabGroup", "AXWebArea"})
+# Holders of data, each telling its controls from the next one's by what is in it.
+DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
+# What moves by itself, or by scrolling, and tells no holder from another.
+_RESTLESS = frozenset({"AXScrollBar", "AXValueIndicator", "AXProgressIndicator", "AXBusyIndicator"})
+# The mark of a control that names alone lead to.
+_NAMED_ALONE = "!"
 # Shown with their value; their arrows and pages are left out (`mac.scroll`).
 _LEAF_ROLES = frozenset({"AXScrollBar"})
 # A query match's subtree is shown with it when it is at most this many lines.
@@ -66,7 +75,9 @@ class Line:
     text: str
     haystack: str
     node: Node
-    steady: bool = False
+    # What tells this control from another in its place: that its name does,
+    # or a digest of all that the holder it goes by contains.
+    mark: str
 
     def render(self) -> str:
         return "  " * self.depth + self.text
@@ -79,14 +90,13 @@ class AppState:
     whose lines it shows, ``owner`` names the window of an id that is not in
     this one, and ``latest`` reads the window's newest read in this process,
     which may have found an id's line changed since this one. ``window_id``
-    is the window's id, None where Accessibility gives it none. ``steady``
-    are the ids that names alone lead to (`Line.steady`), and ``looked`` is
-    each line of the window's last whole look, scrolled out of view or not,
-    None when there was none."""
+    is the window's id, None where Accessibility gives it none. ``marks``
+    are the lines' marks (`Line.mark`), and ``known`` the mark each id had
+    when this agent last saw it."""
 
     __slots__ = (
-        "_latest", "_lines", "_looked", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_steady",
-        "_text", "complete", "window_id",
+        "_known", "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_text",
+        "complete", "marks", "window_id",
     )
 
     def __init__(
@@ -100,13 +110,13 @@ class AppState:
         shows: Container[int],
         on_show: Callable[[], None] | None,
         owner: Callable[[int], int | None],
-        latest: Callable[[], tuple[Mapping[int, str], bool]],
+        latest: Callable[[], Read],
         window_id: int | None = None,
-        steady: Container[int] = (),
-        looked: Mapping[int, str] | None = None,
+        marks: Mapping[int, str],
+        known: Mapping[int, str],
     ) -> None:
-        self._steady = steady
-        self._looked = looked
+        self.marks = marks
+        self._known = known
         self._text = text
         self.complete = complete
         self.window_id = window_id
@@ -148,9 +158,9 @@ class AppState:
                 f"[{element_id}] names a control in window_id {window}, not in this window; "
                 f"pick it from mac.state(..., window_id={window})"
             ) from None
-        latest, whole = self._latest()
-        mine, newest = self._lines[element_id].strip(), latest.get(element_id, "").strip()
-        if (newest or whole) and not self._same(element_id, mine, newest, latest if whole else None):
+        latest = self._latest()
+        mine, newest = self._lines[element_id].strip(), latest.lines.get(element_id, "").strip()
+        if (newest or latest.complete) and not self._same(element_id, mine, newest, latest.marks):
             raise MacOSError(
                 f"[{element_id}] changed since this state was read: it was {mine}, now {newest or 'gone'}. "
                 "Read and print mac.state again, then pick again.",
@@ -159,12 +169,12 @@ class AppState:
             )
         if self._shown and element_id in self._shows:
             return match
-        # An id of an unlabeled control is its place among its siblings, so
-        # a row inserted above it hands its id to another control.
         was, now = self._seen.get(element_id, "").strip(), self._lines[element_id].strip()
-        if not self._same(element_id, was, now, self._looked):
-            change = f"changed since your last look: it was {was}, now {now}" if was else (
-                f"is in no look you read at this window; it is now {now}"
+        if not self._same(element_id, now, was, self._known):
+            change = (
+                f"is in no look you read at this window; it is now {now}" if not was else
+                f"changed since your last look: it was {was}, now {now}" if was != now else
+                f"reads the same, but what is around it changed since your last look, so it may be another {now}"
             )
             raise MacOSError(
                 f"[{element_id}] {change}. Print this state, then pick again.",
@@ -173,23 +183,16 @@ class AppState:
             )
         return match
 
-    def _same(self, element_id: int, one: str, other: str, lines: Mapping[int, str] | None) -> bool:
-        """Whether ``element_id`` named the same control in this read as in
-        another, whose ``lines`` are None when it did not list them all. An
-        id goes by a place among siblings, which a control inserted, removed
-        or replaced hands to another. So its line must be the same, with as
-        many of its role and label now as then; or only its value, selection
-        or enabled flag changed, while names alone lead to it and it is the
-        only one of its role and label in both reads."""
-        named, still = _NAMED.match(one), _NAMED.match(other)
-        if named is None or still is None or named[1] != still[1]:
-            return one == other
-        if lines is None:
-            return one == other
-        there, here = _bearers(named[1], lines), _bearers(named[1], self._lines)
-        if one == other:
-            return there == here
-        return element_id in self._steady and self.complete and there == here == 1
+    def _same(self, element_id: int, here: str, there: str, marks: Mapping[int, str]) -> bool:
+        """Whether ``element_id`` names one control in this read, as line
+        ``here``, and in the one that gave it ``there`` and ``marks``."""
+        mark = self.marks.get(element_id)
+        if mark is None or mark != marks.get(element_id):
+            return False
+        if here == there or mark != _NAMED_ALONE:
+            return here == there
+        named, still = _NAMED.match(here), _NAMED.match(there)
+        return named is not None and still is not None and named[1] == still[1]
 
     def __contains__(self, element_id: object) -> bool:
         return element_id in self._matches
@@ -200,23 +203,23 @@ class AppState:
 _NAMED = re.compile(r'\s*\[\d+\] (\S+ "(?:[^"\\]|\\.)*")')
 
 
-def _bearers(name: str, lines: Mapping[int, str]) -> int:
-    return sum(found[1] == name for line in lines.values() if (found := _NAMED.match(line)) is not None)
+class Read(NamedTuple):
+    """One `MacOS.state` read of a window: its lines, their marks, and
+    whether it listed the whole window."""
+
+    lines: Mapping[int, str]
+    marks: Mapping[int, str]
+    complete: bool
 
 
 class Reads:
-    """Each window's lines at its newest `MacOS.state` read in this process,
-    and whether that read was complete, for every window read."""
+    """The newest `MacOS.state` read of every window this process read."""
 
     def __init__(self) -> None:
-        self._reads: dict[tuple[int, str], tuple[Mapping[int, str], bool]] = {}
+        self._reads: dict[tuple[int, str], Read] = {}
 
-    def latest(
-        self, window: tuple[int, str], lines: Mapping[int, str], *, complete: bool,
-    ) -> Callable[[], tuple[Mapping[int, str], bool]]:
-        """Make ``lines`` ``window``'s newest read; return what reads the
-        newest one later."""
-        read = (lines, complete)
+    def latest(self, window: tuple[int, str], read: Read) -> Callable[[], Read]:
+        """Make ``read`` ``window``'s newest; return what gives the newest later."""
         self._reads[window] = read
         return lambda: self._reads.get(window, read)
 
@@ -232,6 +235,11 @@ class _Parent(NamedTuple):
     in_menu: bool
     # Whether names alone, and no place among siblings, lead here.
     steady: bool
+    # The node whose contents tell a control under here from its like: the
+    # outermost data holder, else the outermost unnamed one, else the nearest
+    # that names lead to.
+    block: int
+    settled: bool
 
 
 class _Control(NamedTuple):
@@ -242,6 +250,7 @@ class _Control(NamedTuple):
     depth: int
     outside: bool
     steady: bool
+    block: int
 
 
 def _role(node: Node) -> str:
@@ -336,12 +345,12 @@ def build_lines(
     Otherwise it takes a new id, saved in ``ids``. Outside the window, where
     a diff shows no change, a control never takes an id the last look showed
     under another label."""
-    root = _Parent(window, 0, False, False, "", False, True)
+    root = _Parent(window, 0, False, False, "", False, True, 0, False)
     controls: list[_Control] = []
     stack: list[_Parent] = []
     siblings: dict[tuple[str, str], int] = {}
     kinds: dict[tuple[str, str], int] = {}
-    for node in nodes:
+    for at, node in enumerate(nodes):
         depth = int(node["depth"])
         del stack[depth:]
         parent = stack[-1] if stack else root
@@ -358,6 +367,13 @@ def build_lines(
         label = _label(node)
         named = any(isinstance(node.get(name), str) and node[name].strip() for name in ("title", "description"))
         leads = parent.steady and (named or node.get("role") in _FRAMES)
+        holds = node.get("role") in DATA_ROLES
+        if holds and not parent.settled:
+            block, settled = at, True
+        elif parent.settled or not parent.steady:
+            block, settled = parent.block, parent.settled
+        else:
+            block, settled = at, False
         folded = parent.children_left_out or (
             node.get("role") in _FOLDED_ROLES
             and not node.get("selected")
@@ -368,11 +384,14 @@ def build_lines(
             )
         )
         if folded:
-            stack.append(parent._replace(key=key, outside=outside, in_menu=in_menu, steady=leads))
+            stack.append(parent._replace(key=key, outside=outside, in_menu=in_menu, steady=leads, block=block, settled=settled))
             continue
         slot = hashlib.blake2b(f"{parent.key}/{kind}@{position}".encode(), digest_size=8).hexdigest()
-        controls.append(_Control(node, key, part, slot, parent.depth, outside, parent.steady and named))
-        stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu, leads))
+        controls.append(_Control(
+            node, key, part, slot, parent.depth, outside, parent.steady and named, block if holds else parent.block,
+        ))
+        stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu,
+                             leads, block, settled))
     was = {element_id: part for element_id, part in last.values()}
     claimed: list[int | None] = []
     for control in controls:
@@ -382,6 +401,8 @@ def build_lines(
         claimed.append(element_id)
     taken = {element_id for element_id in claimed if element_id is not None}
     parts = {control.part for control in controls}
+    bearers = Counter((control.node.get("role"), _label(control.node)) for control in controls)
+    contents = _Contents(nodes)
     lines: list[Line] = []
     offscreen: list[bool] = []
     slots: Slots = {}
@@ -399,9 +420,35 @@ def build_lines(
         node = control.node
         text = _line_text(node, element_id)
         full_value = node.get("value") if isinstance(node.get("value"), str) else ""
-        lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node, control.steady))
+        alone = control.steady and bearers[node.get("role"), _label(node)] == 1
+        mark = _NAMED_ALONE if alone else contents.digest(control.block)
+        lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node, mark))
         offscreen.append(control.outside)
     return lines, offscreen, next_id, slots
+
+
+class _Contents:
+    """Digests of what holders in one walk contain, each worked out once."""
+
+    def __init__(self, nodes: Sequence[Node]) -> None:
+        self._nodes = nodes
+        self._digests: dict[int, str] = {}
+
+    def digest(self, holder: int) -> str:
+        found = self._digests.get(holder)
+        if found is None:
+            top = int(self._nodes[holder]["depth"])
+            total = hashlib.blake2b(digest_size=8)
+            for at in range(holder, len(self._nodes)):
+                node = self._nodes[at]
+                depth = int(node["depth"])
+                if at > holder and depth <= top:
+                    break
+                # A window's title follows its content, as a document's or a tab's.
+                if node.get("role") not in _RESTLESS and node.get("role") != "AXWindow":
+                    total.update(f"{depth - top} {_line_text(node, 0)}\n".encode("utf-8", "replace"))
+            found = self._digests[holder] = total.hexdigest()
+        return found
 
 
 def diff(old: Sequence[tuple[int, str]], new: Sequence[tuple[int, str]], present: Container[int]) -> str | None:
@@ -498,14 +545,15 @@ def _replace(path: Path, text: str) -> None:
 class _Window:
     """One window's part of an agent's memory: its controls' ids by key,
     its last whole look and that look's slots, the lines of it seen outside
-    that look (``glances``), and what `MacOS.text` last showed of it
-    (``texts``)."""
+    that look (``glances``), the mark each id had when the agent last saw
+    it (``marks``), and what `MacOS.text` last showed of it (``texts``)."""
 
     key: str
     ids: dict[str, int]
     look: Look | None
     slots: Slots
     glances: dict[int, str]
+    marks: dict[int, str]
     texts: dict[str, JSONValue]
 
     @classmethod
@@ -517,6 +565,7 @@ class _Window:
             None if look is None else [(int(i), str(line), bool(out)) for i, line, out in look],
             {slot: (int(i), str(part)) for slot, (i, part) in dict(saved.get("slots") or {}).items()},
             {int(i): str(line) for i, line in dict(saved.get("glances") or {}).items()},
+            {int(i): str(mark) for i, mark in dict(saved.get("marks") or {}).items()},
             dict(saved.get("texts") or {}),
         )
 
@@ -524,7 +573,7 @@ class _Window:
         # json.dump writes token by token: twice as slow on a big window.
         return json.dumps({
             "window": self.key, "ids": self.ids, "look": self.look, "slots": self.slots,
-            "glances": self.glances, "texts": self.texts,
+            "glances": self.glances, "marks": self.marks, "texts": self.texts,
         })
 
 
@@ -584,17 +633,25 @@ class Memory:
             held = self._windows[key] = (window, window.text())
         return held[0]
 
-    def remember(self, window: str, look: Look, slots: Slots) -> None:
+    def remember(self, window: str, look: Look, slots: Slots, marks: Mapping[int, str]) -> None:
+        """Make ``look`` this agent's last whole look at ``window``. A control
+        it left outside the window keeps what the agent saw of it before."""
         seen = self.seen(window)
         held = self.window(window)
+        held.marks = {
+            **{element_id: held.marks[element_id] for element_id in seen if element_id in held.marks},
+            **{element_id: marks[element_id] for element_id, _, out in look if not out},
+        }
         held.look = look
         held.slots = slots
         held.glances = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
 
-    def glance(self, window: str, lines: Mapping[int, str]) -> None:
-        """Make ``lines`` (id to line) what this agent last saw of those ids
-        in ``window``, until a whole look there shows them."""
+    def glance(self, window: str, lines: Mapping[int, str], marks: Mapping[int, str]) -> None:
+        """Make ``lines`` (id to line), with their ``marks``, what this agent
+        last saw of those ids in ``window``, until a whole look there shows
+        them."""
         held = self.window(window)
+        held.marks = {**held.marks, **{element_id: marks[element_id] for element_id in lines}}
         held.glances = {**held.glances, **lines}
 
     def seen(self, window: str) -> dict[int, str]:

@@ -45,7 +45,6 @@ from .menu_index import _ranked, read_index
 from .ops import _Deadline
 from .receipts import ErrorPayload, JSONValue, OperationError, Receipt
 from .routes import (
-    DATA_ROLES,
     _ax_role,
     _Check,
     _Click,
@@ -70,6 +69,7 @@ from .routes import (
     _Type,
     _Window,
 )
+from .state import DATA_ROLES
 
 if TYPE_CHECKING:
     from .macos import _AppIdentity
