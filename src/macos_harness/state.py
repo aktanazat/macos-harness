@@ -247,9 +247,9 @@ class _Parent(NamedTuple):
     settled: bool
     # The parts of the window's frame passed on the way here from ``block``.
     frames: tuple[int, ...]
-    # Each unnamed holder on the way here, outermost first: its node, and what
+    # Each holder on the way here, outermost first: its node, and what
     # `build_lines` counts its like beside it by.
-    unnamed: tuple[tuple[int, tuple[str, str]], ...]
+    holders: tuple[tuple[int, tuple[str, str]], ...]
 
 
 class _Control(NamedTuple):
@@ -393,7 +393,7 @@ def build_lines(
             block, settled = parent.block, parent.settled
         else:
             block, settled = at, False
-        unnamed = parent.unnamed if named else (*parent.unnamed, (at, (parent.key, part)))
+        holders = (*parent.holders, (at, (parent.key, part)))
         frames = () if block == at else (*parent.frames, at) if node.get("role") in _FRAMES else parent.frames
         folded = parent.children_left_out or (
             node.get("role") in _FOLDED_ROLES
@@ -407,7 +407,7 @@ def build_lines(
         if folded:
             stack.append(parent._replace(
                 key=key, outside=outside, in_menu=in_menu, steady=leads, block=block, settled=settled, frames=frames,
-                unnamed=unnamed,
+                holders=holders,
             ))
             continue
         slot = hashlib.blake2b(f"{parent.key}/{kind}@{position}".encode(), digest_size=8).hexdigest()
@@ -416,7 +416,7 @@ def build_lines(
             parent._replace(block=block) if holds else parent,
         ))
         stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu,
-                             leads, block, settled, frames, unnamed))
+                             leads, block, settled, frames, holders))
     was = {element_id: part for element_id, part in last.values()}
     claimed: list[int | None] = []
     for control in controls:
@@ -458,11 +458,11 @@ def build_lines(
 def _region(control: _Control, siblings: Mapping[tuple[str, str], int]) -> tuple[int, tuple[int, ...] | None]:
     """The holder whose contents tell ``control`` from its like, and the parts
     of the window's frame on the way to it, or None where every part inside
-    counts: in a row of data, and in an unnamed holder with another beside it,
-    which one of two editor panes is until its text is read."""
+    counts: in a row of data, and in a holder with its like beside it, as two
+    editor panes are, named the same or not at all, until their text is read."""
     if control.holds or control.by.settled:
         return control.by.block, None
-    twin = next((at for at, like in control.by.unnamed if siblings[like] > 1), None)
+    twin = next((at for at, like in control.by.holders if siblings[like] > 1), None)
     return (control.by.block, control.by.frames) if twin is None else (twin, None)
 
 

@@ -160,6 +160,10 @@ class _Locator:
     position: tuple[int, int] | None = None
     contains: bool = False
 
+    def __post_init__(self) -> None:
+        if self.loose and isinstance(self.value, _Input):
+            raise _invalid("target.loose", "cannot free the numbers in a label that an input names")
+
     @property
     def exact(self) -> bool:
         """Whether the operations' own exact search finds it, as every
@@ -616,10 +620,13 @@ def _parameters(part: object) -> set[str]:
 
 
 def _bound(part: _Bindable, inputs: Mapping[str, str]) -> _Bindable:
-    """``part`` with each label an input names replaced by that input's text."""
+    """``part`` with each label an input names replaced by that input's text,
+    which must say something: an empty one is a part of every label."""
     changes: dict[str, object] = {}
     if isinstance(part, (_Locator, _Check)) and isinstance(part.value, _Input):
-        changes["value"] = inputs[part.value.name]
+        text = changes["value"] = inputs[part.value.name]
+        if isinstance(part, _Locator) and not text.strip():
+            raise _invalid("inputs", f"{part.value.name} names a control, so it cannot be empty")
     for field in fields(part):
         inner = getattr(part, field.name)
         if isinstance(inner, (_Locator, _Check)):

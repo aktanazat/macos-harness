@@ -26,7 +26,7 @@ from macos_harness import (
 from macos_harness.controls import Accessibility
 from macos_harness.macos import _AX_SEARCH_ROLES, MacOS, _AppIdentity
 from macos_harness.ops import Operations
-from macos_harness.routes import Routes, _Locator, _Tree
+from macos_harness.routes import Routes, _bound, _Input, _Locator, _Tree
 
 _APP = "com.example.demo"
 
@@ -1259,3 +1259,16 @@ def test_a_goal_look_cut_short_by_a_slow_app_looks_again_and_then_runs(desk: Cal
     result = app.route.run("open", app=_APP, timeout=5)
 
     assert (result.status, app.log) == ("done", ["opened"])
+
+
+@pytest.mark.parametrize("text", ["", "  "], ids=["empty", "blank"])
+def test_an_input_that_names_a_control_must_say_something(text: str) -> None:
+    """An empty one is a part of every label, so it pressed the only button there was."""
+    target = _Locator("AXButton", "title", _Input("project"), contains=True)
+    with pytest.raises(MacOSError, match="project names a control"):
+        _bound(target, {"project": text})
+
+
+def test_a_label_an_input_names_cannot_be_loose() -> None:
+    with pytest.raises(MacOSError, match="cannot free the numbers"):
+        _Locator("AXButton", "title", _Input("project"), loose=True)

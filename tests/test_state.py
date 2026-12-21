@@ -652,25 +652,29 @@ def test_a_page_that_changes_leaves_the_browsers_own_buttons_usable(split: bool,
     assert agent.state(browser("Storm passes", "Markets rise", "Sport"))[seen]["role"] == "AXButton"
 
 
-def _editor(*files: str, wrapped: bool) -> list[dict[str, object]]:
-    """Unnamed panes side by side, told apart only by the text inside each one's scroll area."""
+def _editor(*files: str, wrapped: bool, name: str | None) -> list[dict[str, object]]:
+    """Panes side by side, with the same ``name`` or none, told apart only by the text inside each."""
     at = 3 if wrapped else 2
     nodes: list[dict[str, object]] = [
         {"depth": 0, "role": "AXWindow", "title": "Editor"}, {"depth": 1, "role": "AXSplitGroup"},
         *([{"depth": 2, "role": "AXGroup"}] * wrapped),
     ]
-    for name in files:
+    for file in files:
         nodes += [
-            {"depth": at, "role": "AXGroup"}, {"depth": at + 1, "role": "AXButton", "title": "Close"},
-            {"depth": at + 1, "role": "AXScrollArea"}, {"depth": at + 2, "role": "AXTextArea", "value": name},
+            {"depth": at, "role": "AXGroup", "description": name},
+            {"depth": at + 1, "role": "AXButton", "title": "Close"},
+            {"depth": at + 1, "role": "AXScrollArea"}, {"depth": at + 2, "role": "AXTextArea", "value": file},
         ]
     return nodes
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["panes in the split", "panes in a group in it"])
 @pytest.mark.parametrize("now", [("contract",), ("contract", "notes")], ids=["one closed", "one closed, one opened"])
-def test_a_panes_button_is_refused_once_the_neighbouring_pane_took_its_place(now, wrapped: bool) -> None:
+@pytest.mark.parametrize("name", [None, "Editor"], ids=["nameless", "named the same"])
+def test_a_panes_button_is_refused_once_the_neighbouring_pane_took_its_place(
+    now, wrapped: bool, name: str | None
+) -> None:
     agent = _Agent()
-    close = agent.see(_editor("draft", "contract", wrapped=wrapped))['button "Close"']
+    close = agent.see(_editor("draft", "contract", wrapped=wrapped, name=name))['button "Close"']
     with pytest.raises(MacOSError, match="since your last look"):
-        agent.state(_editor(*now, wrapped=wrapped))[close]
+        agent.state(_editor(*now, wrapped=wrapped, name=name))[close]
