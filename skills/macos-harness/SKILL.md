@@ -56,8 +56,8 @@ Touch ID, a code read off his card or device, or a sign-in approval only he can 
 - `routes`: saved navigation
 - `data-first`: read app data; prove saves
 - `diagnostics`: failures
-- `handoff`: the call and what follows
-- `credentials`: logins, permissions
+- `handoff`: the call
+- `credentials`: logins
 - `native-backend`: optional backend
-- `vm`: apps off the user's screen
+- `vm`: apps off his screen
 - `spare`: warm Python steps
