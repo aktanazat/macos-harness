@@ -558,6 +558,8 @@ class _Desk(FakeHost):
         self.searches: dict[str, list[tuple[str, ...]]] = {"new note": [("File", "New Note")]}
         self.aimed: _Node | None = None
         self.opening = 0
+        # How many next searches the app cuts short, as one just woken does.
+        self.cut_short = 0
 
     def did(self, what: str) -> None:
         self.log.append(what)
@@ -626,6 +628,11 @@ class _Desk(FakeHost):
     def ax_wait(self, **query: object) -> dict[str, object]:
         if set(query) & (set(_FIELDS) - _EXACT):
             raise TypeError("ax_wait searches by title, identifier and description only")
+        if self.cut_short:
+            self.cut_short -= 1
+            self.clock.sleep(0.1)
+            raise MacOSError("The search was cut short", code=ErrorCode.TIMEOUT,
+                             details={"timeout": float(query.get("timeout", 5.0)), "complete": False})
         found = self._candidates(query)
         if len(found) > 1:
             raise MacOSError(f"AX wait found {len(found)} matches", code=ErrorCode.BAD_REQUEST,
@@ -1238,3 +1245,17 @@ def test_a_goal_reads_the_text_a_run_named_and_fails_on_any_other(desk: Callable
 
     assert saved["goal"]["value"] == {"input": "theme"}
     assert (met.status, unmet.status, unmet.at) == ("done", "diverged", "goal")
+
+
+def test_a_goal_look_cut_short_by_a_slow_app_looks_again_and_then_runs(desk: Callable[..., _Desk]) -> None:
+    app = desk(app_button := _Node("AXButton", AXTitle="Open"))
+    app_button.press = lambda: app.did("opened")
+    _desk_route(app, "open", lambda rec: rec.press(role="button", title="Open", postcondition=_said("opened")),
+                goal=_said("opened"))
+    app.last.attributes["AXTitle"] = "start"
+    app.log.clear()
+    app.cut_short = 2
+
+    result = app.route.run("open", app=_APP, timeout=5)
+
+    assert (result.status, app.log) == ("done", ["opened"])

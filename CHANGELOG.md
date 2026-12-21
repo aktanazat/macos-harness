@@ -415,6 +415,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A route run that looks whether its goal already holds no longer stops
+  when the app was too slow to search whole, as one just launched or woken
+  from a snapshot is; it looks again until a search completes.
 - `mac.wait_change` and `mac.see(after_change=True)` with no picture from
   before the last input, as in a new process after another one's click,
   measured from the changed window without saying so and timed out. The

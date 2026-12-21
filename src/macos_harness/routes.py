@@ -1049,6 +1049,23 @@ class Routes:
         self._check_identity(identity)
         return receipt
 
+    def _probe(self, check: _Check, identity: _AppIdentity, deadline: _Deadline) -> Receipt:
+        """One look at whether ``check`` already holds, looked again only
+        while the app's tree was too slow to search whole, as an app just
+        launched or woken is: a cut-short search proves nothing either
+        way, and the run must not act on it nor give up on it."""
+        ops = self._host.do
+        patience = _Deadline(deadline.timeout() or _CONDITION_SECONDS, ops._monotonic)
+        while True:
+            try:
+                return self._expect(check, identity, deadline, probe=True)
+            except OperationError as exc:
+                observed = exc.receipt.observed
+                cut_short = isinstance(observed, Mapping) and observed.get("reason") == "incomplete_search"
+                if not cut_short or patience.exhausted() or deadline.exhausted():
+                    raise
+            ops._sleep(min(check.interval, patience.remaining()))
+
     def _observe(self, check: _Check, pid: int, timeout: float) -> Receipt:
         """`Operations.expect` for a check the operations' exact search
         cannot make, read from walks of the app's tree, with the same
@@ -1322,7 +1339,7 @@ class Routes:
                 if not values:
                     at = "goal"
                     try:
-                        check = self._expect(route.goal, identity, deadline, probe=True)
+                        check = self._probe(route.goal, identity, deadline)
                     except OperationError as exc:
                         # Only a completed search or comparison proves the goal unmet.
                         observed = exc.receipt.observed
