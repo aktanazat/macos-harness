@@ -639,6 +639,14 @@ follows [Semantic Versioning](https://semver.org/).
 - `macos-harness state` prints a window as compact text, a line per control;
   `macos-harness tree` prints the whole accessibility tree as JSON, as `state`
   did.
+- A `--vm` run, `vm put`, `vm stop` and `vm start` fail at once with
+  `vm.guest_failed`, naming the restart that fixes it, when the guest
+  refuses the connection although it accepted one since tart started the
+  VM: its `vm serve` is gone. They waited until the caller's own deadline.
+  A guest that has accepted none since tart started it, after `vm start`
+  or a raw `tart run`, is still taken to be starting. `--timeout SECONDS`
+  with `--vm` bounds the wait for the guest.
+
 - A `--vm` run, `vm put`, `vm stop` and `vm start` find the guest's
   address the way `tart ip` does, without starting `tart ip` each time,
   and use it only while the same `tart run` runs the VM from before the

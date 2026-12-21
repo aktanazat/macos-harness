@@ -781,13 +781,87 @@ def test_a_run_fails_at_once_when_tart_lists_the_vm_stopped(tmp_path, monkeypatc
     assert raised.value.code == "vm.unreachable"
 
 
-def test_a_run_gives_up_waiting_for_the_guest_at_the_callers_timeout(tmp_path, monkeypatch, running_fake):
+def _vm_error(argv: list[str], capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    """The JSON error `macos-harness --json-errors` printed for ``argv``."""
+    assert _without_hanging(lambda: cli.main(["--json-errors", *argv])) == 1
+    return json.loads(capsys.readouterr().err.splitlines()[-1])
+
+
+def test_a_vm_run_gives_up_waiting_for_the_guest_at_its_timeout(monkeypatch, capsys, running_fake):
+    """A --vm run took no timeout, so a guest that never accepted held it
+    until the caller's own deadline killed it."""
     _jumping_clock(monkeypatch)
 
-    with pytest.raises(MacOSError, match="did not accept a connection within 250s") as raised:
-        _without_hanging(lambda: vm.run("t1", ["-c", "pass"], None, timeout=250))
+    error = _vm_error(["--vm", "t1", "--timeout", "250", "-c", "pass"], capsys)
 
-    assert raised.value.code == ErrorCode.TIMEOUT
+    assert error["code"] == ErrorCode.TIMEOUT
+    assert "did not accept a connection within 250s" in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "guest_argv"),
+    [
+        (["--vm", "t1", "--timeout", "5", "-c", "pass"], ["-c", "pass"]),
+        (["--timeout=5", "--vm=t1", "-c", "pass"], ["-c", "pass"]),
+        (["--vm", "t1", "--time", "5", "apps"], ["apps"]),
+        (["--vm", "t1", "--timeout", "5", "shortcuts", "Tidy", "--timeout", "7"], ["shortcuts", "Tidy", "--timeout", "7"]),
+    ],
+)
+def test_a_vm_run_sends_the_guest_its_command_without_the_hosts_options(argv, guest_argv, capsys, running_fake):
+    sent: list[object] = []
+
+    with _guest_answering(lambda request, sock: sent.append(request["argv"])):
+        _vm_error(argv, capsys)
+
+    assert sent == [["--json-errors", *guest_argv]]
+
+
+def test_timeout_without_a_vm_is_refused(capsys):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["--timeout", "5", "-c", "pass"])
+
+    assert exited.value.code == 2
+    assert "--timeout bounds a --vm run" in capsys.readouterr().err
+
+
+def test_a_run_fails_at_once_when_the_guests_server_is_gone(capsys, running_fake):
+    """A guest that had answered in this run and then stopped serving held
+    the run until the caller's deadline, as if it were still starting."""
+    with _guest_answering(lambda request, sock: vm._send(sock, {"version": "9", "address": "192.0.2.1"})):
+        vm.start("t1")
+
+    error = _vm_error(["--vm", "t1", "-c", "pass"], capsys)
+
+    assert error["code"] == "vm.guest_failed"
+    assert "`macos-harness vm stop t1 --no-flush`, then `macos-harness vm start t1`" in error["message"]
+
+
+def test_a_run_waits_for_a_guest_still_starting_in_a_new_run(tmp_path, monkeypatch, running_fake):
+    """The guest answered in the VM's run before; tart runs it anew, as a
+    raw `tart run` does, and its server is not up yet: that is a guest still
+    starting, not one whose server is gone."""
+    fake, holder = running_fake
+    with _guest_answering(lambda request, sock: vm._send(sock, {"version": "9", "address": "192.0.2.1"})):
+        vm.start("t1")
+    _stopped(fake, holder)
+    (fake / "state").write_text("running", encoding="utf-8")
+    home = tmp_path / "guest"
+    listeners: list[socket.socket] = []
+
+    def pause(seconds: float) -> None:
+        if not listeners:
+            listeners.append(_stdlib_guest(home))
+
+    monkeypatch.setattr(vm.time, "sleep", pause)
+
+    try:
+        with _tart_running(tmp_path):
+            printed = _without_hanging(lambda: vm._guest_program("t1", "print('ran')"))
+    finally:
+        for listener in listeners:
+            listener.close()
+
+    assert printed == "ran\n"
 
 
 def test_stop_cuts_power_only_once_the_guest_says_its_disk_is_flushed(tmp_path, monkeypatch, capsys, running_fake):

@@ -789,19 +789,48 @@ def _address(name: str) -> str:
     return max(leased)[1]
 
 
+def _accepted_in(name: str) -> str | None:
+    """The tart run, as `_running_as` names it, in which ``name``'s guest
+    last accepted a connection."""
+    try:
+        return (_home(name) / "accepted").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _note_accepted(name: str, run: str) -> None:
+    if _accepted_in(name) != run:
+        noted = _home(name) / f".accepted-{uuid.uuid4().hex}"
+        noted.write_text(run, encoding="utf-8")
+        noted.replace(_home(name) / "accepted")
+
+
 def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
     """A connection to ``name``'s guest once it accepts one, trying again
     `_POLL_SECONDS` after each failed try until ``waiting`` ends; its reads
     wait as long as they take. An address is used only while the same tart
     process runs the VM from before it is looked up until the connection is
     made: no other VM then holds the VM's MAC address, since `tart run`
-    gives a VM a new one when a running VM has it, nor its lease."""
+    gives a VM a new one when a running VM has it, nor its lease.
+
+    A refused connection tells a guest still starting from one whose
+    `vm serve` is gone only by what came before it in the same run: a
+    guest that accepted a connection since this tart process started the
+    VM had its server up, so a refusal now fails at once; in a run whose
+    guest accepted none yet, the guest is taken to be starting, after
+    `vm start` or a raw `tart run`, and the wait goes on."""
     while True:
         run = _running_as(name)
         try:
             if run is None:
                 raise ConnectionError(f"tart has not started {name} yet")
             sock = socket.create_connection((_address(name), GUEST_PORT), timeout=_RETRY_SECONDS)
+        except ConnectionRefusedError as exc:
+            if run == _accepted_in(name):
+                raise _server_gone(name) from None
+            waiting.check(what, f"{exc}: the guest is still starting, or `vm serve` does not run in it")
+            waiting.pause()
+            continue
         except OSError as exc:
             waiting.check(what, str(exc) or type(exc).__name__)
             waiting.pause()
@@ -810,6 +839,7 @@ def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
             sock.close()
             waiting.check(what, f"tart restarted {name}")
             continue
+        _note_accepted(name, run)
         sock.settimeout(None)
         # tart cuts a guest's power without closing its connections;
         # keepalive notices the missing guest instead of waiting forever.
@@ -818,6 +848,16 @@ def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         return sock
+
+
+def _server_gone(name: str) -> MacOSError:
+    return MacOSError(
+        f"{name}'s guest refused the connection, though it accepted one since tart started "
+        "it, so `macos-harness vm serve` no longer runs in the guest: its Terminal window "
+        "closed, its user logged out, or it stopped. Restart the guest: "
+        f"`macos-harness vm stop {name} --no-flush`, then `macos-harness vm start {name}`",
+        code="vm.guest_failed",
+    )
 
 
 def _answer(name: str, reply: dict[str, object]) -> dict[str, object]:

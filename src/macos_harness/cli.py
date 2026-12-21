@@ -207,16 +207,21 @@ def _program_arg(value: str) -> tuple[str, str]:
     return name, text
 
 
-def _without_vm(argv: Iterable[str]) -> list[str]:
-    """``argv`` with its ``--vm NAME`` or ``--vm=NAME`` left out."""
+def _for_guest(argv: Iterable[str], command: str | None) -> list[str]:
+    """``argv`` without what only this Mac reads: ``--vm NAME`` and, before
+    ``command``, ``--timeout SECONDS``, each spaced or joined by ``=`` and
+    ``--timeout`` shortened as argparse lets it be."""
     kept: list[str] = []
     skip = False
+    before_command = True
     for token in argv:
+        flag = token.partition("=")[0]
         if skip:
             skip = False
-        elif token == "--vm":
-            skip = True
-        elif not token.startswith("--vm="):
+        elif flag == "--vm" or (before_command and len(flag) > 2 and "--timeout".startswith(flag)):
+            skip = "=" not in token
+        else:
+            before_command = before_command and token != command
             kept.append(token)
     return kept
 
@@ -228,7 +233,7 @@ def _forward_to_vm(
     ``program`` is `run`'s file, read here because the guest cannot."""
     from . import vm
 
-    forwarded = _without_vm(argv)
+    forwarded = _for_guest(argv, args.command)
     stdin = program
     if args.command == "run":
         after_run = forwarded.index("run") + 1
@@ -241,7 +246,7 @@ def _forward_to_vm(
             parser.print_help()
             return 2
         stdin = sys.stdin.read()
-    return vm.run(args.vm, forwarded, stdin)
+    return vm.run(args.vm, forwarded, stdin, timeout=args.vm_timeout)
 
 
 def _run_vm(args: argparse.Namespace) -> int:
@@ -339,6 +344,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agent-id", help="name this agent's colored virtual pointer")
     parser.add_argument(
         "--vm", metavar="NAME", help="run inside the disposable VM NAME; see `macos-harness vm`"
+    )
+    parser.add_argument(
+        "--timeout",
+        dest="vm_timeout",
+        type=float,
+        metavar="SECONDS",
+        help="with --vm: fail after waiting this many seconds for the guest to accept; "
+        "unset, wait until it does or its server is gone",
     )
     errors = argparse.ArgumentParser(add_help=False)
     errors.add_argument(
@@ -582,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
         "repl", "spare", "telemetry", "vm", "allow-secret-input", "call", "mcp", "serve", "tools",
     ):
         parser.error(f"{args.command} runs only on this Mac; drop --vm")
+    if args.vm_timeout is not None and args.vm is None:
+        parser.error("--timeout bounds a --vm run's wait for its guest; add --vm NAME or drop it")
     if args.command == "telemetry":
         from .telemetry import run_cli as run_telemetry_cli
 
