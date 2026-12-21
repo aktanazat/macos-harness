@@ -679,6 +679,8 @@ def test_element_actions_route_through_the_native_handle_client(monkeypatch) -> 
         "get",
         "get_attributes",
         "set",
+        "get_attributes",
+        "get",
         "perform",
     ]
     assert client.calls[2][1] == {
@@ -686,7 +688,7 @@ def test_element_actions_route_through_the_native_handle_client(monkeypatch) -> 
         "attribute": "AXValue",
         "value": "hello",
     }
-    assert client.calls[3][1] == {"handle": sentinel, "action": "AXPress"}
+    assert client.calls[5][1] == {"handle": sentinel, "action": "AXPress"}
 
 
 def test_targeted_ax_press_dispatches_once_through_native_and_never_locally(

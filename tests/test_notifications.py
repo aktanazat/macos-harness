@@ -112,6 +112,9 @@ class _Center(MacOS):
         return list(self.tree[self.nodes.index(element)][1].get("actions", []))
 
     def _copy_attribute(self, element: object, attribute: str, *, checked: bool = False) -> object:
+        """A node's children; a banner, which lies in no window, has none."""
+        if attribute == "AXWindow":
+            return None
         assert attribute == "AXChildren"
         position = self.nodes.index(element)
         depth = self.tree[position][0]

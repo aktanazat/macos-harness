@@ -2270,7 +2270,10 @@ def _press_that_reports_attribute_unsupported(monkeypatch, mac: MacOS, *, role_r
     monkeypatch.setattr(
         AS, "AXUIElementPerformAction", lambda element, action: AS.kAXErrorAttributeUnsupported
     )
-    monkeypatch.setattr(AS, "AXUIElementCopyAttributeValue", lambda element, name, _out: role_read)
+    monkeypatch.setattr(
+        AS, "AXUIElementCopyAttributeValue",
+        lambda element, name, _out: role_read if name == "AXRole" else (AS.kAXErrorNoValue, None),
+    )
     return index
 
 
@@ -2283,7 +2286,7 @@ def test_perform_reports_an_action_that_took_its_element_away_as_done(monkeypatc
         monkeypatch, mac, role_read=(macos_module.AS.kAXErrorInvalidUIElement, None)
     )
 
-    assert mac.ax.perform(index, "AXPress") is None
+    assert mac.ax.perform(index, "AXPress")["action"] == "AXPress"
 
 
 def test_perform_still_fails_when_the_element_outlives_a_failed_action(monkeypatch) -> None:
@@ -2294,6 +2297,88 @@ def test_perform_still_fails_when_the_element_outlives_a_failed_action(monkeypat
         mac.ax.perform(index, "AXPress")
 
     assert caught.value.details["ax_error"] == -25205
+
+
+class _Controls(MacOS):
+    """One element of pid 42's window 7, element index 0, whose
+    attributes ``values`` holds; a set lands as ``applied`` turns it, as
+    a slider snaps to its steps. Records each attribute read."""
+
+    def __init__(self, monkeypatch, values: dict[str, object], applied=lambda value: value) -> None:
+        super().__init__()
+        self.values = values
+        self.reads: list[str] = []
+        self.element, self.window = object(), object()
+        self._remember_element(self.element)
+        AS = macos_module.AS
+
+        def set_value(element, attribute, value):
+            self.values[attribute] = applied(value)
+            return 0
+
+        monkeypatch.setattr(AS, "AXUIElementSetAttributeValue", set_value)
+        monkeypatch.setattr(AS, "AXUIElementCopyActionNames", lambda element, _out: (0, ["AXPress"]))
+        monkeypatch.setattr(AS, "AXUIElementPerformAction", lambda element, action: 0)
+
+    def _is_ax_element(self, value) -> bool:
+        return value in (self.element, self.window)
+
+    def _element_pid(self, element) -> int:
+        return 42
+
+    def _hold_before_input(self, pid, window_id=None) -> None:
+        return None
+
+    def _refuse_secret_input(self, pid, operation) -> None:
+        return None
+
+    def _frontmost_app(self) -> dict[str, object]:
+        return {"name": "Other", "pid": 7}
+
+    def _copy_attribute(self, element, attribute, **kwargs):
+        return self.window if attribute == "AXWindow" else self.values.get(attribute)
+
+    def _ax_window_id(self, window) -> int:
+        assert window is self.window
+        return 7
+
+    def get(self, element_index, attribute="AXValue", *, missing_ok=False):
+        self.reads.append(attribute)
+        return self.values.get(attribute)
+
+    def get_attributes(self, element_index, attributes):
+        self.reads.extend(attributes)
+        return {name: self.values.get(name) for name in attributes}
+
+
+def test_set_returns_the_value_the_app_took_with_its_window(monkeypatch) -> None:
+    """set returned None, so a slider that snapped 0.33 to 0.3 took
+    another read to notice."""
+    mac = _Controls(monkeypatch, {"AXRole": "AXSlider", "AXValue": 0.0}, applied=lambda value: round(value, 1))
+
+    result = mac.ax.set(0, "AXValue", 0.33)
+
+    assert result == {
+        "attribute": "AXValue", "value": 0.3, "pid": 42, "window_id": 7,
+        "frontmost": {"name": "Other", "pid": 7},
+    }
+
+
+def test_set_on_a_secure_field_never_reads_its_value_back(monkeypatch) -> None:
+    mac = _Controls(monkeypatch, {"AXRole": "AXTextField", "AXSubrole": "AXSecureTextField"})
+
+    result = mac.ax.set(0, "AXValue", "hunter2")
+
+    assert result["value_withheld"] == "secure text field"
+    assert "value" not in result and "AXValue" not in mac.reads
+
+
+def test_perform_returns_the_action_its_window_and_the_app_in_front(monkeypatch) -> None:
+    mac = _Controls(monkeypatch, {"AXRole": "AXButton"})
+
+    assert mac.ax.perform(0, "press") == {
+        "action": "AXPress", "pid": 42, "window_id": 7, "frontmost": {"name": "Other", "pid": 7},
+    }
 
 
 def test_perform_takes_an_apps_own_action_by_the_name_it_shows(monkeypatch) -> None:
@@ -2643,6 +2728,69 @@ def test_hover_stops_when_the_app_comes_forward(monkeypatch) -> None:
 
     with pytest.raises(FocusChangedError, match="during hover"):
         mac.hover(310, 120, app="Demo", coordinate_space="screen")
+
+
+def test_drag_returns_the_window_it_went_to_and_both_ends(monkeypatch) -> None:
+    mac = _Unattended()
+    _routed(monkeypatch, mac)
+    monkeypatch.setattr(mac, "_frontmost_app", lambda: {"name": "Other", "pid": 7})
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 200, 200))
+
+    result = mac.drag(110, 60, 150, 70, app="Demo", coordinate_space="screen", steps=2)
+
+    assert (result["window_id"], result["target_is_frontmost"]) == (7, False)
+    assert (result["start"], result["screen"]) == ({"x": 110.0, "y": 60.0}, {"x": 150.0, "y": 70.0})
+
+
+class _ScrollBars(_Unattended):
+    """An app whose list, under any point, is a text inside a scroll area
+    whose vertical bar stands at ``position`` and moves by ``step`` at
+    each scroll event it takes."""
+
+    def __init__(self, position: float | None, step: float) -> None:
+        super().__init__()
+        self.position, self.step = position, step
+        self.text, self.area, self.bar = object(), object(), object()
+
+    def _hit(self, pid, point):
+        return self.text, {"role": "AXStaticText", "title": None, "description": None}
+
+    def _copy_attribute(self, element, attribute, **kwargs):
+        return {
+            (self.text, "AXRole"): "AXStaticText", (self.text, "AXParent"): self.area,
+            (self.area, "AXRole"): "AXScrollArea",
+            (self.area, "AXVerticalScrollBar"): None if self.position is None else self.bar,
+            (self.bar, "AXValue"): self.position,
+        }.get((element, attribute))
+
+    def _post(self, event, pid):
+        if self.position is not None:
+            self.position = min(1.0, self.position + self.step)
+
+
+@pytest.mark.parametrize(
+    ("position", "step", "scrolled", "after"),
+    [(0.5, 0.25, True, {"vertical": 0.75}), (1.0, 0.25, False, {"vertical": 1.0}), (None, 0.25, None, None)],
+    ids=["moved", "at-its-end", "no-scroll-area"],
+)
+def test_scroll_says_whether_its_scroll_bars_moved(monkeypatch, position, step, scrolled, after) -> None:
+    """scroll returned None, so an agent scrolled a list already at its end
+    and took a screenshot to learn nothing moved."""
+    mac = _ScrollBars(position, step)
+    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
+    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
+    monkeypatch.setattr(mac, "_pid", lambda app: 42)
+    monkeypatch.setattr(mac, "_hold_before_input", lambda pid, window_id=None: None)
+    monkeypatch.setattr(macos_module.time, "sleep", lambda seconds: None)
+    clock = [0.0]
+    monkeypatch.setattr(mac, "_now", lambda: clock[0])
+    monkeypatch.setattr(mac, "_pause", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    mac.hide_pointer()
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 800, 600))
+
+    result = mac.scroll(-50, app="Demo", x=300, y=200, coordinate_space="screen")
+
+    assert (result["window_id"], result["scrolled"], result["scroll_position"]) == (7, scrolled, after)
 
 
 def test_scroll_without_a_point_targets_the_screenshot_window_center(monkeypatch) -> None:

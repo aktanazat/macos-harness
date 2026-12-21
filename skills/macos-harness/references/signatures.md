@@ -45,7 +45,8 @@ mac.handoff(*, reason, app)
 - `see(crop=(x, y, w, h), zoom=2)` captures part of a window; `see(display=0)` or `region=` captures the screen composited, with `shows` listing visible windows.
 - `place` moves/resizes via Accessibility without activating.
 - `key` names: `return`, `page-down`, `f5`, `slash`, `minus`, or one character after modifiers joined by `+` (`cmd+-`, `cmd+?`); every `menus` shortcut works.
-- `mac.scroll`: negative `delta_y` scrolls down; pixels unless `unit="line"`.
+- `mac.scroll`: negative `delta_y` scrolls down; pixels unless `unit="line"`. It returns `scrolled` (did the scroll bars move; None where none show) and `scroll_position`.
+- `drag` returns `click`'s result plus `start`; `ax.set` returns the value read back (never a secure field's), `window_id` and `frontmost`; `ax.perform` returns `window_id` and `frontmost`.
 - `modifiers="shift"` (or `"cmd+shift"`, or a list) on `click`, `drag`, `do.click` shift-clicks or command-clicks. `hover` posts a mouse-moved event to the window (tooltips, hover menus, web `:hover`); `move` only moves the overlay.
 - `mac.menu_index(app)` caches every menu item per app version; `mac.do.menu_search` picks the single best match and refuses ties, submenus, disabled items.
 - `mac.notifications()` lists banners with `actions`; `mac.ax.perform(note["element"], "Close")` dismisses one.

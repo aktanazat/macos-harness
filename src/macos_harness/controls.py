@@ -373,15 +373,15 @@ class Accessibility:
             return self._host.get(element_index, attributes)
         return self._host.get_attributes(element_index, attributes)
 
-    def set(self, element_index: ElementRef, attribute: str, value: Any) -> None:
-        self._host.set(element_index, value, attribute)
+    def set(self, element_index: ElementRef, attribute: str, value: Any) -> dict[str, Any]:
+        return self._host.set(element_index, value, attribute)
 
     def actions(self, element_index: ElementRef) -> list[str]:
         element = self._host._local_element(element_index)
         return self._host._actions(element)
 
-    def perform(self, element_index: ElementRef, action: str = "AXPress") -> None:
-        self._host.perform_action(element_index, action)
+    def perform(self, element_index: ElementRef, action: str = "AXPress") -> dict[str, Any]:
+        return self._host.perform_action(element_index, action)
 
     def parameterized(self, element_index: ElementRef, attribute: str, parameter: Any) -> Any:
         error, value = AS.AXUIElementCopyParameterizedAttributeValue(

@@ -15,6 +15,13 @@ follows [Semantic Versioning](https://semver.org/).
   (`macos-harness call`). `macos-harness tools` lists them.
 - The reply to every typed action says what changed in the app, with a picture
   when only the picture changed.
+- `mac.scroll`, `mac.drag`, `mac.ax.set` and `mac.ax.perform` return what
+  they did instead of nothing: the window and whether the app was in
+  front; `scroll` also whether the scroll bars under the point moved
+  (`scrolled`, False at a list's end) and where they stand; `drag` its
+  start point; `set` the value the element reads afterwards (a secure
+  field's is never read); `perform` the action run and the app in front
+  after it.
 - `mac.click`, `mac.drag` and `mac.do.click` take `modifiers=` (`"shift"`,
   `"cmd+shift"`, or a list of `cmd`, `shift`, `option`, `control`) held
   on every mouse event, for shift-click and command-click selection or

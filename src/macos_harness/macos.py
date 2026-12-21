@@ -811,6 +811,11 @@ _INPUT_WAIT: float | None = None
 # still sliding into place.
 _FRAME_SECONDS = 1 / 60
 _STILL_SECONDS = 0.5
+# How long a scroll's result watches its scroll bars, a display frame
+# apart, for them to move. A posted input's effect on focus showed within
+# 62ms in 360 trials (`ops._FOCUS_WATCH_SECONDS`), so bars still unmoved
+# after this are reported unmoved; scroll bars themselves were not timed.
+_SCROLL_WATCH_SECONDS = 0.1
 # How long a click waits before asking accessibility again what lies at an
 # element's center when the first answer named something else.
 _HIT_AGAIN_SECONDS = 0.1
@@ -5103,7 +5108,13 @@ class MacOS:
         self.click(element=element, app=pid)
         return "click"
 
-    def set(self, element_index: ElementRef, value: Any, attribute: str = "AXValue") -> None:
+    def set(
+        self, element_index: ElementRef, value: Any, attribute: str = "AXValue"
+    ) -> dict[str, JSONValue]:
+        """Set ``attribute`` of one element to ``value`` and return what
+        it reads now (`_read_back`), with its window and the app in front,
+        so a caller sees an app that took the set differently, or not at
+        all, without another read."""
         if attribute == "AXSelectedTextRange" and isinstance(value, Mapping):
             location, length = value.get("location"), value.get("length")
             if (
@@ -5126,23 +5137,55 @@ class MacOS:
             self._refuse_secret_input(pid, "set")
         self._hold_before_input(pid)
         self._show_element_pointer(element_index)
+        window_id = self._element_window_id(element)
         if not self._is_ax_element(element):
             element.client.set(element, attribute, value)
-            return
-        if attribute == "AXSelectedTextRange" and isinstance(value, Mapping):
-            value = AS.AXValueCreate(AS.kAXValueCFRangeType, (location, length))
-        error = AS.AXUIElementSetAttributeValue(element, attribute, value)
-        if error != _AX_SUCCESS:
-            raise _ax_error(
-                f"Set {attribute} on element {element_index}",
-                error,
-                element_index=element_index,
-                attribute=attribute,
-            )
+        else:
+            if attribute == "AXSelectedTextRange" and isinstance(value, Mapping):
+                value = AS.AXValueCreate(AS.kAXValueCFRangeType, (location, length))
+            error = AS.AXUIElementSetAttributeValue(element, attribute, value)
+            if error != _AX_SUCCESS:
+                raise _ax_error(
+                    f"Set {attribute} on element {element_index}",
+                    error,
+                    element_index=element_index,
+                    attribute=attribute,
+                )
+        return {
+            "attribute": attribute, **self._read_back(element_index, attribute),
+            "pid": pid, "window_id": window_id, "frontmost": self._frontmost_app(),
+        }
+
+    def _read_back(self, element_index: ElementRef, attribute: str) -> dict[str, JSONValue]:
+        """``attribute`` as one element reads after a set: ``value``, or
+        ``value_withheld`` for a secure text field's value, which is never
+        read, or ``read_failure`` when the read failed; the set itself
+        stands either way."""
+        try:
+            if attribute in _SENSITIVE_ATTRIBUTES and _secure(
+                self.get_attributes(element_index, ("AXRole", "AXSubrole"))
+            ):
+                return {"value_withheld": "secure text field"}
+            return {"value": self.get(element_index, attribute, missing_ok=True)}
+        except MacOSError as exc:
+            return {"read_failure": str(exc)}
+
+    def _element_window_id(self, element: object) -> int | None:
+        """The window server's number for the window a resolved
+        ``element`` lies in; None for an agent's handle or where
+        Accessibility names none."""
+        if not self._is_ax_element(element):
+            return None
+        return self._ax_window_id(self._copy_attribute(element, "AXWindow"))
 
     set_value = set
 
-    def perform_action(self, element_index: ElementRef, action: str = "AXPress") -> None:
+    def perform_action(
+        self, element_index: ElementRef, action: str = "AXPress"
+    ) -> dict[str, JSONValue]:
+        """Perform ``action`` on one element and return the action that
+        ran, the window the element lay in before it, and the app in front
+        after it, which says whether the action brought its app forward."""
         element = self._element(element_index)
         normalized = _ACTION_ALIASES.get(action.casefold(), action)
         pid = self._element_pid(element_index)
@@ -5156,11 +5199,16 @@ class MacOS:
             self._yield_to_person(pid, f"performing {normalized} in the app in front")
         self._hold_before_input(pid)
         pointer_ref = element_index
+        window_id = self._element_window_id(element)
+
+        def performed() -> dict[str, JSONValue]:
+            return {"action": normalized, "pid": pid, "window_id": window_id, "frontmost": self._frontmost_app()}
+
         if not self._is_ax_element(element):
             marked = self._show_element_pointer(pointer_ref)
             element.client.perform(element, normalized)
             self._pulse_element_pointer(marked and normalized == "AXPress")
-            return
+            return performed()
         available = self._actions(element)
         if normalized not in available:
             named = [item for item in available if _action_name(item).casefold() == normalized.casefold()]
@@ -5185,7 +5233,7 @@ class MacOS:
         error = AS.AXUIElementPerformAction(element, normalized)
         if error == _AX_SUCCESS or self._gone_after_action(element, error):
             self._pulse_element_pointer(marked and normalized == "AXPress")
-            return
+            return performed()
         hints = []
         if error == AS.kAXErrorCannotComplete:
             hints.append(
@@ -8340,10 +8388,11 @@ class MacOS:
         duration: float = 0.25,
         steps: int = 12,
         modifiers: str | Iterable[str] | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         """Drag ``button`` from one point to another in ``app``, every
         event routed to the window that took the mouse-down and holding
-        ``modifiers`` as `click` does, as an option-drag copies."""
+        ``modifiers`` as `click` does, as an option-drag copies. The
+        result is `click`'s, with the ``start`` screen point."""
         self._ensure_accessibility()
         self._ensure_post_events()
         button = self._validate_button(button)
@@ -8384,6 +8433,14 @@ class MacOS:
             post(up_type, end)
             self._guard_focus(focus_before, pid, "drag")
         activity.action(self._overlay.agent_id, "drag", app_pid=pid, window_id=window.window_id)
+        result = self._pointer_result(
+            app, pid, window.window_id,
+            in_front=focus_before is not None and int(focus_before["pid"]) == pid,
+            background="a view of an inactive app may take the first mouse-down as a click "
+            "that only activates it, so this drag may not have moved anything",
+        )
+        result["start"] = {"x": start[0], "y": start[1]}
+        return result
 
     def scroll(
         self,
@@ -8397,7 +8454,7 @@ class MacOS:
         x: float | None = None,
         y: float | None = None,
         coordinate_space: str = "screenshot",
-    ) -> None:
+    ) -> dict[str, JSONValue]:
         """Scroll ``app`` at ``x``/``y``; with no point, at the center of the
         window ``window_id`` names, else of the window in ``app``'s last
         screenshot or the one ``screenshot`` names, else of ``app``'s
@@ -8405,6 +8462,11 @@ class MacOS:
 
         A scroll event only lands in the window it is routed to, so the
         point decides which window scrolls; there is no app-wide scroll.
+        The result names that window, whether the app was in front, and
+        ``scrolled``: whether the scroll bars of the scroll area under the
+        point moved (`_scroll_bars`), None where accessibility shows none;
+        False is a view already at its end, or one that did not take the
+        scroll. ``scroll_position`` is where its bars then stand, 0 to 1.
         """
         self._ensure_accessibility()
         self._ensure_post_events()
@@ -8476,6 +8538,8 @@ class MacOS:
             y_steps.extend([0] * (count - len(y_steps)))
             x_steps.extend([0] * (count - len(x_steps)))
 
+            area = self._scroll_area(pid, point)
+            before = None if area is None else self._scroll_position(area)
             for step_y, step_x in zip(y_steps, x_steps, strict=True):
                 event = AS.CGEventCreateScrollWheelEvent(
                     self._event_source, scroll_unit, 2, int(step_y), int(step_x)
@@ -8486,6 +8550,40 @@ class MacOS:
                 time.sleep(0.01)
                 self._guard_focus(focus_before, pid, "scroll")
         activity.action(self._overlay.agent_id, "scroll", app_pid=pid, window_id=window.window_id)
+        after = before
+        if area is not None and before is not None:
+            settled = self._now() + _SCROLL_WATCH_SECONDS
+            while (after := self._scroll_position(area)) == before and self._now() < settled:
+                self._pause(_FRAME_SECONDS)
+        return {
+            "pid": pid,
+            "window_id": window.window_id,
+            "target_is_frontmost": focus_before is not None and int(focus_before["pid"]) == pid,
+            "point": {"x": point[0], "y": point[1]},
+            "scrolled": None if before is None else after != before,
+            "scroll_position": after,
+        }
+
+    def _scroll_area(self, pid: int, point: tuple[float, float]) -> object | None:
+        """The scroll area accessibility finds at screen ``point`` in
+        ``pid``, or holding what it finds there; None where it names none."""
+        node, _ = self._hit(pid, point)
+        while node is not None:
+            if self._copy_attribute(node, "AXRole") == "AXScrollArea":
+                return node
+            node = self._copy_attribute(node, "AXParent")
+        return None
+
+    def _scroll_position(self, area: object) -> dict[str, float] | None:
+        """Where ``area``'s vertical and horizontal scroll bars stand, each
+        0 at the top or left to 1 at the end; None where it shows neither."""
+        position: dict[str, float] = {}
+        for name, attribute in (("vertical", "AXVerticalScrollBar"), ("horizontal", "AXHorizontalScrollBar")):
+            bar = self._copy_attribute(area, attribute)
+            value = None if bar is None else self._copy_attribute(bar, "AXValue")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                position[name] = float(value)
+        return position or None
 
     def type(
         self, text: str, *, app: str | int | None = None, window_id: int | None = None
