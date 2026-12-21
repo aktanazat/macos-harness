@@ -15,9 +15,10 @@ mac.see(app=None, *, window_index=0, window_id=None, display=None, region=None, 
 mac.wait_change(app=None, *, window_index=0, window_id=None, region=None, by="pixels", timeout=30.0, settle=0.15)
 mac.key(key, *, app=None, window_id=None, repeat=1)
 mac.type(text, *, app=None, window_id=None)
-mac.click(x=None, y=None, *, element=None, app=None, window_id=None, screenshot=None, button="left", clicks=1, coordinate_space="screenshot")
+mac.click(x=None, y=None, *, element=None, app=None, window_id=None, screenshot=None, button="left", clicks=1, coordinate_space="screenshot", modifiers=None)
+mac.hover(x=None, y=None, *, element=None, app=None, window_id=None, screenshot=None, coordinate_space="screenshot")
 mac.scroll(delta_y, delta_x=0, *, app=None, window_id=None, screenshot=None, unit="pixel", x=None, y=None, coordinate_space="screenshot")
-mac.drag(from_x, from_y, to_x, to_y, *, app=None, window_id=None, screenshot=None, button="left", coordinate_space="screenshot", duration=0.25, steps=12)
+mac.drag(from_x, from_y, to_x, to_y, *, app=None, window_id=None, screenshot=None, button="left", coordinate_space="screenshot", duration=0.25, steps=12, modifiers=None)
 mac.move(x, y, *, app=None, screenshot=None, coordinate_space="screenshot", duration=0.16)
 mac.script(source, *, language="AppleScript", timeout=None)
 mac.sdef(app)
@@ -45,6 +46,7 @@ mac.handoff(*, reason, app)
 - `place` moves/resizes via Accessibility without activating.
 - `key` names: `return`, `page-down`, `f5`, `slash`, `minus`, or one character after modifiers joined by `+` (`cmd+-`, `cmd+?`); every `menus` shortcut works.
 - `mac.scroll`: negative `delta_y` scrolls down; pixels unless `unit="line"`.
+- `modifiers="shift"` (or `"cmd+shift"`, or a list) on `click`, `drag`, `do.click` shift-clicks or command-clicks. `hover` posts a mouse-moved event to the window (tooltips, hover menus, web `:hover`); `move` only moves the overlay.
 - `mac.menu_index(app)` caches every menu item per app version; `mac.do.menu_search` picks the single best match and refuses ties, submenus, disabled items.
 - `mac.notifications()` lists banners with `actions`; `mac.ax.perform(note["element"], "Close")` dismisses one.
 - One process at a time holds ScreenCaptureKit; others fall back to `screencapture`.
@@ -104,7 +106,7 @@ mac.do.key(key, *, app, window_id=None, repeat=1, timeout=5.0, postcondition=Non
 mac.do.type(text, *, app, window_id=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.paste(text=None, *, app, html=None, rtf=None, tsv=None, files=(), window_id=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.open_files(files, *, app, timeout=10.0, postcondition=None, once=None, dry_run=False)
-mac.do.click(x=None, y=None, *, element=None, app, window_id=None, screenshot=None, button="left", clicks=1, coordinate_space="screenshot", timeout=5.0, postcondition=None, once=None, dry_run=False)
+mac.do.click(x=None, y=None, *, element=None, app, window_id=None, screenshot=None, button="left", clicks=1, coordinate_space="screenshot", modifiers=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.menu(path, *, app, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.menu_search(text, *, app, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.status_item(path=None, *, app, name=None, timeout=5.0, postcondition=None, once=None, dry_run=False)

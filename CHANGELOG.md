@@ -15,6 +15,12 @@ follows [Semantic Versioning](https://semver.org/).
   (`macos-harness call`). `macos-harness tools` lists them.
 - The reply to every typed action says what changed in the app, with a picture
   when only the picture changed.
+- `mac.click`, `mac.drag` and `mac.do.click` take `modifiers=` (`"shift"`,
+  `"cmd+shift"`, or a list of `cmd`, `shift`, `option`, `control`) held
+  on every mouse event, for shift-click and command-click selection or
+  an option-drag. `mac.hover(x, y)` or `mac.hover(element=)` posts a
+  mouse-moved event to the app's window so tooltips and hover menus
+  show, with a click's person pause, window and focus checks.
 - `mac.ax.wait`, `wait_gone` and `press`, and `mac.do.press`, `set`,
   `toggle` and `fill`, take `window_id=` (a window of the app) or
   `within=` (a match, such as a sheet's) to search only there, so

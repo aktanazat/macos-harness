@@ -173,6 +173,7 @@ class FakeHost:
     _same_process = MacOS._same_process
     _observe_process = MacOS._observe_process
     _press_or_click = MacOS._press_or_click
+    _modifier_flags = staticmethod(MacOS._modifier_flags)
 
     def click(self, *, element: int | Mapping[str, object], app: int) -> None:
         """`MacOS.click` aimed at an element: recorded, or ``element_click_error`` raised."""
@@ -394,9 +395,11 @@ class FakeHost:
         *,
         button: str,
         clicks: int,
+        modifiers: int = 0,
     ) -> None:
         self.click_calls.append(
             {"pid": pid, "point": point, "window_id": window.window_id, "button": button, "clicks": clicks}
+            | ({"modifiers": modifiers} if modifiers else {})
         )
         if self.click_error is not None:
             raise self.click_error
@@ -2502,6 +2505,16 @@ def test_click_resolves_the_point_before_dispatch_and_posts_to_that_window() -> 
     ]
     assert host.screen_point_calls[-1] == {"x": 10, "y": 20, "coordinate_space": "screenshot", "pid": 41}
     assert host.target_window_calls[-1] == (41, (110.0, 220.0), None)
+
+
+def test_click_holds_its_modifiers_and_records_them() -> None:
+    host, operations = _ops()
+
+    receipt = operations.click(10, 20, app="Demo", modifiers="cmd+shift")
+
+    flags = MacOS._modifier_flags("cmd+shift")
+    assert flags and [call.get("modifiers") for call in host.click_calls] == [flags]
+    assert receipt.request["modifiers"] == "cmd+shift"
 
 
 def test_click_with_window_id_posts_to_the_named_menu_or_panel() -> None:

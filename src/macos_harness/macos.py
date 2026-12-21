@@ -7934,6 +7934,66 @@ class MacOS:
             )
         return clicks
 
+    @staticmethod
+    def _modifier_flags(modifiers: str | Iterable[str] | None) -> int:
+        """The event flags ``modifiers`` holds down during a pointer input:
+        none, one name, names joined by ``+`` (``"cmd+shift"``), or a list
+        of names, each of ``cmd``, ``shift``, ``alt``/``option`` or
+        ``ctrl``/``control`` as `key` names them."""
+        if modifiers is None:
+            return 0
+        names = modifiers.split("+") if isinstance(modifiers, str) else list(modifiers)
+        flags = 0
+        for name in names:
+            flag = _MODIFIER_FLAGS.get(name.casefold()) if isinstance(name, str) else None
+            if flag is None:
+                raise MacOSError(
+                    f"Unsupported modifier {name!r}; modifiers are cmd, shift, alt/option and ctrl/control",
+                    code=ErrorCode.BAD_REQUEST,
+                    details={"parameter": "modifiers", "value": str(name)},
+                )
+            flags |= flag
+        return flags
+
+    def _pointer_aim(
+        self,
+        x: float | None,
+        y: float | None,
+        element: ElementRef | None,
+        *,
+        app: str | int | None,
+        window_id: int | None,
+        screenshot: str | Path | None,
+        coordinate_space: str,
+    ) -> tuple[int, tuple[float, float] | None, int | None]:
+        """The pid a pointer input aimed at ``x``, ``y`` or ``element``
+        goes to, its screen point -- None for an element, whose point
+        `_aimed_window` reads once the app's input is held -- and the
+        window it names."""
+        validate_click_aim(x, y, element)
+        if element is not None:
+            owner = self._element_pid(element) if app is None else app
+            return self._input_pid(owner, window_id, "Pointer input"), None, window_id
+        assert x is not None and y is not None
+        self._use_screenshot(screenshot)
+        pid = self._input_pid(app, window_id, "Pointer input")
+        point = self._screen_point(x, y, coordinate_space, pid=pid)
+        return pid, point, self._pictured_window(window_id, coordinate_space)
+
+    def _aimed_window(
+        self, pid: int, point: tuple[float, float] | None, element: ElementRef | None, window_id: int | None
+    ) -> tuple[tuple[float, float], _TargetWindow]:
+        """The point and window a pointer input aimed by `_pointer_aim`
+        lands in, holding ``pid``'s input: an element's center once it
+        holds still, refused where another element covers it."""
+        if element is not None:
+            point = self._element_point(element, pid)
+        assert point is not None
+        window = self._target_window(pid, point, window_id)
+        if element is not None:
+            self._require_uncovered(element, pid, point, window.window_id)
+        return point, window
+
     def click(
         self,
         x: float | None = None,
@@ -7946,6 +8006,7 @@ class MacOS:
         button: str = "left",
         clicks: int = 1,
         coordinate_space: str = "screenshot",
+        modifiers: str | Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Send one raw coordinate click to an app PID; never guess an AX action.
 
@@ -7967,7 +8028,9 @@ class MacOS:
         another element over its center, is refused and nothing is clicked.
         A line `text` read aims at the center of its box once that box,
         captured again, still reads the line in the same window, unmoved;
-        otherwise nothing is clicked.
+        otherwise nothing is clicked. ``modifiers`` (``"cmd"``,
+        ``"shift"``, ``"cmd+shift"`` or a list) are held on every event of
+        the click, as a shift-click or command-click.
 
         With ``app`` in front, the click first waits for the person at
         this Mac to pause their own keyboard and mouse input; with no
@@ -7978,34 +8041,39 @@ class MacOS:
         self._ensure_post_events()
         button = self._validate_button(button)
         clicks = self._validate_clicks(clicks)
-        if element is None:
-            assert x is not None and y is not None
-            self._use_screenshot(screenshot)
-            pid = self._input_pid(app, window_id, "Pointer input")
-            point = self._screen_point(x, y, coordinate_space, pid=pid)
-            window_id = self._pictured_window(window_id, coordinate_space)
-        else:
-            owner = self._element_pid(element) if app is None else app
-            pid = self._input_pid(owner, window_id, "Pointer input")
+        flags = self._modifier_flags(modifiers)
+        pid, aimed, window_id = self._pointer_aim(
+            x, y, element, app=app, window_id=window_id, screenshot=screenshot,
+            coordinate_space=coordinate_space,
+        )
         with app_input(pid, _INPUT_WAIT):
             self._yield_to_person(pid, "a click in the app in front")
-            if element is not None:
-                point = self._element_point(element, pid)
-            window = self._target_window(pid, point, window_id)
-            if element is not None:
-                self._require_uncovered(element, pid, point, window.window_id)
-            in_front = self._post_click(pid, point, window, button=button, clicks=clicks)
+            point, window = self._aimed_window(pid, aimed, element, window_id)
+            in_front = self._post_click(
+                pid, point, window, button=button, clicks=clicks, modifiers=flags
+            )
         activity.action(self._overlay.agent_id, "click", app_pid=pid, window_id=window.window_id)
+        return self._pointer_result(
+            app, pid, window.window_id, in_front=in_front,
+            background="AppKit passes a first click only to a view that accepts first "
+            "mouse, so this one may have been dropped",
+        )
+
+    def _pointer_result(
+        self, app: str | int | None, pid: int, window_id: int, *, in_front: bool, background: str
+    ) -> dict[str, Any]:
+        """What a pointer input reports: the virtual pointer, the window it
+        went to, whether its app was in front, and, when it was not, what
+        ``background`` says may have been lost there and how to tell."""
         pointer = self._pointer_info(pid=pid)
         assert pointer is not None
-        pointer["window_id"] = window.window_id
+        pointer["window_id"] = window_id
         pointer["target_is_frontmost"] = in_front
         if not in_front:
             pointer["note"] = (
-                f"pid {pid} was in the background, where AppKit passes a first click "
-                "only to a view that accepts first mouse, so this one may have been "
-                f"dropped: mac.wait_change(window_id={window.window_id}) says whether "
-                f"the window changed, and mac.activate({pid}) first makes a click land"
+                f"pid {pid} was in the background, where {background}: "
+                f"mac.wait_change(window_id={window_id}) says whether the window changed, "
+                f"and mac.activate({pid}) first brings it forward"
             )
         warning = self._name_warning(app, pid)
         if warning is not None:
@@ -8160,9 +8228,11 @@ class MacOS:
         *,
         button: str,
         clicks: int,
+        modifiers: int = 0,
     ) -> bool:
         """Post ``clicks`` presses of ``button`` at screen ``point``, each
-        routed to ``window``, and say whether ``pid`` was frontmost then.
+        routed to ``window`` with the ``modifiers`` flags held, and say
+        whether ``pid`` was frontmost then.
         ``click`` resolves those three for a raw call; ``mac.do.click``
         resolves them itself, before it reserves anything, and hands them
         over so the window it reports is the one the events carry. With
@@ -8179,7 +8249,8 @@ class MacOS:
             for click_count in range(1, clicks + 1):
                 for event_type in (down_type, up_type):
                     self._post_mouse(
-                        pid, window, button, event_type, point, click_state=click_count
+                        pid, window, button, event_type, point, click_state=click_count,
+                        flags=modifiers,
                     )
                     time.sleep(0.03)
                 self._guard_focus(focus_before, pid, "click")
@@ -8195,16 +8266,63 @@ class MacOS:
         point: tuple[float, float],
         *,
         click_state: int | None = None,
+        flags: int = 0,
     ) -> None:
         """Create one ``button`` mouse event of ``event_type`` at screen
-        ``point``, bind it to ``window``, and post it to ``pid``."""
+        ``point``, holding the modifier ``flags``, bind it to ``window``,
+        and post it to ``pid``."""
         event = AS.CGEventCreateMouseEvent(
             self._event_source, event_type, point, _BUTTONS[button]
         )
         self._route_to_window(event, window, point)
         if click_state is not None:
             AS.CGEventSetIntegerValueField(event, AS.kCGMouseEventClickState, click_state)
+        if flags:
+            AS.CGEventSetFlags(event, flags)
         self._post(event, pid)
+
+    def hover(
+        self,
+        x: float | None = None,
+        y: float | None = None,
+        *,
+        element: ElementRef | None = None,
+        app: str | int | None = None,
+        window_id: int | None = None,
+        screenshot: str | Path | None = None,
+        coordinate_space: str = "screenshot",
+    ) -> dict[str, Any]:
+        """Post one mouse-moved event to ``app``'s window at ``x``, ``y``,
+        or at ``element``'s center, as `click` aims, without moving the
+        physical pointer: what a view shows under a resting pointer, a
+        tooltip, a hover menu or a web page's ``:hover``, shows for it.
+        It waits for the person's pause as a click does, routes to the
+        window under the point (or the one ``window_id`` names), refuses
+        a covered element, and stops with `FocusChangedError` if the app
+        comes forward. The result is `click`'s."""
+        self._ensure_accessibility()
+        self._ensure_post_events()
+        pid, aimed, window_id = self._pointer_aim(
+            x, y, element, app=app, window_id=window_id, screenshot=screenshot,
+            coordinate_space=coordinate_space,
+        )
+        with app_input(pid, _INPUT_WAIT):
+            self._yield_to_person(pid, "hovering in the app in front")
+            point, window = self._aimed_window(pid, aimed, element, window_id)
+            self._hold_before_input(pid, window.window_id)
+            focus_before = self._frontmost_app()
+            if focus_before is not None and int(focus_before["pid"]) == pid:
+                self._await_person_pause("hovering in the app in front", wait=0.0)
+            self._pointer_position = point
+            self._overlay.move(*point)
+            self._post_mouse(pid, window, "left", AS.kCGEventMouseMoved, point)
+            self._guard_focus(focus_before, pid, "hover")
+        activity.action(self._overlay.agent_id, "hover", app_pid=pid, window_id=window.window_id)
+        return self._pointer_result(
+            app, pid, window.window_id,
+            in_front=focus_before is not None and int(focus_before["pid"]) == pid,
+            background="some views follow the pointer only in the active app",
+        )
 
     def drag(
         self,
@@ -8220,10 +8338,15 @@ class MacOS:
         coordinate_space: str = "screenshot",
         duration: float = 0.25,
         steps: int = 12,
+        modifiers: str | Iterable[str] | None = None,
     ) -> None:
+        """Drag ``button`` from one point to another in ``app``, every
+        event routed to the window that took the mouse-down and holding
+        ``modifiers`` as `click` does, as an option-drag copies."""
         self._ensure_accessibility()
         self._ensure_post_events()
         button = self._validate_button(button)
+        flags = self._modifier_flags(modifiers)
         self._use_screenshot(screenshot)
         pid = self._input_pid(app, window_id, "Pointer input")
         start = self._screen_point(from_x, from_y, coordinate_space, pid=pid)
@@ -8243,7 +8366,7 @@ class MacOS:
             down_type, up_type, drag_type = _MOUSE_EVENTS[button]
 
             def post(event_type: int, point: tuple[float, float]) -> None:
-                self._post_mouse(pid, window, button, event_type, point)
+                self._post_mouse(pid, window, button, event_type, point, flags=flags)
 
             post(down_type, start)
             self._pointer_position = end

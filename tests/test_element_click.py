@@ -116,6 +116,7 @@ class _Sona(MacOS):
         *,
         button: str,
         clicks: int,
+        modifiers: int = 0,
     ) -> None:
         self._pointer_position = point
         self.posted.append((pid, point, window.window_id))
@@ -185,9 +186,9 @@ class _SerializedClick(_Covered):
         self.free_reads.append(self.input_free(pid))
         return super()._hit(pid, point)
 
-    def _post_click(self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int) -> None:
+    def _post_click(self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int, modifiers: int = 0) -> None:
         self.free_reads.append(self.input_free(pid))
-        super()._post_click(pid, point, window, button=button, clicks=clicks)
+        super()._post_click(pid, point, window, button=button, clicks=clicks, modifiers=modifiers)
 
 
 class _SlidingRow(_Row):
@@ -437,8 +438,8 @@ class _NoPress(_Covered):
         """The row's frame, or as a switch its value: on once clicked."""
         return self.on if attribute == "AXValue" else super().get(element_index, attribute, missing_ok=missing_ok)
 
-    def _post_click(self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int) -> None:
-        super()._post_click(pid, point, window, button=button, clicks=clicks)
+    def _post_click(self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int, modifiers: int = 0) -> None:
+        super()._post_click(pid, point, window, button=button, clicks=clicks, modifiers=modifiers)
         self.on = True
 
     def _actions(self, element: object) -> list[str]:

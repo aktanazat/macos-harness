@@ -1477,6 +1477,7 @@ class _Host(Protocol):
     ) -> dict[str, JSONValue]: ...
     def _validate_button(self, button: str) -> str: ...
     def _validate_clicks(self, clicks: int) -> int: ...
+    def _modifier_flags(self, modifiers: str | Iterable[str] | None) -> int: ...
     def _keyboard_target(self, pid: int, window_id: int) -> None: ...
     def _focus_sample(self, pid: int) -> dict[str, JSONValue]: ...
     def _focused_element(self, pid: int, window_id: int | None) -> int | None: ...
@@ -1515,6 +1516,7 @@ class _Host(Protocol):
         *,
         button: str,
         clicks: int,
+        modifiers: int = 0,
     ) -> None: ...
     def _element_point(
         self, element: int | Mapping[str, JSONValue], pid: int, *, within: float
@@ -3095,13 +3097,14 @@ class Operations:
         button: str = "left",
         clicks: int = 1,
         coordinate_space: str = "screenshot",
+        modifiers: str | Sequence[str] | None = None,
         timeout: float = 5.0,
         postcondition: Postcondition | None = None,
         once: str | None = None,
         dry_run: bool = False,
     ) -> Receipt:
         """Post one coordinate click to exactly ``app`` -- the ``mac.do``
-        counterpart to ``mac.click``.
+        counterpart to ``mac.click``, ``modifiers`` held as it holds them.
 
         The point, the window of ``app`` under it, and the button and
         click count resolve before anything is reserved or posted, so a
@@ -3124,6 +3127,7 @@ class Operations:
         longer reads it, or whose window moved since.
         """
         validate_click_aim(x, y, element)
+        flags = self._host._modifier_flags(modifiers)
         resolved: tuple[str, int, tuple[float, float], _RoutedWindow] | None = None
 
         def prepare(host: _Host, pid: int, deadline: _Deadline) -> dict[str, JSONValue]:
@@ -3158,7 +3162,8 @@ class Operations:
             assert resolved is not None
             normalized_button, normalized_clicks, screen, window = resolved
             host._post_click(
-                pid, screen, window, button=normalized_button, clicks=normalized_clicks
+                pid, screen, window, button=normalized_button, clicks=normalized_clicks,
+                modifiers=flags,
             )
 
         request: dict[str, JSONValue] = {
@@ -3171,6 +3176,8 @@ class Operations:
             request["window_id"] = window_id
         if screenshot is not None:
             request["screenshot"] = str(screenshot)
+        if modifiers is not None:
+            request["modifiers"] = modifiers if isinstance(modifiers, str) else list(modifiers)
         return self._input_verb(
             op="click",
             app=app,

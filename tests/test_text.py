@@ -133,7 +133,7 @@ class _Panel(MacOS):
         raise MacOSError("Panel's focus is not read here", code=ErrorCode.AX_ERROR)
 
     def _post_click(
-        self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int,
+        self, pid: int, point: tuple[float, float], window: _TargetWindow, *, button: str, clicks: int, modifiers: int = 0,
     ) -> bool:
         self._pointer_position = point
         self.posted.append((pid, point, window.window_id))

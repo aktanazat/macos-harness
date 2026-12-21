@@ -2516,6 +2516,135 @@ def test_drag_keeps_every_event_on_the_window_that_took_the_mouse_down(monkeypat
     ]
 
 
+_MODIFIER_MASK = (
+    macos_module.AS.kCGEventFlagMaskCommand | macos_module.AS.kCGEventFlagMaskShift
+    | macos_module.AS.kCGEventFlagMaskAlternate | macos_module.AS.kCGEventFlagMaskControl
+)
+
+
+def _posted_kinds(monkeypatch, mac: MacOS) -> list[tuple[int, int, int, int]]:
+    """Capture ``(pid, event type, window_id, modifier flags)`` for every
+    posted pointer event, with each routed as `_routed` routes it."""
+    _routed(monkeypatch, mac)
+    posted: list[tuple[int, int, int, int]] = []
+
+    def post(event, pid):
+        AS = macos_module.AS
+        posted.append((
+            pid, AS.CGEventGetType(event),
+            AS.CGEventGetIntegerValueField(event, macos_module._CG_EVENT_WINDOW_NUMBER),
+            AS.CGEventGetFlags(event) & _MODIFIER_MASK,
+        ))
+
+    monkeypatch.setattr(mac, "_post", post)
+    return posted
+
+
+_DOWN, _UP = macos_module.AS.kCGEventLeftMouseDown, macos_module.AS.kCGEventLeftMouseUp
+
+
+@pytest.mark.parametrize(
+    ("modifiers", "flags"),
+    [
+        ("shift", macos_module.AS.kCGEventFlagMaskShift),
+        ("cmd+shift", macos_module.AS.kCGEventFlagMaskCommand | macos_module.AS.kCGEventFlagMaskShift),
+        (["option", "control"], macos_module.AS.kCGEventFlagMaskAlternate | macos_module.AS.kCGEventFlagMaskControl),
+        (None, 0),
+    ],
+)
+def test_click_holds_its_modifiers_on_every_event(monkeypatch, modifiers, flags) -> None:
+    """click had no modifiers, so a shift-click or command-click to extend
+    a selection was impossible."""
+    mac = _Unattended()
+    posted = _posted_kinds(monkeypatch, mac)
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 800, 600))
+
+    mac.click(310, 120, app="Demo", coordinate_space="screen", modifiers=modifiers)
+
+    assert posted == [(42, _DOWN, 7, flags), (42, _UP, 7, flags)]
+
+
+def test_drag_holds_its_modifiers_on_every_event(monkeypatch) -> None:
+    mac = _Unattended()
+    posted = _posted_kinds(monkeypatch, mac)
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 200, 200))
+
+    mac.drag(110, 60, 150, 60, app="Demo", coordinate_space="screen", steps=2, modifiers="option")
+
+    assert {flags for *_, flags in posted} == {macos_module.AS.kCGEventFlagMaskAlternate}
+    assert len(posted) == 4
+
+
+@pytest.mark.parametrize("pointer", ["click", "drag", "do.click"])
+def test_a_pointer_input_refuses_a_modifier_it_has_no_flag_for_and_posts_nothing(monkeypatch, pointer) -> None:
+    mac = _Unattended()
+    posted = _posted_kinds(monkeypatch, mac)
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 800, 600))
+    act = {
+        "click": lambda: mac.click(310, 120, app="Demo", coordinate_space="screen", modifiers="cmd+fn"),
+        "drag": lambda: mac.drag(310, 120, 320, 120, app="Demo", coordinate_space="screen", modifiers=["fn"]),
+        "do.click": lambda: Operations(mac).click(
+            310, 120, app=42, coordinate_space="screen", modifiers="hyper"
+        ),
+    }[pointer]
+
+    with pytest.raises(MacOSError) as refused:
+        act()
+
+    assert (refused.value.code, refused.value.details["parameter"], posted) == (
+        ErrorCode.BAD_REQUEST.value, "modifiers", []
+    )
+
+
+def test_hover_posts_one_mouse_moved_event_to_the_window_under_the_point(monkeypatch) -> None:
+    """move only animated the overlay; nothing reached the app, so a
+    tooltip or hover menu never showed."""
+    mac = _Unattended()
+    posted = _posted_kinds(monkeypatch, mac)
+    monkeypatch.setattr(mac, "_hold_before_input", lambda pid, window_id=None: None)
+    monkeypatch.setattr(mac, "_frontmost_app", lambda: {"name": "Other", "pid": 7})
+    _on_screen_windows(monkeypatch, (42, 8, 300, 100, 200, 200), (42, 7, 100, 50, 800, 600))
+
+    result = mac.hover(310, 120, app="Demo", coordinate_space="screen")
+
+    assert posted == [(42, macos_module.AS.kCGEventMouseMoved, 8, 0)]
+    assert (result["window_id"], result["target_is_frontmost"]) == (8, False)
+
+
+def test_hover_on_the_app_in_front_posts_nothing_while_the_person_keeps_going(monkeypatch) -> None:
+    mac = _ClickInFront()
+    mac.hide_pointer()
+    _on_screen_windows(monkeypatch, (222, 9, 0, 0, 800, 600))
+
+    with pytest.raises(MacOSError) as refused:
+        mac.hover(10, 20, app="B", coordinate_space="screen")
+
+    assert (refused.value.details["reason"], mac.posted) == ("person_active", [])
+
+
+def test_hover_outside_every_window_of_the_app_posts_nothing(monkeypatch) -> None:
+    mac = _Unattended()
+    posted = _posted_kinds(monkeypatch, mac)
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 800, 600))
+
+    with pytest.raises(MacOSError) as refused:
+        mac.hover(10, 20, app="Demo", coordinate_space="screen")
+
+    assert (refused.value.code, posted) == (ErrorCode.BAD_REQUEST.value, [])
+
+
+def test_hover_stops_when_the_app_comes_forward(monkeypatch) -> None:
+    mac = _Unattended()
+    _posted_kinds(monkeypatch, mac)
+    monkeypatch.setattr(mac, "_hold_before_input", lambda pid, window_id=None: None)
+    front = iter([{"name": "Other", "pid": 7}, {"name": "Other", "pid": 7}, {"name": "Demo", "pid": 42}])
+    monkeypatch.setattr(mac, "_frontmost_app", lambda: next(front))
+    _on_screen_windows(monkeypatch, (42, 7, 100, 50, 800, 600))
+
+    with pytest.raises(FocusChangedError, match="during hover"):
+        mac.hover(310, 120, app="Demo", coordinate_space="screen")
+
+
 def test_scroll_without_a_point_targets_the_screenshot_window_center(monkeypatch) -> None:
     mac = _Described()
     routed = _routed(monkeypatch, mac)

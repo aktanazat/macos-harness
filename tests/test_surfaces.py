@@ -183,6 +183,7 @@ class _Desk(MacOS):
         *,
         button: str,
         clicks: int,
+        modifiers: int = 0,
     ) -> bool:
         self._pointer_position = point
         self.clicks.append((pid, point, window.window_id, window.origin))
