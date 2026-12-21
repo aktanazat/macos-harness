@@ -256,7 +256,8 @@ def _run_vm(args: argparse.Namespace) -> int:
     elif action == "create":
         result = vm.create(args.name, base=args.base or vm.DEFAULT_BASE)
     elif action == "start":
-        result = vm.start(args.name, source=args.source, timeout=args.timeout)
+        source = vm.Source.NONE if args.no_source else args.source or vm.Source.KEEP
+        result = vm.start(args.name, source=source, timeout=args.timeout)
     elif action == "suspend":
         vm.suspend(args.name)
         result = {"name": args.name, "state": "suspended"}
@@ -499,11 +500,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "start", help="boot a VM without a window, or resume a suspended one"
     )
     vm_start.add_argument("name")
-    vm_start.add_argument(
+    vm_sources = vm_start.add_mutually_exclusive_group()
+    vm_sources.add_argument(
         "--source",
         type=Path,
         metavar="CHECKOUT",
-        help="a macos-harness checkout whose code each --vm call sends the guest to run",
+        help="a macos-harness checkout whose code each --vm call sends the guest to run; "
+        "unset, the VM keeps the one it was given",
+    )
+    vm_sources.add_argument(
+        "--no-source", action="store_true", help="send no checkout: the guest runs its own harness"
     )
     vm_start.add_argument(
         "--timeout",

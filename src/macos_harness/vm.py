@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import ctypes
+import enum
 import fcntl
 import hashlib
 import io
@@ -310,9 +311,13 @@ def _twins_running(name: str, vms: Mapping[str, str]) -> list[str]:
     )
 
 
+def _is_checkout(folder: Path) -> bool:
+    return (folder / "src" / "macos_harness" / "__init__.py").is_file()
+
+
 def _checked_source(source: str | os.PathLike[str]) -> str:
     found = Path(source).expanduser().resolve()
-    if not (found / "src" / "macos_harness" / "__init__.py").is_file():
+    if not _is_checkout(found):
         raise MacOSError(
             f"{found} is not a macos-harness checkout: it has no src/macos_harness",
             code=ErrorCode.BAD_REQUEST,
@@ -320,19 +325,39 @@ def _checked_source(source: str | os.PathLike[str]) -> str:
     return str(found)
 
 
+class Source(enum.Enum):
+    """What `start` does about the checkout a VM's runs send when it is
+    given none: keep the one the VM has, or send none."""
+
+    KEEP = "keep"
+    NONE = "none"
+
+
 def start(
-    name: str, *, source: str | os.PathLike[str] | None = None, timeout: float | None = None
+    name: str, *, source: str | os.PathLike[str] | Source = Source.KEEP, timeout: float | None = None
 ) -> Guest:
     """Boot ``name`` without a window, or resume it if suspended, and return
     once its guest harness answers. With ``source``, a macos-harness checkout
     on this Mac, every later `run` sends the guest that checkout's code as it
     stands then, and the guest runs it in place of its installed harness;
-    without it, the guest runs its own. It waits as long as the guest takes,
-    saying on stderr what it waits for every `_REPORT_SECONDS`, and fails at
-    once when the tart process it started exits or tart lists the VM as no
-    longer running; with ``timeout``, it also fails after that many seconds."""
+    with `Source.NONE`, the guest runs its own; with `Source.KEEP`, the VM
+    keeps what an earlier start gave it. It waits as long as the guest
+    takes, saying on stderr what it waits for every `_REPORT_SECONDS`, and
+    fails at once when the tart process it started exits or tart lists the
+    VM as no longer running; with ``timeout``, it also fails after that
+    many seconds."""
     record = _record(name)
-    record["source"] = _checked_source(source) if source is not None else None
+    if source is Source.NONE:
+        record["source"] = None
+    elif source is not Source.KEEP:
+        record["source"] = _checked_source(source)
+    elif record["source"] is not None and not _is_checkout(Path(record["source"])):
+        # Runs would send the guest an empty package, and it would run its own.
+        raise MacOSError(
+            f"{name}'s checkout {record['source']} has no src/macos_harness any more; "
+            "start it with another --source, or --no-source to run the guest's own harness",
+            code=ErrorCode.BAD_REQUEST,
+        )
     vms = _tart_vms()
     state = vms.get(name)
     if state == "suspended" and (twins := _twins_running(name, vms)):
@@ -537,14 +562,14 @@ def snapshot(name: str, label: str) -> VM:
     """Keep ``name`` as snapshot ``label``, replacing one of that label. A
     running VM is suspended for the copy and resumed, so the snapshot keeps
     its open apps and memory and `reset` returns to them in seconds."""
-    record = _record(name)
+    _base(name)
     target = _snapshot_name(name, label)
     running = _tart_vms().get(name) == "running"
     if running:
         suspend(name)
     _copy_vm(name, target)
     if running:
-        start(name, source=record["source"])
+        start(name)
     return _describe(name, _tart_vms())
 
 
@@ -570,7 +595,7 @@ def reset(name: str, *, to: str | None = None) -> VM:
     else:
         _copy_vm(origin, name)
     if running:
-        start(name, source=record["source"])
+        start(name)
     return _describe(name, _tart_vms())
 
 

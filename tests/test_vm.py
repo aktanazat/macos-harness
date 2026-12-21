@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from macos_harness import vm
+from macos_harness import cli, vm
 from macos_harness.errors import ErrorCode, MacOSError
 
 _CLONE = '  clone) mkdir -p "$TART_HOME/vms/$3" && cp "$TART_HOME/vms/$2/config.json" "$TART_HOME/vms/$3/" ;;\n'
@@ -517,6 +518,53 @@ def _without_hanging(call):
     if "error" in outcome:
         raise outcome["error"]
     return outcome["value"]
+
+
+def _started(argv: list[str], capsys: pytest.CaptureFixture[str]) -> dict[str, object]:
+    """What `macos-harness vm start` printed for ``argv`` after `vm start`."""
+    assert cli.main(["vm", "start", *argv]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.fixture
+def answering_vm(tmp_path, monkeypatch):
+    """A running VM t1 whose guest answers each ping."""
+    fake = _scripted_tart(tmp_path, monkeypatch)
+    (fake / "state").write_text("running", encoding="utf-8")
+    (fake / "ip-after").write_text("0", encoding="utf-8")
+
+    def answer(request, sock) -> None:
+        vm._send(sock, {"version": "9", "address": "192.0.2.1", "sources": True})
+
+    with _guest_answering(answer):
+        yield fake
+
+
+def test_start_without_a_source_keeps_the_one_the_vm_was_given(tmp_path, capsys, answering_vm):
+    """A bare start dropped the checkout, so later runs quietly used the
+    guest's installed harness."""
+    checkout = _checkout(tmp_path / "checkout", "one")
+    _started(["t1", "--source", str(checkout)], capsys)
+
+    assert _started(["t1"], capsys)["source"] == str(checkout)
+
+
+def test_start_with_no_source_drops_the_one_the_vm_was_given(tmp_path, capsys, answering_vm):
+    checkout = _checkout(tmp_path / "checkout", "one")
+    _started(["t1", "--source", str(checkout)], capsys)
+
+    assert _started(["t1", "--no-source"], capsys)["source"] is None
+    assert _started(["t1"], capsys)["source"] is None
+
+
+def test_start_refuses_to_keep_a_checkout_that_is_gone(tmp_path, capsys, answering_vm):
+    """Runs would have sent the guest an empty package, which runs its own harness."""
+    checkout = _checkout(tmp_path / "checkout", "one")
+    _started(["t1", "--source", str(checkout)], capsys)
+    shutil.rmtree(checkout)
+
+    with pytest.raises(MacOSError, match="has no src/macos_harness any more.*--no-source"):
+        vm.start("t1")
 
 
 def test_start_fails_at_once_with_what_tart_said_when_its_run_exits(tmp_path, monkeypatch):
