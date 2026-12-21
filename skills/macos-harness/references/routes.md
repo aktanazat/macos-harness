@@ -26,6 +26,7 @@ A target is a role plus one exact `title`, `identifier` or `description`. When t
 - `loose=True`: numbers, times, month and weekday names in the label may change (`"Inbox (3)"` finds `"Inbox (12)"`).
 - `contains=True`: the text is a part of a longer label (`"Call the harbor master"` finds `"Select, Urgent, Todo, Call the harbor master, Today"`); with `loose`, after its numbers and dates are freed.
 - `placeholder="Find a page"`: a field that has nothing else to go by, by its placeholder text.
+- `title=mac.route.input("project")`: a label each run supplies as an input; the route saves only the name. Works for targets and conditions, so a goal can check the very item a run named.
 - `within={"role": "group", "title": "Account"}`: the label inside that control (same keys, nestable).
 - `within=..., index=1` with no label: the second control of the role inside it. The count is saved; a run refuses once the count differs.
 

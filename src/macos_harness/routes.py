@@ -12,10 +12,10 @@ import uuid
 import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeVar
 
 from ._paths import config_dir
 from .errors import ErrorCode, MacOSError
@@ -153,7 +153,8 @@ class _Locator:
 
     role: str
     field: _Field | None = None
-    value: str | None = None
+    # A label, or the input a run supplies it as, bound before it is used.
+    value: str | _Input | None = None
     loose: bool = False
     within: _Locator | None = None
     position: tuple[int, int] | None = None
@@ -186,7 +187,7 @@ class _Locator:
     def to_json(self) -> dict[str, JSONValue]:
         data: dict[str, JSONValue] = {"role": self.role}
         if self.field is not None:
-            data.update(field=self.field, value=self.value)
+            data.update(field=self.field, value=_text_json(self.value))
         if self.loose:
             data["loose"] = True
         if self.contains:
@@ -219,7 +220,8 @@ def _locator(role: str, title: str | None, identifier: str | None, description: 
         if not isinstance(given, bool):
             raise _invalid("target." + flag, "requires a boolean")
     field, value = selected[0]
-    return _Locator(role, field, _text(value, "target.value"), loose, _within(within), contains=contains)
+    label = value if isinstance(value, _Input) else _text(value, "target.value")
+    return _Locator(role, field, label, loose, _within(within), contains=contains)
 
 
 def _within(value: Mapping[str, object] | _Locator | None) -> _Locator | None:
@@ -255,7 +257,7 @@ def _load_locator(value: object, field: str = "target") -> _Locator:
     for flag in ("loose", "contains"):
         if value.get(flag, True) is not True:
             raise _invalid(f"{field}.{flag}", "is saved only as true")
-    return _Locator(role, value["field"], _text(value["value"], field + ".value"),
+    return _Locator(role, value["field"], _text_value(value["value"], field + ".value"),
                     "loose" in value, within, contains="contains" in value)
 
 
@@ -586,11 +588,37 @@ def _set_value(data: Mapping[str, JSONValue], given: str) -> bool | float | str 
             return _value(value)
 
 
-def _parameters(step: _Step) -> set[str]:
-    match step:
+_Bindable = TypeVar("_Bindable", _Locator, _Check, _Press, _Click, _Reveal, _Set, _Toggle, _Key, _Fill, _Type,
+                     _Menu, _MenuSearch, _StatusItem, _Window, _Secret)
+
+
+def _parameters(part: object) -> set[str]:
+    """The inputs a step, check or target takes its text from."""
+    match part:
         case _Fill(parameter=name) | _Type(text=_Input(name=name)) | _Set(value=_Input(name=name)):
-            return {name}
-    return set()
+            found = {name}
+        case _Locator(value=_Input(name=name)):
+            found = {name}
+        case _:
+            found = set()
+    if is_dataclass(part):
+        for field in fields(part):
+            inner = getattr(part, field.name)
+            if isinstance(inner, (_Locator, _Check)):
+                found |= _parameters(inner)
+    return found
+
+
+def _bound(part: _Bindable, inputs: Mapping[str, str]) -> _Bindable:
+    """``part`` with each label an input names replaced by that input's text."""
+    changes: dict[str, object] = {}
+    if isinstance(part, _Locator) and isinstance(part.value, _Input):
+        changes["value"] = inputs[part.value.name]
+    for field in fields(part):
+        inner = getattr(part, field.name)
+        if isinstance(inner, (_Locator, _Check)):
+            changes[field.name] = _bound(inner, inputs)
+    return replace(part, **changes) if changes else part
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,7 +635,12 @@ class _Route:
 
     @property
     def parameters(self) -> tuple[str, ...]:
-        return tuple(sorted(set().union(*(_parameters(step) for step in self.steps))))
+        return tuple(sorted(set().union(*(_parameters(part) for part in (self.entry, self.goal, *self.steps)))))
+
+    def bound(self, inputs: Mapping[str, str]) -> _Route:
+        """This route with its labels' inputs filled in."""
+        return replace(self, entry=_bound(self.entry, inputs), goal=_bound(self.goal, inputs),
+                       steps=tuple(_bound(step, inputs) for step in self.steps))
 
     def to_json(self) -> dict[str, JSONValue]:
         return {"schema": 1, "name": self.name, "app": self.app,
@@ -802,6 +835,13 @@ class Routes:
         return host
 
     # --- conditions a caller builds -------------------------------------
+
+    @staticmethod
+    def input(name: str) -> _Input:
+        """A label that a run's input ``name`` supplies, for a target or a
+        condition: ``title=mac.route.input("project")``. The route saves
+        only the name."""
+        return _Input(_text(name, "input"))
 
     def present(self, *, role: str, title: str | None = None, identifier: str | None = None,
                 description: str | None = None, loose: bool = False, contains: bool = False,
@@ -1210,16 +1250,19 @@ class Routes:
         self._validate_check(entry)
         self._validate_check(goal)
         deadline = _Deadline(timeout, ops._monotonic)
+        for needed in _parameters(entry) | _parameters(goal):
+            if needed not in values:
+                raise _invalid("inputs", "the entry and goal name inputs the recording must be given")
         with ops._dispatch_lock:
             identity = self._bind(app)
-            self._expect(entry, identity, deadline)
+            self._expect(_bound(entry, values), identity, deadline)
             version, build = self._host._bundle_version(identity.path)
             recorder = _Recorder(self, app, identity, deadline, values)
             try:
                 yield recorder
                 if recorder._failed or not recorder._steps:
                     raise _invalid("recording", "a failed or empty recording cannot be saved")
-                recorder.check = self._expect(goal, identity, deadline)
+                recorder.check = self._expect(_bound(goal, values), identity, deadline)
                 route = _Route(name, app, identity.name,
                     datetime.fromtimestamp(ops._wall_clock(), UTC).isoformat(timespec="milliseconds"),
                     version, build, entry, goal, tuple(recorder._steps))
@@ -1259,6 +1302,7 @@ class Routes:
                 self._validate_check(condition)
             for step in route.steps:
                 self._validate_step(step)
+            route = route.bound(values)
         except (MacOSError, OSError, ValueError, TypeError, OverflowError) as exc:
             error = exc if isinstance(exc, MacOSError) else _invalid("file", str(exc))
             return RouteResult(name, run_id, "invalid", (), deadline.elapsed(), error=error.to_json())
@@ -1344,12 +1388,14 @@ class _Recorder:
         if not self._active or self._failed:
             raise _invalid("recording", "is closed or has failed")
 
-    def _apply(self, step: _Step) -> Receipt:
+    def _apply(self, saved: _Step) -> Receipt:
+        """Send ``saved`` with its inputs filled in, and keep it as given."""
         routes = self._routes
-        routes._validate_step(step)
-        for name in _parameters(step):
+        routes._validate_step(saved)
+        for name in _parameters(saved):
             if name not in self._inputs:
-                raise _invalid("inputs", f"{step.verb} requires a supplied parameter")
+                raise _invalid("inputs", f"{saved.verb} requires a supplied parameter")
+        step = _bound(saved, self._inputs)
         if routes._secure(step, self._identity, self._deadline, self._inputs) is not None:
             raise _invalid("target", "a secure field's text never goes in a route; watch the person "
                            "type it, and the route stops there for them")
@@ -1364,7 +1410,7 @@ class _Recorder:
             raise
         finally:
             self._receipts.extend(sent)
-        self._steps.append(step)
+        self._steps.append(saved)
         self._failed = False
         return sent[-1]
 
@@ -1389,7 +1435,7 @@ class _Recorder:
         _count(index, "index")
         routes = self._routes
         tree = routes._tree(self._identity.pid, enhance=True)
-        scopes = tree.find(scope, routes._role_of)
+        scopes = tree.find(_bound(scope, self._inputs), routes._role_of)
         if len(scopes) != 1:
             raise _invalid("within", f"matches {len(scopes)} controls; it must match one")
         role_ax = routes._role_of(role)

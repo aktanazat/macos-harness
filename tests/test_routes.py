@@ -1203,3 +1203,23 @@ def test_a_field_named_only_by_its_placeholder_is_clicked_and_typed_into(desk: C
 
     assert saved["steps"][0]["target"] == {"role": "text field", "field": "placeholder", "value": "Find a page"}
     assert (result.status, app.log) == ("done", ["focused find", "typed Privacy"])
+
+
+def test_a_label_an_input_names_is_filled_in_by_each_run_and_saved_by_name(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    app.window.add(app.button("opened harbor", AXTitle="Harbor Redesign"),
+                   app.button("opened pier", AXTitle="Pier Lighting"))
+    project = app.route.input("project")
+
+    def record(rec: object) -> None:
+        rec.press(role="button", title=project, postcondition=present(role="AXStaticText", identifier="last"))
+
+    saved = _desk_route(app, "open", record, goal=app.route.present(role="button", title=project),
+                        inputs={"project": "Harbor Redesign"})
+    result = app.route.run("open", app=_APP, inputs={"project": "Pier Lighting"})
+    missing = app.route.run("open", app=_APP, inputs={"project": "Bridge Works"}, timeout=1)
+
+    assert saved["steps"][0]["target"]["value"] == {"input": "project"}
+    assert "Harbor Redesign" not in json.dumps(saved)
+    assert app.route.list(app=_APP)[0]["inputs"] == ["project"]
+    assert (result.status, result.error, missing.status, app.log) == ("done", None, "diverged", ["opened pier"])

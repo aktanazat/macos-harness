@@ -59,6 +59,8 @@ follows [Semantic Versioning](https://semver.org/).
 - A route's `set` takes text, and on a pop up button chooses the item of
   that title. Typed and set text can come from a run's `inputs`, saved
   only by name; a secure field still stops the run for the person.
+  A target's or condition's label can be an input too
+  (`mac.route.input("project")`), so a run's goal checks what it named.
 
 - `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
   `type`, `key`, `fill`, `paste` and `set` reach a password manager or a
