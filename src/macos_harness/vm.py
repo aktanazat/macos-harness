@@ -816,25 +816,32 @@ def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
     made: no other VM then holds the VM's MAC address, since `tart run`
     gives a VM a new one when a running VM has it, nor its lease.
 
-    A refused connection tells a guest still starting from one whose
-    `vm serve` is gone only by what came before it in the same run: a
-    guest that accepted a connection since this tart process started the
-    VM had its server up, so a refusal now fails at once; in a run whose
+    A guest whose `vm serve` is gone looks like one still starting: a
+    guest drops or refuses a connection to a port nothing listens on, at
+    one time one, at another the other, both while it starts and after.
+    What tells them apart is what came before in the same run: a guest
+    that accepted a connection since this tart process started the VM had
+    its server up, so two tries in a row it refuses or leaves unanswered,
+    the second to rule out a dropped packet, fail at once; in a run whose
     guest accepted none yet, the guest is taken to be starting, after
     `vm start` or a raw `tart run`, and the wait goes on."""
+    doubted = False
     while True:
         run = _running_as(name)
         try:
             if run is None:
                 raise ConnectionError(f"tart has not started {name} yet")
             sock = socket.create_connection((_address(name), GUEST_PORT), timeout=_CONNECT_SECONDS)
-        except ConnectionRefusedError as exc:
-            if run == _accepted_in(name):
+        except (ConnectionRefusedError, TimeoutError) as exc:
+            served = run == _accepted_in(name)
+            if served and doubted:
                 raise _server_gone(name) from None
+            doubted = served
             waiting.check(what, f"{exc}: the guest is still starting, or `vm serve` does not run in it")
             waiting.pause()
             continue
         except OSError as exc:
+            doubted = False
             waiting.check(what, str(exc) or type(exc).__name__)
             waiting.pause()
             continue
@@ -855,9 +862,9 @@ def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
 
 def _server_gone(name: str) -> MacOSError:
     return MacOSError(
-        f"{name}'s guest refused the connection, though it accepted one since tart started "
-        "it, so `macos-harness vm serve` no longer runs in the guest: its Terminal window "
-        "closed, its user logged out, or it stopped. Restart the guest: "
+        f"{name}'s guest refused or left unanswered two connections in a row, though it "
+        "accepted one since tart started it, so `macos-harness vm serve` no longer runs in "
+        "the guest: its Terminal window closed, its user logged out, or it stopped. Restart it: "
         f"`macos-harness vm stop {name} --no-flush`, then `macos-harness vm start {name}`",
         code="vm.guest_failed",
     )

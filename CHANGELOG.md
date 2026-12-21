@@ -648,6 +648,11 @@ follows [Semantic Versioning](https://semver.org/).
   `vm.guest_failed`, naming the restart that fixes it, when the guest
   refuses the connection although it accepted one since tart started the
   VM: its `vm serve` is gone. They waited until the caller's own deadline.
+- A `--vm` run, `vm put`, `vm stop` and `vm start` fail within about half
+  a second with `vm.guest_failed`, naming the restart that fixes it, when
+  the guest refuses or leaves unanswered two connections in a row although
+  it accepted one since tart started the VM: its `vm serve` is gone. They
+  waited until the caller's own deadline.
   A guest that has accepted none since tart started it, after `vm start`
   or a raw `tart run`, is still taken to be starting. `--timeout SECONDS`
   with `--vm` bounds the wait for the guest.

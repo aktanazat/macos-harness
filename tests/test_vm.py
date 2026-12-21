@@ -908,6 +908,46 @@ def test_a_run_fails_at_once_when_the_guests_server_is_gone(capsys, running_fake
     assert "`macos-harness vm stop t1 --no-flush`, then `macos-harness vm start t1`" in error["message"]
 
 
+def _unanswered(monkeypatch: pytest.MonkeyPatch, tries: int | None = None) -> None:
+    """Leave the next ``tries`` connections, or all, unanswered, as a guest
+    drops a connection to a port nothing listens on."""
+    connect = socket.create_connection
+    left = itertools.count(tries, -1) if tries is not None else itertools.repeat(1)
+
+    def create_connection(*args, **kwargs):
+        if next(left) > 0:
+            raise TimeoutError("timed out")
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(vm.socket, "create_connection", create_connection)
+
+
+def test_a_run_fails_at_once_when_the_guests_server_is_gone_unanswered(monkeypatch, capsys, running_fake):
+    """A guest drops connections to a port nothing listens on as often as
+    it refuses them; those runs waited for the caller's deadline."""
+    with _guest_answering(lambda request, sock: vm._send(sock, {"version": "9", "address": "192.0.2.1"})):
+        vm.start("t1")
+    _unanswered(monkeypatch)
+
+    error = _vm_error(["--vm", "t1", "-c", "pass"], capsys)
+
+    assert error["code"] == "vm.guest_failed"
+    assert "`macos-harness vm stop t1 --no-flush`, then `macos-harness vm start t1`" in error["message"]
+
+
+def test_a_run_tries_again_after_one_unanswered_connection(tmp_path, monkeypatch, running_fake):
+    """A guest that dropped one packet still serves; one unanswered try is
+    no proof its server is gone."""
+    home = tmp_path / "guest"
+    with _stdlib_guest(home):
+        vm._guest_program("t1", "print('first')")
+        _unanswered(monkeypatch, tries=1)
+
+        printed = _without_hanging(lambda: vm._guest_program("t1", "print('ran')"))
+
+    assert printed == "ran\n"
+
+
 def test_a_run_waits_for_a_guest_still_starting_in_a_new_run(tmp_path, monkeypatch, running_fake):
     """The guest answered in the VM's run before; tart runs it anew, as a
     raw `tart run` does, and its server is not up yet: that is a guest still
