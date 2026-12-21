@@ -18,6 +18,7 @@ import enum
 import fcntl
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import plistlib
@@ -58,11 +59,25 @@ _RUN_FLAGS = (
 )
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SOURCES_KEPT = 3
-# How often a wait for a guest or for tart says what it waits for, and how
-# often it looks again; neither ends a wait.
+# How often a wait for a guest or for tart says what it waits for; how long
+# one try to connect to a guest lasts, and how often a wait for a reply
+# looks whether the VM still runs; and how soon a failed try is made
+# again, which costs a file read and a packet on the VM's own network.
+# None of them ends a wait.
 _REPORT_SECONDS = 10.0
 _RETRY_SECONDS = 1.0
+_POLL_SECONDS = 0.05
 _LOCK_RETRY_SECONDS = 0.1
+# Where `tart ip` looks for a VM's address: a DHCP reservation for its MAC
+# address, else the leases the host's DHCP server handed out.
+_RESERVATIONS = Path("/etc/bootptab")
+_LEASES = Path("/var/db/dhcpd_leases")
+# <sys/fcntl.h> struct flock: l_start, l_len, l_pid, l_type, l_whence.
+_FLOCK = struct.Struct("qqihh")
+# sysctl names CTL_KERN, KERN_PROC, KERN_PROC_PID; the struct kinfo_proc
+# they return opens with the process's start time, a struct timeval.
+_KERN_PROC_PID = (1, 14, 1)
+_TIMEVAL = struct.Struct("qi")
 # Every message is frames, each a 4-byte big-endian length and that many
 # bytes. A control message is one frame of JSON; a stream is frames of raw
 # bytes, up to `_CHUNK` each, ended by an empty frame, so a file or an
@@ -431,9 +446,9 @@ class _TartRun(NamedTuple):
 class _Waiting:
     """A wait on ``name``'s guest that lasts as long as the guest takes.
     `check` fails at once on a real signal: the `tart run` it watches
-    exited, or, with none to watch, tart lists the VM as not running. It
-    also fails once a caller's ``timeout`` passed, and says on stderr every
-    `_REPORT_SECONDS` what the wait is for. `pause` waits `_RETRY_SECONDS`,
+    exited, or, with none to watch, no tart process runs the VM. It also
+    fails once a caller's ``timeout`` passed, and says on stderr every
+    `_REPORT_SECONDS` what the wait is for. `pause` waits `_POLL_SECONDS`,
     and the watched run's exit ends it at once."""
 
     def __init__(self, name: str, timeout: float | None, run: _TartRun | None = None) -> None:
@@ -444,7 +459,7 @@ class _Waiting:
         if self.run is not None:
             if self.run.process.poll() is not None:
                 raise self.run.stopped(self.name)
-        elif (state := _tart_vms().get(self.name)) != "running":
+        elif _running_as(self.name) is None and (state := _tart_vms().get(self.name)) != "running":
             raise MacOSError(
                 f"{self.name!r} is not running: tart lists it {state or 'missing'}",
                 code="vm.unreachable",
@@ -460,10 +475,10 @@ class _Waiting:
 
     def pause(self) -> None:
         if self.run is None:
-            time.sleep(_RETRY_SECONDS)
+            time.sleep(_POLL_SECONDS)
             return
         with contextlib.suppress(subprocess.TimeoutExpired):
-            self.run.process.wait(timeout=_RETRY_SECONDS)
+            self.run.process.wait(timeout=_POLL_SECONDS)
         if self.run.process.returncode is not None:
             raise self.run.stopped(self.name)
 
@@ -669,25 +684,131 @@ def _receive_stream(sock: socket.socket, sink: BinaryIO) -> None:
         sink.write(_exactly(sock, length))
 
 
+def _running_as(name: str) -> str | None:
+    """Which `tart run` runs ``name`` now, as its pid and start time, None
+    when none does. tart's own test of running is whether a process holds
+    the lock `tart run` takes on the VM's config.json; the start time tells
+    apart a later run that was given the same pid."""
+    try:
+        fd = os.open(_tart_folder(name) / "config.json", os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        held = fcntl.fcntl(fd, fcntl.F_GETLK, _FLOCK.pack(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET))
+    finally:
+        os.close(fd)
+    _, _, pid, kind, _ = _FLOCK.unpack(held)
+    if kind == fcntl.F_UNLCK:
+        return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 4)(*_KERN_PROC_PID, pid)
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, len(mib), None, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), f"reading process {pid} failed")
+    process = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, len(mib), process, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), f"reading process {pid} failed")
+    if size.value < _TIMEVAL.size:
+        return None  # it exited after the lock was read
+    seconds, microseconds = _TIMEVAL.unpack_from(process.raw)
+    return f"{pid}@{seconds}.{microseconds:06d}"
+
+
+def _mac(text: str) -> tuple[int, ...] | None:
+    """A MAC address written as six hex numbers, as tart and bootpd write
+    them, the latter without leading zeros."""
+    parts = text.split(":")
+    if len(parts) != 6 or not all(re.fullmatch(r"[0-9A-Fa-f]{1,2}", part) for part in parts):
+        return None
+    return tuple(int(part, 16) for part in parts)
+
+
+def _ipv4(text: str) -> str | None:
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        return None
+
+
+def _reserved(mac: tuple[int, ...]) -> list[str]:
+    """The addresses /etc/bootptab reserves for ``mac``."""
+    try:
+        lines = _RESERVATIONS.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    found = []
+    for line in lines:
+        fields = line.split()
+        if line.startswith("#") or len(fields) < 4 or fields[1] != "1" or _mac(fields[2]) != mac:
+            continue
+        if (address := _ipv4(fields[3])) is not None:
+            found.append(address)
+    return found
+
+
+def _leased(mac: tuple[int, ...]) -> list[tuple[int, str]]:
+    """The unexpired leases the host's DHCP server gave ``mac``, each as
+    when it expires and its address."""
+    try:
+        text = _LEASES.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    found = []
+    for block in re.findall(r"^\{\n(.*?)^\}$", text, re.MULTILINE | re.DOTALL):
+        fields = dict(line.strip().partition("=")[::2] for line in block.splitlines())
+        kind, _, hardware = fields.get("hw_address", "").partition(",")
+        address = _ipv4(fields.get("ip_address", ""))
+        expires = fields.get("lease", "")
+        if kind != "1" or _mac(hardware) != mac or address is None:
+            continue
+        if re.fullmatch(r"0x[0-9a-fA-F]+", expires) and int(expires, 16) > time.time():
+            found.append((int(expires, 16), address))
+    return found
+
+
 def _address(name: str) -> str:
-    done = subprocess.run(
-        [_tart_path(), "ip", name], capture_output=True, text=True, env=_tart_env(), check=False
-    )
-    if done.returncode:
-        raise ConnectionError(done.stderr.strip() or f"{name} has no address yet")
-    return done.stdout.strip()
+    """``name``'s address, found as `tart ip` finds it but without its
+    process: the reservation for the VM's MAC address, else its unexpired
+    lease that lasts longest. The lease is read afresh each time, so it is
+    never older than the host's DHCP server's own record."""
+    config = json.loads((_tart_folder(name) / "config.json").read_text(encoding="utf-8"))
+    mac = _mac(str(config.get("macAddress")))
+    if mac is None:
+        raise MacOSError(f"tart's config for {name} has no MAC address", code="vm.tart_failed")
+    reserved = _reserved(mac)
+    if len(reserved) > 1:
+        raise MacOSError(
+            f"{_RESERVATIONS} reserves more than one address for {name}: {', '.join(reserved)}",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    if reserved:
+        return reserved[0]
+    leased = _leased(mac)
+    if not leased:
+        raise ConnectionError(f"no address is leased to {name} yet")
+    return max(leased)[1]
 
 
 def _connect(name: str, waiting: _Waiting, what: str) -> socket.socket:
     """A connection to ``name``'s guest once it accepts one, trying again
-    every `_RETRY_SECONDS` until ``waiting`` ends; its reads wait as long as
-    they take."""
+    `_POLL_SECONDS` after each failed try until ``waiting`` ends; its reads
+    wait as long as they take. An address is used only while the same tart
+    process runs the VM from before it is looked up until the connection is
+    made: no other VM then holds the VM's MAC address, since `tart run`
+    gives a VM a new one when a running VM has it, nor its lease."""
     while True:
+        run = _running_as(name)
         try:
+            if run is None:
+                raise ConnectionError(f"tart has not started {name} yet")
             sock = socket.create_connection((_address(name), GUEST_PORT), timeout=_RETRY_SECONDS)
         except OSError as exc:
             waiting.check(what, str(exc) or type(exc).__name__)
             waiting.pause()
+            continue
+        if _running_as(name) != run:
+            sock.close()
+            waiting.check(what, f"tart restarted {name}")
             continue
         sock.settimeout(None)
         # tart cuts a guest's power without closing its connections;

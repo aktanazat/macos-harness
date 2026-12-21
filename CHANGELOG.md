@@ -639,6 +639,14 @@ follows [Semantic Versioning](https://semver.org/).
 - `macos-harness state` prints a window as compact text, a line per control;
   `macos-harness tree` prints the whole accessibility tree as JSON, as `state`
   did.
+- A `--vm` run, `vm put`, `vm stop` and `vm start` find the guest's
+  address the way `tart ip` does, without starting `tart ip` each time,
+  and use it only while the same `tart run` runs the VM from before the
+  lookup until the connection is made, so an address the VM held before
+  it stopped no longer reaches the VM that holds it now. A refused or
+  failed try is tried again after 0.05 s instead of 1 s, so `vm start`
+  notices a guest that came up sooner.
+
 - `vm stop NAME --no-flush` cuts the power without asking the guest to
   flush its disk, for a guest that does not answer; only `vm delete` or
   a raw `tart stop` could power one off. A plain `vm stop` still waits
