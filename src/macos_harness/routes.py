@@ -892,17 +892,24 @@ class Routes:
 
     def _window_id(self, target: _Locator, pid: int, timeout: float) -> int:
         """The window server's id for the one window ``target`` finds: the
-        one of the app's windows at that window's frame."""
-        window = self._find(target, pid, timeout, shown=False)
-        frame = window.get("frame")
-        ids = [entry["window_id"] for entry in self._host.do._host.windows(pid)
-               if isinstance(frame, Mapping) and all(
-                   abs(frame[key] - entry["bounds"][key]) < 1 for key in ("x", "y", "width", "height"))]
-        if len(ids) != 1:
-            raise MacOSError(f"{len(ids)} of the app's windows sit where the route's window is; "
-                             "it acts on one only", code=ErrorCode.ELEMENT_UNKNOWN,
-                             details={"target": target.to_json(), "count": len(ids)})
-        return int(ids[0])
+        one of the app's windows at that window's frame. A window still
+        opening reads two frames for a moment, so both are read again
+        each tenth of a second until they agree."""
+        ops = self._host.do
+        deadline = _Deadline(timeout, ops._monotonic)
+        while True:
+            window = self._find(target, pid, deadline.remaining(), shown=False)
+            frame = window.get("frame")
+            ids = [entry["window_id"] for entry in ops._host.windows(pid)
+                   if isinstance(frame, Mapping) and all(
+                       abs(frame[key] - entry["bounds"][key]) < 1 for key in ("x", "y", "width", "height"))]
+            if len(ids) == 1:
+                return int(ids[0])
+            if len(ids) > 1 or deadline.exhausted():
+                raise MacOSError(f"{len(ids)} of the app's windows sit where the route's window is; "
+                                 "it acts on one only", code=ErrorCode.ELEMENT_UNKNOWN,
+                                 details={"target": target.to_json(), "count": len(ids)})
+            ops._sleep(min(0.1, deadline.remaining()))
 
     def _validate_check(self, check: _Check) -> None:
         for role in _roles(check.target):

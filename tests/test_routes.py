@@ -555,6 +555,7 @@ class _Desk(FakeHost):
         }
         self.searches: dict[str, list[tuple[str, ...]]] = {"new note": [("File", "New Note")]}
         self.aimed: _Node | None = None
+        self.opening = 0
 
     def did(self, what: str) -> None:
         self.log.append(what)
@@ -697,8 +698,12 @@ class _Desk(FakeHost):
         return dict(shown.frame)
 
     def windows(self, app: object = None, **options: object) -> list[dict[str, object]]:
+        """The window server's list, which for ``opening`` more reads
+        still has each window where it started to open from."""
+        shift = 30.0 if self.opening else 0.0
+        self.opening = max(0, self.opening - 1)
         return [{"window_id": 7000 + index, "title": window.attributes.get("AXTitle"),
-                 "bounds": dict(window.frame)}
+                 "bounds": {**window.frame, "y": window.frame["y"] + shift}}
                 for index, window in enumerate(self.app.children)]
 
     def _window_button(self, pid: int, action: str, *, window_id: int | None,
@@ -818,6 +823,19 @@ def test_a_window_step_closes_the_one_window_of_its_title(desk: Callable[..., _D
         "target": {"role": "AXWindow", "field": "title", "value": "Demo"}}
     assert (done.status, app.log) == ("done", ["close Demo"])
     assert (diverged.status, diverged.at, app.log) == ("diverged", "steps[0]", ["close Demo"])
+
+
+def test_a_window_step_waits_for_a_window_still_opening_to_settle(desk: Callable[..., _Desk]) -> None:
+    """TextEdit's new window read one frame through Accessibility and
+    another in the window server's list as it opened."""
+    app = desk()
+    _desk_route(app, "close", lambda rec: rec.window("close", title="Demo"), goal=gone(role="window", title="Demo"))
+    app.app.add(app.window)
+    app.opening = 3
+
+    result = app.route.run("close", app=_APP)
+
+    assert (result.status, app.log) == ("done", ["close Demo"])
 
 
 def _refuse_typing(app: _Desk) -> None:
