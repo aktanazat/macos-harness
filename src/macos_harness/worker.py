@@ -22,7 +22,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -59,6 +59,12 @@ SCRIPTABLE = "This app is scriptable: prefer one mac_script to a series of click
 _FIRST_CHANGE = 0.25
 _QUIET = 0.1
 _BUSY = 1.0
+# A line as `state` writes it: its id, role and label, its value, its flags.
+_VALUE = re.compile(r'^([~+]? *\[(\d+)\] \S+(?: "(?:[^"\\]|\\.)*")?(?: placeholder| =)? )?("(?:[^"\\]|\\.)*")(.*)$')
+# A reply to an action quotes this much of a long text, and all of any part that
+# changed; `mac_state` always reads the whole.
+_QUOTED = 200
+_AROUND = 40
 _SHOWN = re.compile(r"^[~+]?( *\[(\d+)\] .*)$", re.MULTILINE)
 
 
@@ -506,6 +512,7 @@ def report(
         text = change_text(before, after, "this action")
         same = text.startswith("No change")
         glance(mac, app, after, text)
+    text = brief(text, before)
     if not same:
         return text, None
     picture = None
@@ -515,6 +522,33 @@ def report(
             picture = see(mac, app)
             text = "No control changed, but the picture did; it is attached."
     return "\n".join([text, *prompts()]), picture
+
+
+def brief(text: str, before: AppState | MacOSError) -> str:
+    """``text`` with each long value cut to what this action changed in it:
+    typing a word into a document need not send the document back."""
+    was = before.lines if isinstance(before, AppState) else {}
+    return "\n".join(_brief_line(line, was) for line in text.split("\n"))
+
+
+def _brief_line(line: str, was: Mapping[int, str]) -> str:
+    found = _VALUE.match(line)
+    if found is None or found[1] is None or len(found[3]) <= _QUOTED:
+        return line
+    value = json.loads(found[3])
+    earlier = _VALUE.match(was.get(int(found[2]), "").strip())
+    old = json.loads(earlier[3]) if earlier is not None else None
+    if old is None or old == value:
+        shown = json.dumps(value[:_QUOTED], ensure_ascii=False)
+        return f"{found[1]}{shown}… ({len(value):,} characters){found[4]}"
+    start = len(os.path.commonprefix((old, value)))
+    ending = len(os.path.commonprefix((old[start:][::-1], value[start:][::-1])))
+    part = value[max(0, start - _AROUND):len(value) - max(0, ending - _AROUND)]
+    gone = f", {len(old) - start - ending:,} characters replaced" if len(old) > start + ending else ""
+    return (
+        f"{found[1]}…{json.dumps(part, ensure_ascii=False)}… "
+        f"(changed at character {start:,} of {len(value):,}{gone}){found[4]}"
+    )
 
 
 def looked(mac: MacOS, app: str | int, window_id: int) -> bool:
@@ -588,7 +622,7 @@ def listed(result: dict[str, object]) -> dict[str, object]:
 def launch(session: Session, mac: MacOS, app: str, values: dict[str, object]) -> dict[str, object]:
     started = mac.launch(app, **values)
     windows = [
-        {key: window[key] for key in ("window_id", "title", "bounds") if key in window}
+        {key: window[key] for key in ("window_id", "title") if key in window}
         for window in started.get("windows") or ()
     ]
     return {"launch": plain(started), "text": json.dumps(
@@ -615,6 +649,7 @@ def shortcut(session: Session, mac: MacOS, app: str | int | None, values: dict[s
 
 
 def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    before = look(mac, app, None)
     result = steps(mac, app, values)
     state = look(mac, app, None)
     if isinstance(state, AppState) and state.window_id is not None and looked(mac, app, state.window_id):
@@ -623,7 +658,7 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     else:
         glance(mac, app, state, result["steps"]["changes"])
     failed = result["steps"]["status"] != "done"
-    text = "\n".join([result["summary"], *(prompts() if failed else ())])
+    text = "\n".join([brief(result["summary"], before), *(prompts() if failed else ())])
     return {**result, "failed": failed, "text": text}
 
 

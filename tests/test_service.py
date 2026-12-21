@@ -22,7 +22,9 @@ import pytest
 import Quartz
 
 import macos_harness
-from macos_harness import capture, client
+from macos_harness import capture, client, worker
+from macos_harness.errors import MacOSError
+from macos_harness.state import AppState
 
 
 @dataclass
@@ -232,6 +234,35 @@ def test_a_picture_crosses_to_another_process_with_the_same_pixels() -> None:
     taken = capture.from_wire(fields, rows)
     assert (Quartz.CGImageGetWidth(taken.image), Quartz.CGImageGetHeight(taken.image)) == (3, 2)
     assert capture.to_wire(taken) == (fields, rows)
+
+
+_DOCUMENT = "\n".join(f"line {n}" for n in range(200))
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "shown"),
+    [
+        pytest.param(
+            _DOCUMENT, _DOCUMENT.replace("line 5\n", "line 5\nnew words\n", 1),
+            r'line 5\nnew words\nline 6', id="only the words typed, with a little around them",
+        ),
+        pytest.param(None, _DOCUMENT, r'line 0\nline 1\n', id="the start of a text it had not seen"),
+        pytest.param("short", "shorter", '= "shorter"', id="a short value whole"),
+    ],
+)
+def test_an_actions_reply_quotes_what_changed_in_a_long_text_not_the_text(
+    before: str | None, after: str, shown: str
+) -> None:
+    def line(value: str) -> str:
+        return f"[7] textArea = {json.dumps(value)}"
+
+    state = MacOSError("no window") if before is None else AppState(
+        "", {}, complete=True, lines={7: line(before)}, seen={}, shows=(), on_show=None,
+        owner=lambda _id: None, latest=lambda: ({}, True),
+    )
+    text = worker.brief("~" + line(after), state)
+    assert shown in text
+    assert len(text) < 400
 
 
 def _alive(pid: int) -> bool:
