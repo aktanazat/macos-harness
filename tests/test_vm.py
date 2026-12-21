@@ -36,6 +36,16 @@ signal.pause()
 """
 
 
+@pytest.fixture(autouse=True)
+def _own_guest_port(monkeypatch):
+    """A guest port of this test's own: suites of other checkouts run at
+    the same time and bind the real one, so a fake guest of theirs answered
+    this test's host, and theirs refused to start."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        monkeypatch.setattr(vm, "GUEST_PORT", probe.getsockname()[1])
+
+
 def _tart_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tart: Path) -> None:
     """Point the harness and ``tart`` at folders under ``tmp_path``, with a
     base VM whose config holds a machine identifier and MAC address for
