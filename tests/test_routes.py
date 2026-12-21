@@ -1115,3 +1115,28 @@ def test_a_route_saved_before_these_steps_still_loads_and_runs(desk: Callable[..
     assert (result.status, result.error) == ("done", None)
     assert app.log == ["went", "set name True", "key cmd+n", "new note", "typed hi"]
     assert keep.attributes["AXValue"] is True
+
+
+def test_set_toggle_and_fill_act_on_the_one_control_inside_a_named_one(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    billing = _Node("AXTextField", AXTitle="Name", AXValue="")
+    shipping = _Node("AXTextField", AXTitle="Name", AXValue="")
+    gift = _Node("AXCheckBox", AXTitle="Gift", AXValue=False)
+    gift.press = lambda: gift.attributes.update(AXValue=not gift.attributes["AXValue"])
+    app.window.add(_Node("AXGroup", billing, AXTitle="Billing"),
+                   _Node("AXGroup", shipping, _Node("AXCheckBox", AXTitle="Gift", AXValue=False),
+                         AXTitle="Shipping"),
+                   _Node("AXGroup", gift, AXTitle="Wrapping"))
+    shipped = {"role": "group", "title": "Shipping"}
+    with app.route.record("ship", app=_APP, entry=_said("start"), inputs={"name": "Ada"},
+                          goal=present(role="AXStaticText", identifier="last")) as rec:
+        rec.set(parameter="name", role="text field", title="Name", within=shipped)
+        rec.toggle(True, role="check box", title="Gift", within={"role": "group", "title": "Wrapping"})
+    shipping.attributes["AXValue"] = ""
+    gift.attributes["AXValue"] = False
+
+    result = app.route.run("ship", app=_APP, inputs={"name": "Grace"})
+
+    assert (result.status, result.error) == ("done", None)
+    assert (billing.attributes["AXValue"], shipping.attributes["AXValue"], gift.attributes["AXValue"]) == (
+        "", "Grace", True)

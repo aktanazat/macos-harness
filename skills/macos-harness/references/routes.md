@@ -27,7 +27,7 @@ A target is a role plus one exact `title`, `identifier` or `description`. When t
 - `within={"role": "group", "title": "Account"}`: the label inside that control (same keys, nestable).
 - `within=..., index=1` with no label: the second control of the role inside it. The count is saved; a run refuses once the count differs.
 
-Every form must find exactly one control; two or more stop the run (`bad_request`) and nothing is pressed. Set, toggle and fill take only an exact label; a pop up set takes any.
+Every form must find exactly one control; two or more stop the run (`bad_request`) and nothing is pressed. Press, click, reveal, set, toggle and fill take every form.
 
 Conditions: `present`/`gone`/`equals` from `macos_harness`, or `mac.route.present(...)`, `.gone(...)`, `.equals(value, ...)` with `loose` and `within`, for entry, goal or a step's postcondition.
 

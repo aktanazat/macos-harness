@@ -171,11 +171,9 @@ class _Seen:
                 return _Window(self.text, target, expect)
             case "set", _Locator() as target:
                 return _Set(target, self.text, "AXValue", expect)
-            case "focus" | "select", _Locator(exact=True) as target:
+            case "focus" | "select", _Locator() as target:
                 return _Set(target, True, "AXFocused" if self.verb == "focus" else "AXSelected", expect)
-            case "focus" | "select" | "click", _Locator() as target if expect is not None:
-                # A set finds its control by one exact search; a click finds
-                # any target, as the person reached it.
+            case "click", _Locator() as target if expect is not None:
                 return _Click(target, expect)
             case "press", _Locator() as target if expect is not None:
                 return _Press(target, expect)

@@ -939,11 +939,6 @@ class Routes:
         if isinstance(step, _Targeted):
             for role in _roles(step.target):
                 ops._host.ax._search_key(None, role)
-            popup = isinstance(step, _Set) and self._role_of(step.target.role) == "AXPopUpButton" \
-                and isinstance(step.value, (str, _Input))
-            if isinstance(step, (_Set, _Toggle, _Fill)) and not step.target.exact and not popup:
-                raise _invalid("target", f"a {step.verb} step finds its control by one exact title, "
-                               "identifier or description")
         if step.postcondition is not None:
             self._validate_check(step.postcondition)
 
@@ -1115,18 +1110,26 @@ class Routes:
             case _Press(target=target):
                 last = send(lambda: ops.press(**target.query(), **args, once=token))
             case _Fill(target=target, parameter=parameter):
-                last = send(lambda: ops.fill(inputs[parameter], **target.query(), **args, once=token))
+                where = self._aim(target, pid, budget)
+                last = send(lambda: ops.fill(inputs[parameter], **where, **args, once=token))
             case _Toggle(target=target):
-                last = send(lambda: ops.toggle(step.value, attribute=step.attribute, **target.query(), **args))
+                where = self._aim(target, pid, budget)
+                last = send(lambda: ops.toggle(step.value, attribute=step.attribute, **where, **args))
             case _Set(target=target) if isinstance(value, str) and self._role_of(target.role) == "AXPopUpButton":
                 last = self._choose(target, value, identity, deadline, token, budget, send)
                 handed = False
             case _Set(target=target):
-                last = send(lambda: ops.set(value, attribute=step.attribute, **target.query(), **args))
+                where = self._aim(target, pid, budget)
+                last = send(lambda: ops.set(value, attribute=step.attribute, **where, **args))
         if check is not None and not handed:
             last = send(lambda: self._expect(check, identity, deadline))
         if check is not None and not last.verified:
             raise _invalid("step", "operation did not confirm its recorded effect")
+
+    def _aim(self, target: _Locator, pid: int, budget: float) -> dict[str, object]:
+        """How set, toggle and fill find ``target``: by their own exact
+        search, else at the one control the route finds."""
+        return target.query() if target.exact else {"element": self._find(target, pid, budget, shown=True)}
 
     def _choose(self, popup: _Locator, title: str, identity: _AppIdentity, deadline: _Deadline,
                 token: str, budget: float, send: Callable[[Callable[[], Receipt]], Receipt]) -> Receipt:
@@ -1392,18 +1395,20 @@ class _Recorder:
 
     def toggle(self, desired: bool, *, role: str, title: str | None = None,
                identifier: str | None = None, description: str | None = None,
-               attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None) -> Receipt:
+               attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None,
+               loose: bool = False, within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
         if not isinstance(desired, bool):
             raise _invalid("value", "toggle requires a boolean")
-        return self._apply(_Toggle(_locator(role, title, identifier, description), desired,
-            _text(attribute, "attribute"), self._expectation(postcondition)))
+        return self._apply(_Toggle(self._target(role, title, identifier, description, loose, within, index),
+            desired, _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def fill(self, parameter: str, *, role: str = "text field", title: str | None = None,
              identifier: str | None = None, description: str | None = None,
-             postcondition: Postcondition | _Check | None = None) -> Receipt:
+             postcondition: Postcondition | _Check | None = None, loose: bool = False,
+             within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
-        return self._apply(_Fill(_locator(role, title, identifier, description),
+        return self._apply(_Fill(self._target(role, title, identifier, description, loose, within, index),
                                  _text(parameter, "parameter"), self._expectation(postcondition)))
 
     def key(self, key: str, *, postcondition: Postcondition | _Check) -> Receipt:
