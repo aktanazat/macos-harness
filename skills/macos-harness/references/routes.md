@@ -24,6 +24,8 @@ with mac.route.record(name, app=exact_bundle_id, entry=entry, goal=goal) as rec:
 A target is a role plus one exact `title`, `identifier` or `description`. When that is not one control:
 
 - `loose=True`: numbers, times, month and weekday names in the label may change (`"Inbox (3)"` finds `"Inbox (12)"`).
+- `contains=True`: the text is a part of a longer label (`"Call the harbor master"` finds `"Select, Urgent, Todo, Call the harbor master, Today"`); with `loose`, after its numbers and dates are freed.
+- `placeholder="Find a page"`: a field that has nothing else to go by, by its placeholder text.
 - `within={"role": "group", "title": "Account"}`: the label inside that control (same keys, nestable).
 - `within=..., index=1` with no label: the second control of the role inside it. The count is saved; a run refuses once the count differs.
 

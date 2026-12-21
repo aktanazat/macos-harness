@@ -54,6 +54,8 @@ follows [Semantic Versioning](https://semver.org/).
   take the same through `mac.route.present`, `gone` and `equals`. A run
   that finds two controls, or a list whose count changed, stops without
   acting.
+  A label may also be matched by a part of it (`contains=True`), and a
+  field by its placeholder text.
 - A route's `set` takes text, and on a pop up button chooses the item of
   that title. Typed and set text can come from a run's `inputs`, saved
   only by name; a secure field still stops the run for the person.

@@ -528,7 +528,9 @@ class _Node:
 
 
 _FIELDS = {"title": "AXTitle", "description": "AXDescription", "identifier": "AXIdentifier",
-           "subrole": "AXSubrole"}
+           "subrole": "AXSubrole", "placeholder": "AXPlaceholderValue"}
+# What MacOS.ax_wait matches exactly; the rest only a walk of the tree reads.
+_EXACT = {"title", "description", "identifier"}
 
 
 class _Desk(FakeHost):
@@ -617,10 +619,13 @@ class _Desk(FakeHost):
         return [node for node, _ in self._walk()
                 if (role is None or node.role == role)
                 and all(node.attributes.get(attribute) == query[field]
-                        for field, attribute in _FIELDS.items() if query.get(field) is not None)
+                        for field, attribute in _FIELDS.items()
+                        if field in _EXACT and query.get(field) is not None)
                 and (not query.get("visible_only", True) or self._shown(node))]
 
     def ax_wait(self, **query: object) -> dict[str, object]:
+        if set(query) & (set(_FIELDS) - _EXACT):
+            raise TypeError("ax_wait searches by title, identifier and description only")
         found = self._candidates(query)
         if len(found) > 1:
             raise MacOSError(f"AX wait found {len(found)} matches", code=ErrorCode.BAD_REQUEST,
@@ -1156,3 +1161,45 @@ def test_a_place_inside_a_group_names_nothing_once_a_second_group_has_that_label
 
     assert one.find(place, lambda role: role) == [2]
     assert two.find(place, lambda role: role) == []
+
+
+@pytest.mark.parametrize(
+    ("labels", "status", "pressed"),
+    [(["Select, Urgent, Todo, Call the harbor master, Today"], "done", ["opened task"]),
+     (["Urgent, In progress, Call the harbor master, Tomorrow"], "done", ["opened task"]),
+     (["Urgent, Todo, Call the harbor master, Today", "Low, Todo, Call the harbor master again"], "diverged", [])],
+    ids=["label-grew-a-prefix", "other-parts-changed", "two-labels-hold-it"],
+)
+def test_a_label_part_finds_the_one_control_whose_label_holds_it(
+    desk: Callable[..., _Desk], labels: list[str], status: str, pressed: list[str],
+) -> None:
+    app = desk()
+    row = app.button("opened task", AXDescription="Urgent, Todo, Call the harbor master, Today")
+    app.window.add(row)
+    saved = _desk_route(app, "task", lambda rec: rec.press(
+        role="button", description="Call the harbor master", contains=True,
+        postcondition=_said("opened task")), goal=_said("opened task"))
+    row.attributes["AXDescription"] = labels[0]
+    app.window.add(*(app.button("opened other task", AXDescription=label) for label in labels[1:]))
+
+    result = app.route.run("task", app=_APP, timeout=1)
+
+    assert saved["steps"][0]["target"]["contains"] is True
+    assert (result.status, app.log) == (status, pressed)
+
+
+def test_a_field_named_only_by_its_placeholder_is_clicked_and_typed_into(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    field = _Node("AXTextField", click=lambda: app.did("focused find"), AXPlaceholderValue="Find a page")
+    app.window.add(field)
+
+    def record(rec: object) -> None:
+        rec.click(role="text field", placeholder="Find a page", postcondition=_said("focused find"))
+        rec.type(parameter="page", postcondition=present(role="AXStaticText", identifier="last"))
+
+    saved = _desk_route(app, "find", record, goal=present(role="AXStaticText", identifier="last"),
+                        inputs={"page": "Agents"})
+    result = app.route.run("find", app=_APP, inputs={"page": "Privacy"})
+
+    assert saved["steps"][0]["target"] == {"role": "text field", "field": "placeholder", "value": "Find a page"}
+    assert (result.status, app.log) == ("done", ["focused find", "typed Privacy"])

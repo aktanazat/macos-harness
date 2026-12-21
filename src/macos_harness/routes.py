@@ -137,18 +137,19 @@ def _loosened(label: str) -> str:
     return _VARYING_RUN.sub("#", _VARYING.sub("#", label))
 
 
-_Field = Literal["title", "identifier", "description"]
-_FIELDS: tuple[_Field, ...] = ("title", "identifier", "description")
+_Field = Literal["title", "identifier", "description", "placeholder"]
+_FIELDS: tuple[_Field, ...] = ("title", "identifier", "description", "placeholder")
 
 
 @dataclass(frozen=True, slots=True)
 class _Locator:
     """How a route finds one control: its role and a label, exactly or with
-    its numbers and dates free to change (``loose``), or instead of a label
-    its ``position``, the index among the controls of its role inside
-    ``within`` and how many there were. ``within`` is a control the target
-    lies inside, found the same way. Every way finds exactly one control or
-    none: a route never acts on one of several."""
+    its numbers and dates free to change (``loose``) or as a part of a longer
+    label (``contains``), or instead of a label its ``position``, the index
+    among the controls of its role inside ``within`` and how many there were.
+    ``within`` is a control the target lies inside, found the same way. A
+    field's placeholder text names it when nothing else does. Every way finds
+    exactly one control or none: a route never acts on one of several."""
 
     role: str
     field: _Field | None = None
@@ -156,12 +157,15 @@ class _Locator:
     loose: bool = False
     within: _Locator | None = None
     position: tuple[int, int] | None = None
+    contains: bool = False
 
     @property
     def exact(self) -> bool:
         """Whether the operations' own exact search finds it, as every
-        route target did before flexible matching."""
-        return not self.loose and self.within is None and self.position is None
+        route target did before flexible matching: a whole title,
+        identifier or description, which is all that search reads."""
+        return (not self.loose and not self.contains and self.within is None and self.position is None
+                and self.field != "placeholder")
 
     def query(self) -> dict[str, str]:
         """The operations' selector for an `exact` locator."""
@@ -171,7 +175,8 @@ class _Locator:
 
     def keywords(self) -> dict[str, object]:
         """This target as the recorder's verbs take it."""
-        found: dict[str, object] = {"role": self.role, "loose": self.loose, "within": self.within}
+        found: dict[str, object] = {"role": self.role, "loose": self.loose, "contains": self.contains,
+                                    "within": self.within}
         if self.position is not None:
             found["index"] = self.position[0]
         elif self.field is not None:
@@ -184,6 +189,8 @@ class _Locator:
             data.update(field=self.field, value=self.value)
         if self.loose:
             data["loose"] = True
+        if self.contains:
+            data["contains"] = True
         if self.within is not None:
             data["within"] = self.within.to_json()
         if self.position is not None:
@@ -195,20 +202,24 @@ class _Locator:
         label = node.get(self.field) if self.field is not None else None
         if not isinstance(label, str) or self.value is None:
             return False
-        return _loosened(label) == _loosened(self.value) if self.loose else label == self.value
+        label, value = (_loosened(label), _loosened(self.value)) if self.loose else (label, self.value)
+        return value in label if self.contains else label == value
 
 
 def _locator(role: str, title: str | None, identifier: str | None, description: str | None, *,
-             loose: bool = False, within: Mapping[str, object] | _Locator | None = None) -> _Locator:
+             placeholder: str | None = None, loose: bool = False, contains: bool = False,
+             within: Mapping[str, object] | _Locator | None = None) -> _Locator:
     _text(role, "target.role")
-    selected = [(field, value) for field, value in zip(_FIELDS, (title, identifier, description), strict=True)
+    selected = [(field, value) for field, value in zip(_FIELDS, (title, identifier, description, placeholder),
+                                                       strict=True)
                 if value is not None]
     if len(selected) != 1:
-        raise _invalid("target", "requires exactly one title, identifier or description")
-    if not isinstance(loose, bool):
-        raise _invalid("target.loose", "requires a boolean")
+        raise _invalid("target", "requires exactly one title, identifier, description or placeholder")
+    for flag, given in (("loose", loose), ("contains", contains)):
+        if not isinstance(given, bool):
+            raise _invalid("target." + flag, "requires a boolean")
     field, value = selected[0]
-    return _Locator(role, field, _text(value, "target.value"), loose, _within(within))
+    return _Locator(role, field, _text(value, "target.value"), loose, _within(within), contains=contains)
 
 
 def _within(value: Mapping[str, object] | _Locator | None) -> _Locator | None:
@@ -216,22 +227,23 @@ def _within(value: Mapping[str, object] | _Locator | None) -> _Locator | None:
     target takes: ``{"role": "group", "title": "Account"}``."""
     if value is None or isinstance(value, _Locator):
         return value
-    if not isinstance(value, Mapping) or not set(value) <= {"role", *_FIELDS, "loose", "within"}:
-        raise _invalid("within", "requires a role and one title, identifier or description, as "
-                       "{'role': 'group', 'title': 'Account'}")
+    if not isinstance(value, Mapping) or not set(value) <= {"role", *_FIELDS, "loose", "contains", "within"}:
+        raise _invalid("within", "requires a role and one title, identifier, description or placeholder, "
+                       "as {'role': 'group', 'title': 'Account'}")
     return _locator(value.get("role"), value.get("title"), value.get("identifier"),  # type: ignore[arg-type]
-                    value.get("description"), loose=value.get("loose", False),  # type: ignore[arg-type]
+                    value.get("description"), placeholder=value.get("placeholder"),  # type: ignore[arg-type]
+                    loose=value.get("loose", False), contains=value.get("contains", False),  # type: ignore[arg-type]
                     within=value.get("within"))  # type: ignore[arg-type]
 
 
 def _load_locator(value: object, field: str = "target") -> _Locator:
     if not isinstance(value, dict) or "role" not in value or not set(value) <= {
-            "role", "field", "value", "loose", "within", "position"}:
+            "role", "field", "value", "loose", "contains", "within", "position"}:
         raise _invalid(field, "has missing or unsupported fields")
     role = _text(value["role"], field + ".role")
     within = _load_locator(value["within"], field + ".within") if "within" in value else None
     if "position" in value:
-        if within is None or set(value) & {"field", "value", "loose"}:
+        if within is None or set(value) & {"field", "value", "loose", "contains"}:
             raise _invalid(field + ".position", "counts controls inside within, in place of a label")
         place = _keys(value["position"], {"index", "of"}, field + ".position")
         index, of = _count(place["index"], field + ".position.index"), _count(place["of"], field + ".position.of")
@@ -239,11 +251,12 @@ def _load_locator(value: object, field: str = "target") -> _Locator:
             raise _invalid(field + ".position", "index must be below of")
         return _Locator(role, within=within, position=(index, of))
     if not {"field", "value"} <= set(value) or value["field"] not in _FIELDS:
-        raise _invalid(field + ".field", "requires an exact identity field")
-    if value.get("loose", True) is not True:
-        raise _invalid(field + ".loose", "is saved only as true")
+        raise _invalid(field + ".field", "requires an identity field")
+    for flag in ("loose", "contains"):
+        if value.get(flag, True) is not True:
+            raise _invalid(f"{field}.{flag}", "is saved only as true")
     return _Locator(role, value["field"], _text(value["value"], field + ".value"),
-                    "loose" in value, within)
+                    "loose" in value, within, contains="contains" in value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -791,29 +804,32 @@ class Routes:
     # --- conditions a caller builds -------------------------------------
 
     def present(self, *, role: str, title: str | None = None, identifier: str | None = None,
-                description: str | None = None, loose: bool = False,
-                within: Mapping[str, object] | None = None, timeout: float | None = None,
+                description: str | None = None, loose: bool = False, contains: bool = False,
+                placeholder: str | None = None, within: Mapping[str, object] | None = None, timeout: float | None = None,
                 interval: float = 0.1, visible_only: bool = True) -> _Check:
         """A route condition met by exactly one control: ``present`` with
         ``loose`` to let numbers and dates in its label change, and
         ``within`` to name a control it lies inside."""
-        return _check("present", _locator(role, title, identifier, description, loose=loose, within=within),
+        return _check("present", _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                               contains=contains, within=within),
                       timeout=timeout, interval=interval, visible_only=visible_only)
 
     def gone(self, *, role: str, title: str | None = None, identifier: str | None = None,
-             description: str | None = None, loose: bool = False,
-             within: Mapping[str, object] | None = None, timeout: float | None = None,
+             description: str | None = None, loose: bool = False, contains: bool = False,
+             placeholder: str | None = None, within: Mapping[str, object] | None = None, timeout: float | None = None,
              interval: float = 0.1, visible_only: bool = True) -> _Check:
         """A route condition met once no control matches, as `present` finds them."""
-        return _check("gone", _locator(role, title, identifier, description, loose=loose, within=within),
+        return _check("gone", _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                               contains=contains, within=within),
                       timeout=timeout, interval=interval, visible_only=visible_only)
 
     def equals(self, value: bool | float, *, role: str, title: str | None = None,
-               identifier: str | None = None, description: str | None = None, loose: bool = False,
-               within: Mapping[str, object] | None = None, attribute: str = "AXValue",
+               identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
+               placeholder: str | None = None, within: Mapping[str, object] | None = None, attribute: str = "AXValue",
                timeout: float | None = None, interval: float = 0.1, visible_only: bool = True) -> _Check:
         """A route condition met once the one control `present` finds reads ``value``."""
-        return _check("equals", _locator(role, title, identifier, description, loose=loose, within=within),
+        return _check("equals", _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                               contains=contains, within=within),
                       timeout=timeout, interval=interval, visible_only=visible_only,
                       attribute=attribute, value=value)
 
@@ -1353,12 +1369,14 @@ class _Recorder:
         return sent[-1]
 
     def _target(self, role: str, title: str | None, identifier: str | None, description: str | None,
-                loose: bool, within: _Within, index: int | None) -> _Locator:
+                loose: bool, within: _Within, index: int | None, placeholder: str | None,
+                contains: bool) -> _Locator:
         """A target by its label, or by its ``index`` among the controls of
         its role inside ``within``, which the route saves with how many
         there are now."""
         if index is None:
-            named = _locator(role, title, identifier, description, loose=loose, within=within)
+            named = _locator(role, title, identifier, description, placeholder=placeholder, loose=loose,
+                             contains=contains, within=within)
             if loose:
                 tree = self._routes._tree(self._identity.pid, enhance=True)
                 if any(tree.in_data(at) for at in tree.find(named, self._routes._role_of)):
@@ -1366,7 +1384,7 @@ class _Recorder:
             return named
         _text(role, "target.role")
         scope = _within(within)
-        if scope is None or loose or (title, identifier, description) != (None, None, None):
+        if scope is None or loose or contains or (title, identifier, description, placeholder) != (None,) * 4:
             raise _invalid("index", "counts controls of the role inside within=, in place of a label")
         _count(index, "index")
         routes = self._routes
@@ -1388,31 +1406,31 @@ class _Recorder:
         return None if postcondition is None else _condition(postcondition, self._app)
 
     def press(self, *, role: str, postcondition: Postcondition | _Check, title: str | None = None,
-              identifier: str | None = None, description: str | None = None, loose: bool = False,
-              within: _Within = None, index: int | None = None) -> Receipt:
+              identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
+              placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
-        return self._apply(_Press(self._target(role, title, identifier, description, loose, within, index),
+        return self._apply(_Press(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
                                   _condition(postcondition, self._app)))
 
     def click(self, *, role: str, postcondition: Postcondition | _Check, title: str | None = None,
-              identifier: str | None = None, description: str | None = None, loose: bool = False,
-              within: _Within = None, index: int | None = None) -> Receipt:
+              identifier: str | None = None, description: str | None = None, loose: bool = False, contains: bool = False,
+              placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         """Click the center of the control, for one that ignores a press."""
         self._begin()
-        return self._apply(_Click(self._target(role, title, identifier, description, loose, within, index),
+        return self._apply(_Click(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
                                   _condition(postcondition, self._app)))
 
     def reveal(self, *, role: str, title: str | None = None, identifier: str | None = None,
-               description: str | None = None, loose: bool = False, within: _Within = None,
+               description: str | None = None, loose: bool = False, contains: bool = False, placeholder: str | None = None, within: _Within = None,
                index: int | None = None) -> Receipt:
         """Scroll the control into view."""
         self._begin()
-        return self._apply(_Reveal(self._target(role, title, identifier, description, loose, within, index)))
+        return self._apply(_Reveal(self._target(role, title, identifier, description, loose, within, index, placeholder, contains)))
 
     def set(self, value: bool | float | str | None = None, *, role: str, title: str | None = None,
             identifier: str | None = None, description: str | None = None,
             attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None,
-            parameter: str | None = None, loose: bool = False, within: _Within = None,
+            parameter: str | None = None, loose: bool = False, contains: bool = False, placeholder: str | None = None, within: _Within = None,
             index: int | None = None) -> Receipt:
         """Converge ``attribute`` to ``value``, a boolean, number or text, or
         to the text supplied as input ``parameter``. Text on a pop up button
@@ -1422,25 +1440,25 @@ class _Recorder:
             raise _invalid("value", "set takes a value or a parameter")
         desired = _Input(_text(parameter, "parameter")) if parameter is not None else (
             _text(value, "value") if isinstance(value, str) else _value(value))
-        return self._apply(_Set(self._target(role, title, identifier, description, loose, within, index),
+        return self._apply(_Set(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
                                 desired, _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def toggle(self, desired: bool, *, role: str, title: str | None = None,
                identifier: str | None = None, description: str | None = None,
                attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None,
-               loose: bool = False, within: _Within = None, index: int | None = None) -> Receipt:
+               loose: bool = False, contains: bool = False, placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
         if not isinstance(desired, bool):
             raise _invalid("value", "toggle requires a boolean")
-        return self._apply(_Toggle(self._target(role, title, identifier, description, loose, within, index),
+        return self._apply(_Toggle(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
             desired, _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def fill(self, parameter: str, *, role: str = "text field", title: str | None = None,
              identifier: str | None = None, description: str | None = None,
-             postcondition: Postcondition | _Check | None = None, loose: bool = False,
-             within: _Within = None, index: int | None = None) -> Receipt:
+             postcondition: Postcondition | _Check | None = None, loose: bool = False, contains: bool = False,
+             placeholder: str | None = None, within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
-        return self._apply(_Fill(self._target(role, title, identifier, description, loose, within, index),
+        return self._apply(_Fill(self._target(role, title, identifier, description, loose, within, index, placeholder, contains),
                                  _text(parameter, "parameter"), self._expectation(postcondition)))
 
     def key(self, key: str, *, postcondition: Postcondition | _Check) -> Receipt:
