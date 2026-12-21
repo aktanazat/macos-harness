@@ -111,15 +111,16 @@ class AppChanges:
         AS.CFRunLoopAddSource(loop, source, _MODE)
         self._watch = _Watch(observer, app, tuple(names), loop, source)
 
-    def rest(self, seconds: float, *, at_least: float) -> None:
+    def rest(self, seconds: float, *, at_least: float) -> bool:
         """Sleep ``seconds``, or end sooner, though not before ``at_least``,
-        once the app has reported a change since the last rest ended. After
+        once the app has reported a change since the last rest ended; True
+        when it reported one, so never without an observer. After
         a rest the app changed in, a rest also lasts half the interval: an
         app that never stops changing is searched at most twice per
         interval."""
         if self._watch is None:
             time.sleep(seconds)
-            return
+            return False
         began = time.monotonic()
         end = began + seconds
         floor = began + min(max(at_least, self._interval / 2) if self._busy else at_least, seconds)
@@ -134,6 +135,7 @@ class AppChanges:
         while woke:
             woke = AS.CFRunLoopRunInMode(_MODE, 0, True) == AS.kCFRunLoopRunHandledSource
         self._busy = changed
+        return changed
 
     def close(self) -> None:
         """Stop watching; a later `follow` may watch again."""

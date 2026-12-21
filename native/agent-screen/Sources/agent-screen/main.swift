@@ -8,6 +8,8 @@ let usage = """
     agent-screen run          Stay running (a launch agent runs this): keep your windows off
                               agent displays, keep those displays in the corner, peek at them,
                               trace what agents do, and pause idle agent apps on battery.
+    agent-screen serve        Host the shared Mac service (macos-harness serve) on this
+                              app's permissions (a launch agent runs this).
     agent-screen bring-back   Move every window of your own apps off agent displays.
   """
 
@@ -69,6 +71,8 @@ private func run() -> Never {
 switch CommandLine.arguments.dropFirst().first {
 case "run":
   run()
+case "serve":
+  Serve.run()
 case "bring-back":
   _ = NSApplication.shared
   requireAccessibility(waiting: false)

@@ -1,0 +1,221 @@
+"""The shared service, spoken to over its real socket by real clients.
+
+Each test starts ``macos-harness serve`` in a home of its own and uses tools
+that touch no app, so none needs a permission or a window.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import Quartz
+
+import macos_harness
+from macos_harness import capture, client
+
+
+@dataclass
+class Running:
+    process: subprocess.Popen[bytes]
+    home: Path
+    env: dict[str, str]
+
+    def wait_for(self, condition: Callable[[], bool], what: str) -> None:
+        end = time.monotonic() + 30
+        while not condition():
+            assert self.process.poll() is None or what.startswith("exit"), f"the service ended before {what}"
+            assert time.monotonic() < end, f"no {what} in 30 s"
+            time.sleep(0.01)
+
+    def status(self) -> dict[str, object]:
+        with client.connect() as line:
+            return line.ask({"op": "status"})[0]
+
+
+def _start(home: Path, env: dict[str, str]) -> Running:
+    process = subprocess.Popen(
+        [sys.executable, "-m", "macos_harness.cli", "serve", "--with-parent"], stdin=subprocess.PIPE, env=env,
+    )
+    running = Running(process, home, env)
+    running.wait_for((home / "service.sock").exists, "socket")
+    return running
+
+
+@pytest.fixture
+def home(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    # A socket's path holds 104 bytes; pytest's own folders are longer.
+    path = Path(tempfile.mkdtemp(prefix="mhs", dir="/private/tmp"))
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(path))
+    yield path
+    shutil.rmtree(path)
+
+
+@pytest.fixture
+def service(home: Path) -> Iterator[Running]:
+    running = _start(home, dict(os.environ))
+    yield running
+    running.process.stdin.close()
+    assert running.process.wait(timeout=30) == 0
+
+
+def _wait_file(line: client.Connection, path: Path, agent: str) -> int:
+    return line.send({
+        "op": "tool", "verb": "data", "app": None, "agent_id": agent,
+        "args": {"action": "wait_file", "path": str(path), "timeout": 25},
+    })
+
+
+def _info(line: client.Connection, path: Path, agent: str) -> dict[str, object]:
+    return line.ask({
+        "op": "tool", "verb": "data", "app": None, "agent_id": agent,
+        "args": {"action": "wait_file", "path": str(path), "timeout": 5},
+    })[0]
+
+
+def test_a_call_that_waits_holds_up_only_its_own_agent(service: Running, tmp_path: Path) -> None:
+    late, there = tmp_path / "late", tmp_path / "there"
+    there.touch()
+    with client.connect() as slow, client.connect() as quick:
+        _wait_file(slow, late, "slow")
+        assert _info(quick, there, "quick")["ok"] is True
+        late.touch()
+        assert slow.receive()[0]["ok"] is True
+
+
+def test_calls_of_one_agent_on_one_app_finish_in_the_order_sent(service: Running, tmp_path: Path) -> None:
+    late, there = tmp_path / "late", tmp_path / "there"
+    there.touch()
+    with client.connect() as line:
+        first = _wait_file(line, late, "one")
+        second = _wait_file(line, there, "one")
+        late.touch()
+        assert [line.receive()[0]["id"], line.receive()[0]["id"]] == [first, second]
+
+
+def test_a_client_that_leaves_takes_its_call_with_it_and_the_next_call_works(
+    service: Running, tmp_path: Path
+) -> None:
+    there = tmp_path / "there"
+    there.touch()
+    with client.connect() as line:
+        _wait_file(line, tmp_path / "never", "one")
+        service.wait_for(lambda: bool(service.status()["workers"]), "worker")
+        worker = service.status()["workers"][0]["pid"]
+    service.wait_for(lambda: not _alive(worker), "end of the cancelled worker")
+    with client.connect() as line:
+        assert _info(line, there, "one")["ok"] is True
+
+
+def test_a_worker_that_dies_is_reported_and_replaced(service: Running, tmp_path: Path) -> None:
+    there = tmp_path / "there"
+    there.touch()
+    with client.connect() as line:
+        _wait_file(line, tmp_path / "never", "one")
+        service.wait_for(lambda: bool(service.status()["workers"]), "worker")
+        os.kill(service.status()["workers"][0]["pid"], signal.SIGKILL)
+        reply = line.receive()[0]
+        assert (reply["ok"], reply["error"]["code"]) == (False, "service.worker")
+        assert _info(line, there, "one")["ok"] is True
+
+
+def test_the_service_and_its_workers_end_with_the_app_that_started_it(home: Path, tmp_path: Path) -> None:
+    there = tmp_path / "there"
+    there.touch()
+    running = _start(home, dict(os.environ))
+    with client.connect() as line:
+        _info(line, there, "one")
+    worker = running.status()["workers"][0]["pid"]
+    running.process.stdin.close()
+    assert running.process.wait(timeout=30) == 0
+    assert not _alive(worker)
+    assert client.connect() is None
+
+
+def test_new_code_on_disk_waits_for_running_calls_and_refuses_late_ones_unrun(home: Path, tmp_path: Path) -> None:
+    late = tmp_path / "late"
+    source = tmp_path / "code/macos_harness"
+    shutil.copytree(Path(macos_harness.__file__).parent, source)
+    running = _start(home, {**os.environ, "PYTHONPATH": str(source.parent)})
+    with client.connect() as busy, client.connect() as other:
+        _wait_file(busy, late, "busy")
+        (source / "worker.py").write_text((source / "worker.py").read_text() + "\n")
+        assert other.ask({"op": "status"})[0]["ok"] is True
+        late.touch()
+        assert busy.receive()[0]["ok"] is True
+        assert other.ask({"op": "status"})[0]["error"]["code"] == client.RESTARTING
+    running.process.stdin.close()
+    assert running.process.wait(timeout=30) == 0
+
+
+def test_a_second_service_leaves_the_first_one_answering(service: Running) -> None:
+    second = subprocess.run(
+        [sys.executable, "-m", "macos_harness.cli", "serve"], env=service.env, capture_output=True, timeout=30,
+        check=False,
+    )
+    assert second.returncode == 1
+    assert service.status()["pid"] == service.process.pid
+
+
+def test_an_mcp_client_lists_and_calls_the_tools(service: Running, tmp_path: Path) -> None:
+    there = tmp_path / "there"
+    there.touch()
+    messages = [
+        {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "t"}}},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/list"},
+    ]
+    call = {"id": 3, "method": "tools/call", "params": {
+        "name": "mac_data", "arguments": {"action": "wait_file", "path": str(there)},
+    }}
+    with subprocess.Popen(
+        [sys.executable, "-m", "macos_harness.cli", "mcp"], env=service.env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as mcp:
+        for message in (*messages, call):
+            mcp.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        mcp.stdin.flush()
+        hello, tools, result = (json.loads(mcp.stdout.readline()) for _ in range(3))
+        mcp.stdin.close()
+    assert hello["result"]["protocolVersion"] == "2025-06-18"
+    assert {"mac_state", "mac_press", "mac_launch", "mac_scroll"} <= {t["name"] for t in tools["result"]["tools"]}
+    assert result["result"]["isError"] is False
+    assert str(there) in result["result"]["content"][0]["text"]
+
+
+def test_a_tool_error_reaches_the_shell_as_text_and_a_failing_exit(service: Running) -> None:
+    ran = subprocess.run(
+        [sys.executable, "-m", "macos_harness.cli", "call", "press", "NoSuchApp", '{"nonsense": 1}'],
+        env=service.env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert ran.returncode == 1
+    assert "Unknown arguments: nonsense" in ran.stdout
+
+
+def test_a_picture_crosses_to_another_process_with_the_same_pixels() -> None:
+    rows = bytes(
+        channel for pixel in range(6) for channel in (pixel * 40, 255 - pixel * 40, pixel * 20, 255)
+    )
+    fields = {"width": 3, "height": 2, "bounds": {"x": 1.0, "y": 2.0, "width": 3.0, "height": 2.0},
+              "on_screen": True, "captured_at": 5.0}
+    taken = capture.from_wire(fields, rows)
+    assert (Quartz.CGImageGetWidth(taken.image), Quartz.CGImageGetHeight(taken.image)) == (3, 2)
+    assert capture.to_wire(taken) == (fields, rows)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True

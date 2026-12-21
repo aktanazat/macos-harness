@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import client
 from ._paths import user_temp_dir
 from .errors import AccessibilityPermissionError, ErrorCode, MacOSError
 from .pointer import POINTER_HOTSPOT, PointerIdentity, pointer_points
@@ -451,6 +452,48 @@ def _output_size(
     )
 
 
+_WIRE_FORMAT = 0x2002 if Quartz is None else (
+    Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little
+)
+
+
+def to_wire(capture: WindowCapture) -> tuple[dict[str, Any], bytes]:
+    """``capture`` as JSON fields and its sRGB BGRA rows, for another process."""
+    row = capture.width * 4
+    rows = NSMutableData.dataWithLength_(row * capture.height)
+    context = Quartz.CGBitmapContextCreate(
+        rows.mutableBytes(), capture.width, capture.height, 8, row,
+        Quartz.CGColorSpaceCreateWithName(Quartz.kCGColorSpaceSRGB), _WIRE_FORMAT,
+    )
+    Quartz.CGContextDrawImage(
+        context, Quartz.CGRectMake(0, 0, capture.width, capture.height), capture.image
+    )
+    return {
+        "width": capture.width, "height": capture.height, "bounds": capture.bounds,
+        "on_screen": capture.on_screen, "captured_at": capture.captured_at,
+    }, bytes(rows)
+
+
+def from_wire(fields: Mapping[str, Any], rows: bytes) -> WindowCapture:
+    """The capture `to_wire` made."""
+    width, height = int(fields["width"]), int(fields["height"])
+    image = Quartz.CGImageCreate(
+        width, height, 8, 32, width * 4,
+        Quartz.CGColorSpaceCreateWithName(Quartz.kCGColorSpaceSRGB), _WIRE_FORMAT,
+        Quartz.CGDataProviderCreateWithCFData(rows), None, False, Quartz.kCGRenderingIntentDefault,
+    )
+    return WindowCapture(
+        image=image, width=width, height=height, bounds=dict(fields["bounds"]),
+        on_screen=bool(fields["on_screen"]), captured_at=float(fields["captured_at"]),
+    )
+
+
+def _from_service(request: dict[str, Any]) -> WindowCapture | None:
+    """The picture as the shared service renders it, or None without one."""
+    answer = client.capture(request)
+    return None if answer is None else from_wire(*answer)
+
+
 def _window_configuration(width: int, height: int) -> object:
     """How a window renders by itself: into exactly ``width`` x ``height``
     pixels, shrunk to fit but never enlarged, with no shadow and no cursor."""
@@ -484,6 +527,74 @@ def _crop_configuration(frame: object, screen: object, width: int, height: int) 
     return config
 
 
+def _window_through_screencapture(
+    window_id: int, *, max_width: int | None, max_height: int | None,
+    size: tuple[int, int] | None, timeout: float,
+) -> WindowCapture:
+    described = next(
+        iter(Quartz.CGWindowListCreateDescriptionFromArray([window_id]) or ()), None
+    )
+    if described is None:
+        raise MacOSError(
+            f"Window {window_id} is not capturable; it may have closed",
+            code=ErrorCode.ELEMENT_UNKNOWN,
+            details={"window_id": window_id},
+        )
+    x, y, width, height = _frame(described.get(Quartz.kCGWindowBounds))
+    return _rendered(
+        _screencapture(["-o", "-l", str(window_id)], "Window capture", timeout),
+        {"x": x, "y": y, "width": width, "height": height},
+        max_width=max_width, max_height=max_height, size=size,
+        on_screen=bool(described.get(Quartz.kCGWindowIsOnscreen, False)),
+    )
+
+
+def _screen_through_screencapture(
+    area: dict[str, float], *, max_width: int | None, max_height: int | None, timeout: float,
+) -> WindowCapture:
+    return _rendered(
+        _screencapture(
+            ["-R", ",".join(f"{area[key]:g}" for key in ("x", "y", "width", "height"))],
+            "Screen capture", timeout,
+        ),
+        dict(area), max_width=max_width, max_height=max_height, size=None, on_screen=True,
+    )
+
+
+# ScreenCaptureKit answers in about 60 ms. A second process of the service's
+# executable that also captures leaves both unanswered until one exits, so the
+# service then takes the picture through ``screencapture``.
+_SERVICE_PATIENCE = 1.0
+
+
+def render(request: Mapping[str, Any], catalog: WindowCatalog) -> WindowCapture:
+    """Take the picture another process asked the service for (`_from_service`)."""
+    fit = {"max_width": request.get("max_width"), "max_height": request.get("max_height")}
+    size = request.get("size")
+    window = request["kind"] == "window"
+    if _owns_capture():
+        try:
+            if window:
+                return capture_window(
+                    int(request["window_id"]), **fit, catalog=catalog, timeout=_SERVICE_PATIENCE,
+                    size=None if size is None else (int(size[0]), int(size[1])),
+                )
+            return capture_screen(
+                int(request["display_id"]), request["area"], request["frame"], **fit,
+                hide_pid=request.get("hide_pid"), timeout=_SERVICE_PATIENCE,
+            )
+        except MacOSError as exc:
+            if exc.code != ErrorCode.TIMEOUT.value:
+                raise
+            catalog.forget()
+    if window:
+        return _window_through_screencapture(
+            int(request["window_id"]), **fit, timeout=CAPTURE_TIMEOUT,
+            size=None if size is None else (int(size[0]), int(size[1])),
+        )
+    return _screen_through_screencapture(request["area"], **fit, timeout=CAPTURE_TIMEOUT)
+
+
 def capture_window(
     window_id: int,
     *,
@@ -507,26 +618,20 @@ def capture_window(
     the window list of an earlier capture of the window while the window,
     its app's other windows, and the displays stand where they did.
 
-    A process that does not own capture (see `_owns_capture`) renders
-    the window through ``screencapture`` instead, by itself with no
-    shadow, so an attached sheet is cut off where it overhangs.
+    A process that does not own capture (see `_owns_capture`) has the
+    shared service render the window; without one it goes through
+    ``screencapture``, by itself with no shadow, so an attached sheet is
+    cut off where it overhangs.
     """
     if not _owns_capture():
-        described = next(
-            iter(Quartz.CGWindowListCreateDescriptionFromArray([window_id]) or ()), None
-        )
-        if described is None:
-            raise MacOSError(
-                f"Window {window_id} is not capturable; it may have closed",
-                code=ErrorCode.ELEMENT_UNKNOWN,
-                details={"window_id": window_id},
-            )
-        x, y, width, height = _frame(described.get(Quartz.kCGWindowBounds))
-        return _rendered(
-            _screencapture(["-o", "-l", str(window_id)], "Window capture", timeout),
-            {"x": x, "y": y, "width": width, "height": height},
-            max_width=max_width, max_height=max_height, size=size,
-            on_screen=bool(described.get(Quartz.kCGWindowIsOnscreen, False)),
+        taken = _from_service({
+            "kind": "window", "window_id": window_id, "max_width": max_width,
+            "max_height": max_height, "size": size,
+        })
+        if taken is not None:
+            return taken
+        return _window_through_screencapture(
+            window_id, max_width=max_width, max_height=max_height, size=size, timeout=timeout
         )
     content = catalog.content(window_id, timeout)
     windows = content.windows()
@@ -596,15 +701,18 @@ def capture_screen(
 ) -> WindowCapture:
     """Render ``area`` (screen points inside the display at
     ``display_bounds``) as it shows on screen: every window there,
-    composited, except those of ``hide_pid``. A process that does not
-    own capture renders through ``screencapture``, which leaves out none."""
+    composited, except those of ``hide_pid``. A process that neither owns
+    capture nor reaches the shared service renders through
+    ``screencapture``, which leaves out none."""
     if not _owns_capture():
-        return _rendered(
-            _screencapture(
-                ["-R", ",".join(f"{area[key]:g}" for key in ("x", "y", "width", "height"))],
-                "Screen capture", timeout,
-            ),
-            dict(area), max_width=max_width, max_height=max_height, size=None, on_screen=True,
+        taken = _from_service({
+            "kind": "screen", "display_id": display_id, "area": area, "frame": display_bounds,
+            "max_width": max_width, "max_height": max_height, "hide_pid": hide_pid,
+        })
+        if taken is not None:
+            return taken
+        return _screen_through_screencapture(
+            area, max_width=max_width, max_height=max_height, timeout=timeout
         )
     content = _shareable_content(timeout)
     display = next(

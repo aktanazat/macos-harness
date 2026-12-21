@@ -129,7 +129,7 @@ def run_steps(ops: Operations, steps: Sequence[Mapping[str, object]], *, app: st
     receipts: list[Receipt] = []
     stop: tuple[int, MacOSError, WindowCapture | str] | None = None
     with ops._dispatch_lock:
-        first = _state(host, app)
+        first = read_state(host, app)
         for index, call in enumerate(calls):
             before = _picture(host, app)
             try:
@@ -146,8 +146,8 @@ def run_steps(ops: Operations, steps: Sequence[Mapping[str, object]], *, app: st
                 # Python error; the steps before it were sent all the same.
                 stop = index, MacOSError(f"{type(exc).__name__}: {exc}", code=ErrorCode.BAD_REQUEST), before
                 break
-        after = _state(host, app)
-        change = _change(first, after)
+        after = read_state(host, app)
+        change = change_text(first, after, "steps[0]")
         if stop is None:
             return StepsResult("done", len(calls), tuple(receipts), change, ops._monotonic() - started)
         index, error, before = stop
@@ -198,7 +198,8 @@ def _call(ops: Operations, index: int, step: Mapping[str, object], app: str | in
     return partial(verb, **arguments)
 
 
-def _state(host: _Host, app: str | int) -> AppState | MacOSError:
+def read_state(host: _Host, app: str | int) -> AppState | MacOSError:
+    """The app's focused window, leaving the caller's element indexes as they were."""
     held = host._elements
     try:
         return host.state(app)
@@ -220,12 +221,14 @@ def _picture(host: _Host, app: str | int) -> WindowCapture | str:
         return str(exc)
 
 
-def _change(before: AppState | MacOSError, after: AppState | MacOSError) -> str:
+def change_text(before: AppState | MacOSError, after: AppState | MacOSError, since: str) -> str:
+    """What changed in the focused window between two reads of it;
+    ``since`` names the moment of the first, as ``steps[0]``."""
     if isinstance(after, MacOSError):
         return f"No window to read now: {after}"
     now = list(after.lines.values())
     if isinstance(before, MacOSError):
-        return "\n".join([f"No window to read before steps[0]: {before}. Now:", *now])
+        return "\n".join([f"No window to read before {since}: {before}. Now:", *now])
     if before.window_id != after.window_id:
         return "\n".join([f"Another window is in front now (window_id {after.window_id}):", *now])
     old, new = list(before.lines.items()), list(after.lines.items())
@@ -236,10 +239,10 @@ def _change(before: AppState | MacOSError, after: AppState | MacOSError) -> str:
         new = [(element_id, line) for element_id, line in new if element_id in before.lines]
     moved = changes(old, new, ())
     if moved is None:
-        return "\n".join([f"Controls moved since before steps[0]{cut}; the window now:", *now])
+        return "\n".join([f"Controls moved since before {since}{cut}; the window now:", *now])
     if not moved:
-        return f"No change from before steps[0]{cut}."
-    return "\n".join([f"Changed from before steps[0] (~ changed, + added){cut}:", *moved])
+        return f"No change from before {since}{cut}."
+    return "\n".join([f"Changed from before {since} (~ changed, + added){cut}:", *moved])
 
 
 def _strip(

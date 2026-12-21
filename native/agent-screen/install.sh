@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build agent-screen in release mode, sign it, install it on PATH, and write
-# its launch agent. Loading the launch agent is left to you (see README.md).
+# its launch agents. Loading them is left to you (see README.md).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -25,5 +25,7 @@ codesign --verify --strict "$BIN"
 DEST="$HOME/.local/bin"
 mkdir -p "$DEST" "$HOME/Library/Logs/agent-screen" "$HOME/Library/LaunchAgents"
 install -m 0755 "$BIN" "$DEST/agent-screen"
-sed "s|__HOME__|$HOME|g" dev.aktan.agent-screen.plist > "$HOME/Library/LaunchAgents/dev.aktan.agent-screen.plist"
-echo "Installed $DEST/agent-screen and ~/Library/LaunchAgents/dev.aktan.agent-screen.plist"
+for job in dev.aktan.agent-screen dev.aktan.mac-service; do
+  sed "s|__HOME__|$HOME|g" "$job.plist" > "$HOME/Library/LaunchAgents/$job.plist"
+done
+echo "Installed $DEST/agent-screen and its launch agents in ~/Library/LaunchAgents"

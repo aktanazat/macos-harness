@@ -277,6 +277,27 @@ def _run_vm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _call_tool(args: argparse.Namespace) -> int:
+    """Run one typed tool in the shared service and print what it says. A
+    shell without ``--agent-id`` is one agent for as long as it lives."""
+    import os
+
+    from . import client
+
+    text = sys.stdin.read() if args.args == "-" else args.args
+    try:
+        arguments = json.loads(text)
+    except ValueError as exc:
+        raise MacOSError(f"args must be JSON: {exc}", code=ErrorCode.BAD_REQUEST) from None
+    if not isinstance(arguments, dict):
+        raise MacOSError("args must be a JSON object", code=ErrorCode.BAD_REQUEST)
+    agent = args.agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID") or f"shell:{os.getppid()}"
+    reply = client.call(args.tool.removeprefix("mac_"), args.app, agent, arguments)
+    shown, picture = client.shown(reply)
+    print(shown if picture is None or picture in shown else f"{shown}\nPicture: {picture}")
+    return 1 if client.failed(reply) else 0
+
+
 def _saved_program(
     parser: argparse.ArgumentParser, args: argparse.Namespace
 ) -> tuple[str, dict[str, str]]:
@@ -383,13 +404,30 @@ def _build_parser() -> argparse.ArgumentParser:
         "--pointer", action="store_true", help="draw the virtual pointer onto the image"
     )
     state = subparsers.add_parser(
-        "state", parents=[errors], help="print an application's AX state as JSON"
+        "state", parents=[errors], help="print an app's window as compact text, a line per control"
     )
     state.add_argument("app", type=_app_query)
-    state.add_argument("--screenshot", action="store_true")
-    state.add_argument("--max-depth", type=int, help="stop the walk this deep; unset reads the whole tree")
-    state.add_argument("--max-nodes", type=int, help="stop the walk at this many nodes; unset reads them all")
-    state.add_argument("--include-menu-bar", action="store_true")
+    state.add_argument("--query", help="only the lines that mention this, with their ancestors")
+    state.add_argument("--window-id", type=int)
+    tree = subparsers.add_parser(
+        "tree", parents=[errors], help="print an application's whole AX tree as JSON, often very long"
+    )
+    tree.add_argument("app", type=_app_query)
+    tree.add_argument("--screenshot", action="store_true")
+    tree.add_argument("--max-depth", type=int, help="stop the walk this deep; unset reads the whole tree")
+    tree.add_argument("--max-nodes", type=int, help="stop the walk at this many nodes; unset reads them all")
+    tree.add_argument("--include-menu-bar", action="store_true")
+    call = subparsers.add_parser(
+        "call", parents=[errors],
+        help="run one typed tool in the shared service; its reply says what changed",
+    )
+    call.add_argument("tool", help="a tool from `macos-harness tools`, as press or mac_press")
+    call.add_argument("app", nargs="?", help="an app name, bundle ID, path, or pid")
+    call.add_argument("args", nargs="?", default="{}", help="the tool's other arguments as JSON, or - for stdin")
+    subparsers.add_parser("tools", help="list the typed tools and their arguments as JSON")
+    subparsers.add_parser("mcp", help="serve the typed tools to an MCP client over stdio")
+    serve = subparsers.add_parser("serve", help="run the shared service; launchd starts it")
+    serve.add_argument("--with-parent", action="store_true", help="stop when stdin closes")
     sdef = subparsers.add_parser(
         "sdef", parents=[errors],
         help="print an app's AppleScript dictionary as JSON: its commands and classes",
@@ -528,7 +566,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
     if args.code is not None and args.command is not None:
         parser.error(f"-c runs CODE in place of a command; drop -c or {args.command}")
-    if args.vm is not None and args.command in ("repl", "spare", "telemetry", "vm", "allow-secret-input"):
+    if args.vm is not None and args.command in (
+        "repl", "spare", "telemetry", "vm", "allow-secret-input", "call", "mcp", "serve", "tools",
+    ):
         parser.error(f"{args.command} runs only on this Mac; drop --vm")
     if args.command == "telemetry":
         from .telemetry import run_cli as run_telemetry_cli
@@ -540,6 +580,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.off == (args.minutes is not None) or (args.minutes is not None and args.minutes <= 0):
             parser.error("give --minutes N (more than 0) or --off")
         print(json.dumps(allow_secret_input(None if args.off else args.minutes)))
+        return 0
+    if args.command == "serve":
+        from .service import serve
+
+        return serve(with_parent=args.with_parent)
+    if args.command == "mcp":
+        from .mcp import serve_stdio
+
+        return serve_stdio()
+    if args.command == "tools":
+        from .tools import TOOLS
+
+        print(json.dumps([tool.to_json() for tool in TOOLS], indent=2))
         return 0
     if args.command == "spare":
         from .spare import serve_shell
@@ -561,6 +614,9 @@ def main(argv: list[str] | None = None) -> int:
             result = _execute(
                 program, filename=str(args.file), program_args=program_args, agent_id=args.agent_id
             )
+            return result
+        if args.command == "call":
+            result = _call_tool(args)
             return result
         if args.command == "doctor":
             from .macos import MacOS
@@ -629,6 +685,13 @@ def main(argv: list[str] | None = None) -> int:
             result = 0
             return result
         if args.command == "state":
+            from .macos import MacOS
+
+            with MacOS(agent_id=args.agent_id) as mac:
+                print(mac.state(args.app, query=args.query, window_id=args.window_id))
+            result = 0
+            return result
+        if args.command == "tree":
             from .macos import MacOS
 
             with MacOS(agent_id=args.agent_id) as mac:

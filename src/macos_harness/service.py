@@ -1,0 +1,332 @@
+"""One long-lived process that every agent on this Mac shares.
+
+It renders every screenshot, since macOS answers one capturing process per
+executable (`capture._owns_capture`); it runs typed calls in warm workers, one
+per agent and app (`worker`), with the next worker always loaded; and it keeps
+each window's look before an agent's last input, so a wait in a later process
+still measures from it.
+
+``agent-screen serve`` starts it under launchd and stays its parent, so macOS
+credits that app's Accessibility and Screen Recording grants to it and its
+workers. The socket is the user's alone.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fcntl
+import json
+import os
+import signal
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import objc
+
+from . import capture
+from ._paths import config_dir
+from .client import RESTARTING, socket_path
+from .errors import ErrorCode, MacOSError
+from .tools import TOOLS
+
+# A worker holds about 60 MB and a pointer helper process; with the next one
+# always loaded, ending an idle one costs its agent nothing but that memory back.
+_IDLE_SECONDS = 600.0
+# How long a stopping service still tells late requests that they did not run.
+_LAST_WORDS = 0.5
+_LINE = 1 << 26  # a reply can carry a whole window's text
+_PACKAGE = Path(__file__).parent
+
+
+def _log(message: str) -> None:
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), message, file=sys.stderr, flush=True)
+
+
+def _stamp() -> tuple[tuple[str, int, int], ...]:
+    """The package's sources as they stand on disk."""
+    return tuple(
+        (path.name, info.st_mtime_ns, info.st_size)
+        for path in sorted(_PACKAGE.glob("*.py")) for info in (path.stat(),)
+    )
+
+
+def _error(message: str, code: str) -> dict[str, object]:
+    return {"ok": False, "error": {"code": code, "message": message}, "receipt": None, "text": message}
+
+
+class Worker:
+    """One `worker` process and the pipe to it."""
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self.process = process
+        self.held = False
+
+    @classmethod
+    async def start(cls) -> Worker:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "macos_harness.worker",
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=_LINE,
+        )
+        worker = cls(process)
+        if not await process.stdout.readline():
+            raise MacOSError(f"A Mac worker did not start (exit {await process.wait()})", code="service.worker")
+        return worker
+
+    async def ask(self, request: dict[str, object]) -> dict[str, object]:
+        self.process.stdin.write(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+        await self.process.stdin.drain()
+        line = await self.process.stdout.readline()
+        if not line:
+            raise ConnectionResetError(f"exit {await self.process.wait()}")
+        reply = json.loads(line)
+        self.held = reply.get("hold") is True
+        return reply
+
+    async def end(self) -> None:
+        """Let it close its helpers, then make sure it is gone."""
+        with contextlib.suppress(ProcessLookupError):
+            self.process.terminate()
+        try:
+            await asyncio.wait_for(self.process.wait(), 2)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                self.process.kill()
+            await self.process.wait()
+
+
+@dataclass
+class Lane:
+    """One agent's calls on one app: they run in the order they came."""
+
+    turn: asyncio.Lock = field(default_factory=asyncio.Lock)
+    worker: Worker | None = None
+    waiting: int = 0
+    used: float = field(default_factory=time.monotonic)
+
+
+class Service:
+    def __init__(self) -> None:
+        self.lanes: dict[tuple[str, str], Lane] = {}
+        self.pictures: dict[tuple[str, int], tuple[dict[str, object], bytes, float]] = {}
+        self.calls: set[asyncio.Task[None]] = set()
+        self.spare: asyncio.Task[Worker] | None = None
+        self.loaded = _stamp()
+        self.over = asyncio.Event()
+        self.catalogs: dict[int | None, capture.WindowCatalog] = {}
+
+    # --- workers --------------------------------------------------------
+
+    def load_spare(self) -> None:
+        self.spare = asyncio.create_task(Worker.start())
+
+    async def next_worker(self) -> Worker:
+        spare, self.spare = self.spare, None
+        try:
+            return await spare if spare is not None else await Worker.start()
+        finally:
+            self.load_spare()
+
+    async def tool(self, request: dict[str, object]) -> dict[str, object]:
+        key = (str(request.get("agent_id")), str(request.get("app") or "").casefold())
+        lane = self.lanes.setdefault(key, Lane())
+        lane.waiting += 1
+        try:
+            async with lane.turn:
+                if lane.worker is None:
+                    lane.worker = await self.next_worker()
+                worker = lane.worker
+                try:
+                    return await worker.ask(request)
+                except ConnectionError as exc:
+                    lane.worker = None
+                    return _error(
+                        f"The worker for this app ended during {request.get('verb')} ({exc}). Whether input was "
+                        "sent is unknown; read the app before trying again.", "service.worker",
+                    )
+                except asyncio.CancelledError:
+                    lane.worker = None
+                    await asyncio.shield(worker.end())
+                    raise
+        finally:
+            lane.waiting -= 1
+            lane.used = time.monotonic()
+
+    async def retire_idle(self) -> None:
+        """End workers, and forget pictures, that nobody has used for a while."""
+        while True:
+            await asyncio.sleep(_IDLE_SECONDS / 10)
+            old = time.monotonic() - _IDLE_SECONDS
+            for key, lane in list(self.lanes.items()):
+                if lane.waiting or lane.used > old or (lane.worker is not None and lane.worker.held):
+                    continue
+                del self.lanes[key]
+                if lane.worker is not None:
+                    await lane.worker.end()
+            self.catalogs.clear()
+            self.pictures = {key: held for key, held in self.pictures.items() if held[2] > old}
+
+    # --- pictures -------------------------------------------------------
+
+    def render(self, request: dict[str, object]) -> tuple[dict[str, object], bytes]:
+        """Take one picture; runs on a thread of its own."""
+        catalog = self.catalogs.setdefault(request.get("window_id"), capture.WindowCatalog())
+        with objc.autorelease_pool():
+            return capture.to_wire(capture.render(request, catalog))
+
+    # --- clients --------------------------------------------------------
+
+    async def answer(self, request: dict[str, object], pixels: bytes) -> tuple[dict[str, object], bytes]:
+        match request.get("op"):
+            case "tool":
+                return await self.tool(request), b""
+            case "capture":
+                try:
+                    head, rows = await asyncio.to_thread(self.render, request)
+                except MacOSError as exc:
+                    return {"ok": False, "error": exc.to_json()}, b""
+                return {"ok": True, **head}, rows
+            case "hold":
+                self.pictures[str(request["agent_id"]), int(request["window_id"])] = (
+                    request["picture"], pixels, time.monotonic()
+                )
+                return {"ok": True}, b""
+            case "held":
+                found = self.pictures.get((str(request["agent_id"]), int(request["window_id"])))
+                return ({"ok": True, "picture": None}, b"") if found is None else (
+                    {"ok": True, "picture": found[0]}, found[1]
+                )
+            case "status":
+                return {
+                    "ok": True, "pid": os.getpid(), "calls": len(self.calls),
+                    "workers": [
+                        {"agent": agent, "app": app, "pid": lane.worker.process.pid}
+                        for (agent, app), lane in self.lanes.items() if lane.worker is not None
+                    ],
+                }, b""
+        return _error(f"Unknown request {request.get('op')!r}", ErrorCode.BAD_REQUEST), b""
+
+    async def serve_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Greet one client, so it knows its requests are read, and answer each
+        as soon as it is done. A client that goes away takes its open calls
+        with it."""
+        writer.write(json.dumps({"service": os.getpid()}).encode() + b"\n")
+        mine: dict[object, asyncio.Task[None]] = {}
+
+        async def respond(request: dict[str, object], pixels: bytes) -> None:
+            try:
+                if self.over.is_set():
+                    reply, rows = _error("The service is restarting; this did not run", RESTARTING), b""
+                else:
+                    reply, rows = await self.answer(request, pixels)
+            except (KeyError, TypeError, ValueError) as exc:
+                reply, rows = _error(f"{type(exc).__name__}: {exc}", ErrorCode.BAD_REQUEST), b""
+            except MacOSError as exc:
+                reply, rows = _error(str(exc), exc.code), b""
+            head = {**reply, "id": request.get("id"), **({"bytes": len(rows)} if rows else {})}
+            # One write, so two replies never interleave.
+            writer.write(json.dumps(head, separators=(",", ":")).encode() + b"\n" + rows)
+            await writer.drain()
+
+        try:
+            while line := await reader.readline():
+                request = json.loads(line)
+                pixels = await reader.readexactly(size) if (size := request.get("bytes", 0)) else b""
+                if request.get("op") == "cancel":
+                    if task := mine.get(request.get("target")):
+                        task.cancel()
+                    continue
+                task = asyncio.create_task(respond(request, pixels))
+                number = request.get("id")
+                mine[number] = task
+                self.calls.add(task)
+                task.add_done_callback(self.finished)
+                task.add_done_callback(lambda _done, number=number: mine.pop(number, None))
+        except (ConnectionError, ValueError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            for task in list(mine.values()):
+                task.cancel()
+            writer.close()
+            self.renew()
+
+    def finished(self, call: asyncio.Task[None]) -> None:
+        self.calls.discard(call)
+        self.renew()
+
+    def renew(self) -> None:
+        """Stop between calls once the harness's code changed on disk; launchd
+        starts the new code. While any call runs, the loaded code goes on serving."""
+        if not self.calls and self.loaded != _stamp():
+            self.over.set()
+
+    async def run(self) -> int:
+        path = socket_path()
+        path.unlink(missing_ok=True)
+        old = os.umask(0o077)
+        try:
+            server = await asyncio.start_unix_server(self.serve_client, path, limit=_LINE)
+        finally:
+            os.umask(old)
+        listed = config_dir() / "tools.json"
+        fresh = listed.with_suffix(".tmp")
+        fresh.write_text(json.dumps([tool.to_json() for tool in TOOLS]))
+        fresh.replace(listed)
+        self.load_spare()
+        idle = asyncio.create_task(self.retire_idle())
+        loop = asyncio.get_running_loop()
+        for number in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(number, self.over.set)
+        _log(f"listening on {path}")
+        await self.over.wait()
+        server.close()
+        path.unlink(missing_ok=True)
+        await asyncio.sleep(_LAST_WORDS)
+        if self.calls:
+            _log(f"finishing {len(self.calls)} calls")
+            await asyncio.wait(self.calls)
+        idle.cancel()
+        workers = [lane.worker for lane in self.lanes.values() if lane.worker is not None]
+        if self.spare is not None:
+            with contextlib.suppress(MacOSError):
+                workers.append(await self.spare)
+        await asyncio.gather(*(worker.end() for worker in workers))
+        return 0
+
+
+def _end_with_parent(loop: asyncio.AbstractEventLoop, over: asyncio.Event) -> None:
+    """Stop once stdin closes: agent-screen holds its other end, so the
+    service never outlives the app whose grants it runs on."""
+    os.set_blocking(0, False)
+
+    def readable() -> None:
+        if not os.read(0, 4096):
+            loop.remove_reader(0)
+            over.set()
+
+    loop.add_reader(0, readable)
+
+
+def serve(*, with_parent: bool) -> int:
+    """Run until told to stop, or until the harness's code changed on disk;
+    launchd then starts the new code."""
+    directory = config_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = os.open(directory / "service.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _log("another service is already running")
+        return 1
+    if not capture._owns_capture():
+        _log("another process of this Python renders screenshots; using screencapture until it exits")
+
+    async def main() -> int:
+        service = Service()
+        if with_parent:
+            _end_with_parent(asyncio.get_running_loop(), service.over)
+        return await service.run()
+
+    return asyncio.run(main())

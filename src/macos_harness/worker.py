@@ -1,0 +1,722 @@
+"""One warm process that runs one agent's typed calls on one app, in order.
+
+`service.Service` starts these and keeps one loaded ahead of need. A call comes
+as a JSON line on stdin and its reply goes back as one on stdout, so a call that
+hangs holds up only its own agent and app, and cancelling it ends only this
+process. What an agent built up outlives the process: ids on disk
+(`state.Memory`), the window's look before its last input in the service
+(`client.HeldPictures`).
+
+After a call that sends input the reply says what changed in the app, so the
+agent need not spend another turn looking.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import plistlib
+import re
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Protocol
+
+from ._ax_changes import AppChanges
+from .errors import ErrorCode, MacOSError
+from .macos import MacOS
+from .receipts import (
+    OperationError,
+    Postcondition,
+    Receipt,
+    equals,
+    gone,
+    present,
+)
+from .state import AppState, Memory
+from .steps import change_text
+from .tools import BY_VERB, SELECTORS
+from .watch import RouteWatch
+
+# The fields a route finds a control by, in the order mac.state labels it.
+NAMES = ("title", "description", "identifier")
+DATA = {
+    "find_files": {"query", "name", "kind", "content", "onlyin", "limit", "timeout"},
+    "file_info": {"path"},
+    "shortcuts": set(),
+    "read_defaults": {"domain", "key", "current_host"},
+    "query_sqlite": {"path", "sql", "params", "immutable"},
+    "wait_file": {"path", "contains", "since", "timeout"},
+}
+STEP_OPS = {"press", "click", "type", "key", "menu", "paste", "open_files", "expect"}
+SCRIPTABLE = "This app is scriptable: prefer one mac_script to a series of clicks"
+# An input's first visible effect came within 62 ms in 360 trials (`ops`), and a
+# sheet or view that animates in follows within a quarter second. An app that
+# then keeps changing, as a playing video does, is read after a second.
+_FIRST_CHANGE = 0.25
+_QUIET = 0.1
+_BUSY = 1.0
+_SHOWN = re.compile(r"^[~+]?( *\[(\d+)\] .*)$", re.MULTILINE)
+
+
+class Recorder(Protocol):
+    def press(
+        self, *, role: str, postcondition: Postcondition, title: str | None = None,
+        identifier: str | None = None, description: str | None = None,
+    ) -> Receipt: ...
+
+    def key(self, key: str, *, postcondition: Postcondition) -> Receipt: ...
+
+
+@dataclass
+class Recording:
+    name: str
+    context: contextlib.AbstractContextManager[Recorder]
+    recorder: Recorder
+    steps: int = 0
+
+    def drop(self, reason: MacOSError) -> None:
+        self.context.__exit__(type(reason), reason, reason.__traceback__)
+
+
+@dataclass
+class Watching:
+    name: str
+    handle: RouteWatch
+
+
+@dataclass
+class Session:
+    macs: dict[str, MacOS] = field(default_factory=dict)
+    scriptable: dict[str | int, bool] = field(default_factory=dict)
+    recordings: dict[str, Recording] = field(default_factory=dict)
+    watches: dict[str, Watching] = field(default_factory=dict)
+
+    def holding(self) -> bool:
+        # A recording lives in this process until mac_route save or cancel,
+        # and a watch saves its route only at mac_route stop.
+        return bool(self.recordings or self.watches)
+
+
+def arguments(values: dict[str, object], allowed: set[str]) -> dict[str, object]:
+    unknown = values.keys() - allowed
+    if unknown:
+        raise MacOSError(
+            f"Unknown arguments: {', '.join(sorted(unknown))}", code=ErrorCode.BAD_REQUEST
+        )
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def postcondition(expect: dict[str, object], timeout: object = None):
+    state = expect.get("state")
+    allowed = SELECTORS | {"state"}
+    if state == "equals":
+        allowed |= {"value", "attribute"}
+    values = arguments(expect, allowed)
+    values.pop("state", None)
+    if timeout is not None:
+        values["timeout"] = timeout
+    if state == "present":
+        return present(**values)
+    if state == "gone":
+        return gone(**values)
+    if state == "equals":
+        if "value" not in values:
+            raise MacOSError("An equals expectation requires value", code=ErrorCode.BAD_REQUEST)
+        return equals(**values)
+    raise MacOSError(f"Unknown expectation state: {state!r}", code=ErrorCode.BAD_REQUEST)
+
+
+def exact(expect: object, what: str, timeout: object = None):
+    if not isinstance(expect, dict):
+        raise MacOSError(f"{what} is required", code=ErrorCode.BAD_REQUEST)
+    named = [name for name in NAMES if expect.get(name)]
+    if not expect.get("role") or len(named) != 1 or expect.get("text") is not None:
+        raise MacOSError(
+            f"{what} needs role and exactly one of title, description or identifier, "
+            "without text: a route finds a control again by those alone",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    if expect.get("state") == "equals" and type(expect.get("value")) not in (bool, int, float):
+        raise MacOSError(
+            f"{what} can compare only true, false or a number in a route",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    return postcondition(expect, timeout)
+
+
+def annotated(exc: MacOSError, note: str) -> MacOSError:
+    message = f"{str(exc).rstrip('.')}. {note}"
+    if isinstance(exc, OperationError):
+        return OperationError(message, receipt=exc.receipt, code=exc.code, details=exc.details)
+    return MacOSError(message, code=exc.code, details=exc.details)
+
+
+def scriptable(path: object) -> bool:
+    if not isinstance(path, str):
+        return False
+    try:
+        with Path(path, "Contents", "Info.plist").open("rb") as source:
+            info = plistlib.load(source)
+    except (OSError, ValueError):
+        return False
+    return isinstance(info, dict) and (
+        str(info.get("NSAppleScriptEnabled")).lower() in ("1", "true", "yes")
+        or bool(info.get("OSAScriptingDefinition"))
+    )
+
+
+def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None, states: dict | None = None):
+    states = {} if states is None else states
+    if window_id not in states:
+        states[window_id] = mac.state(app, window_id=window_id)
+    try:
+        return states[window_id][state_id]
+    except KeyError as exc:
+        raise MacOSError(exc.args[0], code=ErrorCode.ELEMENT_UNKNOWN) from None
+
+
+def targeted(mac: MacOS, app: str | int, verb: str, values: dict[str, object], states: dict) -> None:
+    window_id = values.pop("window_id", None) if verb == "press" else values.get("window_id")
+    state_id = values.pop("state_id", None)
+    if state_id is not None:
+        values["element"] = held(mac, app, state_id, window_id, states)
+    elif verb == "press" and window_id is not None:
+        raise MacOSError("window_id goes with a state_id from that window", code=ErrorCode.BAD_REQUEST)
+
+
+def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    states: dict = {}
+    calls = []
+    for index, step in enumerate(values["steps"]):
+        op = step.get("op") if isinstance(step, dict) else None
+        if op not in STEP_OPS:
+            raise MacOSError(
+                f"steps[{index}] needs op, one of {', '.join(sorted(STEP_OPS))}", code=ErrorCode.BAD_REQUEST
+            )
+        expect = step.get("expect")
+        if op == "expect":
+            if expect is None:
+                raise MacOSError(f"steps[{index}] is an expect step with no expect", code=ErrorCode.BAD_REQUEST)
+            calls.append({"op": "expect", "condition": postcondition(expect)})
+            continue
+        args = arguments({key: value for key, value in step.items() if key not in ("op", "expect")}, BY_VERB[op].arguments if op in BY_VERB else set())
+        targeted(mac, app, op, args, states)
+        if expect is not None:
+            args["postcondition"] = postcondition(expect)
+        calls.append({"op": "menu_search" if op == "menu" else op, **args})
+    result = mac.do.steps(calls, app=app)
+    return {"steps": result.to_json(), "summary": str(result)}
+
+
+def plain(value: object) -> object:
+    # Plist dates and bytes and SQLite blobs reach JSON as text.
+    return json.loads(json.dumps(value, default=str))
+
+
+def data(mac: MacOS, values: dict[str, object]) -> dict[str, object]:
+    action = values.pop("action", None)
+    if action not in DATA:
+        raise MacOSError(f"action is one of {', '.join(DATA)}", code=ErrorCode.BAD_REQUEST)
+    return {"data": plain(getattr(mac.data, action)(**arguments(values, DATA[action])))}
+
+
+def locator(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, str]:
+    state_id = values.pop("state_id", None)
+    if state_id is not None:
+        element = held(mac, app, state_id)
+    else:
+        matches = mac.ax.query(app=app, limit=2, **{key: values[key] for key in SELECTORS & values.keys()})
+        if len(matches) != 1:
+            raise MacOSError(
+                "These selectors do not match exactly one control; nothing was sent and the "
+                "recording stays open",
+                code=ErrorCode.ELEMENT_UNKNOWN,
+            )
+        element = matches[0]
+    try:
+        return named(mac, app, element)
+    except MacOSError as exc:
+        raise annotated(exc, "Nothing was sent and the recording stays open") from None
+
+
+def record(
+    session: Session, mac: MacOS, agent_id: str, app: str | int, verb: str,
+    values: dict[str, object], expect: object,
+) -> dict[str, object]:
+    recording = session.recordings[agent_id]
+    if verb not in ("press", "key") or "window_id" in values:
+        raise MacOSError(
+            f"The recording {recording.name} saves mac_press and mac_key steps without window_id, "
+            f"so this {verb} was not sent; save or cancel the recording first",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    if expect is None:
+        raise MacOSError(
+            "A recorded step needs expect, which replay checks after it; nothing was sent and "
+            "the recording stays open",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    try:
+        condition = exact(expect, "expect", values.get("timeout"))
+    except MacOSError as exc:
+        raise annotated(exc, "Nothing was sent and the recording stays open") from None
+    target = None if verb == "key" else locator(mac, app, values)
+    try:
+        if target is None:
+            receipt = recording.recorder.key(values["key"], postcondition=condition)
+        else:
+            receipt = recording.recorder.press(postcondition=condition, **target)
+    except MacOSError as exc:
+        del session.recordings[agent_id]
+        recording.drop(exc)
+        raise annotated(
+            exc, f"The recording {recording.name} ended without saving; mac_route record starts it again"
+        ) from exc
+    recording.steps += 1
+    return {
+        "receipt": receipt.to_json(),
+        "summary": f"{receipt}; saved as step {recording.steps} of {recording.name}",
+    }
+
+
+def route(
+    session: Session, mac: MacOS, agent_id: str, app: str | int, values: dict[str, object]
+) -> dict[str, object]:
+    action = values.get("action")
+    watching = session.watches.get(agent_id)
+    if action == "stop":
+        if watching is None:
+            raise MacOSError("No watch is open for this app; mac_route watch starts one", code=ErrorCode.BAD_REQUEST)
+        del session.watches[agent_id]
+        return {"watch": watching.handle.stop().to_json()}
+    if watching is not None and action != "list":
+        raise MacOSError(
+            f"The person is doing {watching.name} by hand; mac_route stop ends the watch first",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    recording = session.recordings.get(agent_id)
+    if action in ("save", "cancel"):
+        if recording is None:
+            raise MacOSError(
+                "No recording is open for this app; mac_route record starts one",
+                code=ErrorCode.BAD_REQUEST,
+            )
+        del session.recordings[agent_id]
+        if action == "cancel":
+            recording.drop(MacOSError("Cancelled", code=ErrorCode.BAD_REQUEST))
+            return {"cancelled": recording.name}
+        try:
+            recording.context.__exit__(None, None, None)
+        except MacOSError as exc:
+            raise annotated(exc, f"{recording.name} was not saved, and its recording is closed") from exc
+        return {"saved": recording.name, "steps": recording.steps}
+    if recording is not None and action != "list":
+        raise MacOSError(
+            f"The recording {recording.name} is open; save or cancel it first",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    bundle = mac.status(app)["app"]["bundle_id"]
+    if not isinstance(bundle, str):
+        raise MacOSError("This app has no bundle identifier, so it keeps no routes", code=ErrorCode.BAD_REQUEST)
+    name = values.get("name")
+    if action == "list":
+        return {"routes": mac.route.list(app=bundle)}
+    if action == "run":
+        result = mac.route.run(name, app=bundle, timeout=values.get("timeout"), inputs=values.get("inputs"))
+        reply: dict[str, object] = {"run": result.to_json(), "steps": [str(receipt) for receipt in result.steps_run]}
+        if result.handoff is not None:
+            reply["prompt"] = result.handoff.to_prompt()
+        return reply
+    if action == "watch":
+        handle = mac.route.watch(
+            name, app=bundle, entry=exact(values.get("entry"), "entry"),
+            goal=exact(values.get("goal"), "goal"), timeout=values.get("timeout"),
+        )
+        session.watches[agent_id] = Watching(name, handle)
+        threading.Thread(target=handle.wait, daemon=True).start()
+        return {"watching": name, "app": bundle}
+    if action == "record":
+        context = mac.route.record(
+            name, app=bundle, entry=exact(values.get("entry"), "entry"),
+            goal=exact(values.get("goal"), "goal"), timeout=values.get("timeout"),
+        )
+        try:
+            recorder = context.__enter__()
+        except MacOSError as exc:
+            raise annotated(exc, "No recording started") from exc
+        session.recordings[agent_id] = Recording(name, context, recorder)
+        return {"recording": name, "app": bundle}
+    raise MacOSError(f"Unknown route action: {action!r}", code=ErrorCode.BAD_REQUEST)
+
+
+def run(session: Session, request: dict[str, object]) -> dict[str, object]:
+    """Run one call; the reply's ``text`` is what the agent reads."""
+    verb = request["verb"]
+    tool = BY_VERB.get(verb)
+    if tool is None:
+        raise MacOSError(f"Unknown operation: {verb!r}", code=ErrorCode.BAD_REQUEST)
+    app = request.get("app")
+    if app is None and tool.app == "required":
+        raise MacOSError("An explicit target app is required", code=ErrorCode.BAD_REQUEST)
+    if isinstance(app, str) and app.isascii() and app.isdecimal():
+        app = int(app)
+    values = arguments(request.get("args") or {}, tool.arguments)
+    agent_id = request["agent_id"]
+    mac = session.macs.get(agent_id)
+    if mac is None:
+        mac = session.macs[agent_id] = MacOS(agent_id=agent_id)
+    if verb == "route":
+        return shown_route(route(session, mac, agent_id, app, values))
+    sends = tool.acts or verb in ("steps", "script", "shortcut")
+    if sends and agent_id in session.watches:
+        raise MacOSError(
+            f"The person is doing {session.watches[agent_id].name} by hand in this app; "
+            "mac_route stop ends the watch first",
+            code=ErrorCode.BAD_REQUEST,
+        )
+    if sends and agent_id in session.recordings:
+        if not tool.acts:
+            raise MacOSError(
+                f"A recording takes one action per call; close the recording before {verb}",
+                code=ErrorCode.BAD_REQUEST,
+            )
+        reply = record(session, mac, agent_id, app, verb, values, request.get("expect"))
+        return {**reply, "text": reply["summary"]}
+    if tool.acts or verb == "wait":
+        after = request.get("after") or "changes"
+        return observed(
+            mac, app, values.get("window_id"), after,
+            lambda states: act(mac, app, verb, values, request.get("expect"), states),
+        )
+    return READS[verb](session, mac, app, values)
+
+
+def act(
+    mac: MacOS, app: str | int, verb: str, values: dict[str, object], expect: object, states: dict,
+) -> dict[str, object]:
+    """Send one input, or wait, through `mac.do` where it has the verb."""
+    if verb == "wait":
+        condition = values.pop("for", None)
+        if condition is None:
+            changed = mac.wait_change(app, **values)
+            return {"summary": f"changed after {changed['elapsed_ms'] / 1000:.2f}s", "wait": changed}
+        receipt = mac.do.expect(replace(postcondition({**condition}, values.get("timeout")), app=app))
+        return {"receipt": receipt.to_json(), "summary": str(receipt)}
+    targeted(mac, app, verb, values, states)
+    do = getattr(mac.do, VERBS.get(verb, verb), None)
+    if verb == "set":
+        do = {bool: mac.do.toggle, str: mac.do.fill}.get(type(values["value"]), mac.do.set)
+        element = values.pop("element", None)
+        if element is not None:
+            values.update(named(mac, app, element))
+        value = values.pop("value")
+        if expect is not None:
+            values["postcondition"] = postcondition(expect)
+        return received(do(value, app=app, **values), checked=expect is not None)
+    if do is None:
+        # A raw verb has no receipt; an expectation is then checked on its own.
+        result = getattr(mac, verb)(app=app, **values)
+        checked = f"; {mac.do.expect(replace(postcondition(expect), app=app))}" if expect is not None else ""
+        return {"result": plain(result), "summary": f"{verb} sent{checked}"}
+    if expect is not None:
+        values["postcondition"] = postcondition(expect)
+    return received(do(app=app, **values), checked=expect is not None)
+
+
+def received(receipt: Receipt, *, checked: bool) -> dict[str, object]:
+    """A finished input's reply. Unchecked, its receipt knows only that it
+    was sent; what it did follows from the look after it."""
+    summary = str(receipt) if checked else f"{receipt.op} sent in {receipt.duration_s:.2f}s"
+    return {"receipt": receipt.to_json(), "summary": summary}
+
+
+VERBS = {"menu": "menu_search"}
+
+
+def observed(
+    mac: MacOS, app: str | int, window_id: int | None, after: str,
+    call: Callable[[dict], dict[str, object]],
+) -> dict[str, object]:
+    """Run ``call`` and add what changed in the app to its reply, or to the
+    error it raises: a failed input may still have moved something."""
+    if after == "none":
+        reply = call({})
+        return {**reply, "text": reply["summary"]}
+    states: dict = {}
+    before = look(mac, app, window_id)
+    if isinstance(before, AppState):
+        states[window_id] = before
+    with AppChanges(_QUIET) as changes:
+        with contextlib.suppress(MacOSError):
+            changes.follow(int(mac.status(app)["app"]["pid"]))
+        try:
+            reply = call(states)
+        except MacOSError as exc:
+            settle(changes)
+            exc.changes = report(mac, app, window_id, before, pixels=False)[0]
+            raise
+        settle(changes)
+    text, picture = ("", see(mac, app)) if after == "see" else report(mac, app, window_id, before)
+    return {
+        **reply, **({"image": picture} if picture else {}),
+        "text": "\n".join(part for part in (reply["summary"], text) if part),
+    }
+
+
+def look(mac: MacOS, app: str | int, window_id: int | None) -> AppState | MacOSError:
+    try:
+        return mac.state(app, window_id=window_id)
+    except MacOSError as exc:
+        return exc
+
+
+def settle(changes: AppChanges) -> None:
+    """Rest until the app stops reporting changes."""
+    end = time.monotonic() + _BUSY
+    if changes.rest(_FIRST_CHANGE, at_least=0):
+        while time.monotonic() < end and changes.rest(_QUIET, at_least=0):
+            pass
+
+
+def report(
+    mac: MacOS, app: str | int, window_id: int | None, before: AppState | MacOSError, *, pixels: bool = True,
+) -> tuple[str, str | None]:
+    """What changed in the app since ``before``, as this agent's newest look
+    at it, and a picture when only the pixels say so. ``pixels`` is False
+    after a call that failed: no input of its own marks where to measure from."""
+    after = look(mac, app, window_id)
+    if window_id is not None and isinstance(after, MacOSError):
+        after = look(mac, app, None)
+    if isinstance(after, AppState) and after.window_id is not None and looked(mac, app, after.window_id):
+        text = after.text
+        same = isinstance(before, AppState) and dict(before.lines) == dict(after.lines)
+    else:
+        text = change_text(before, after, "this action")
+        same = text.startswith("No change")
+        glance(mac, app, after, text)
+    if not same:
+        return text, None
+    picture = None
+    showing = after.window_id if isinstance(after, AppState) else None
+    with contextlib.suppress(MacOSError):
+        if pixels and mac.wait_change(app, window_id=showing, timeout=_FIRST_CHANGE, settle=_QUIET)["changed"]:
+            picture = see(mac, app)
+            text = "No control changed, but the picture did; it is attached."
+    return "\n".join([text, *prompts()]), picture
+
+
+def looked(mac: MacOS, app: str | int, window_id: int) -> bool:
+    """Whether this agent has read the whole of a window before."""
+    place = mac._memory_place(int(mac.status(app)["app"]["pid"]))
+    with Memory.locked(*place) as memory:
+        return memory.window(str(window_id)).look is not None
+
+
+def glance(mac: MacOS, app: str | int, state: AppState | MacOSError, text: str) -> None:
+    """Count the controls ``text`` lists as seen, so their ids can be used."""
+    if not isinstance(state, AppState) or state.window_id is None:
+        return
+    lines = {int(number): line for line, number in _SHOWN.findall(text)}
+    if lines:
+        with Memory.locked(*mac._memory_place(int(mac.status(app)["app"]["pid"]))) as memory:
+            memory.glance(str(state.window_id), lines)
+
+
+def see(mac: MacOS, app: str | int) -> str:
+    return mac.see(app)["path"]
+
+
+def prompts() -> list[str]:
+    """The system prompts open now, which often explain why nothing moved;
+    agent-screen keeps the list."""
+    try:
+        found = json.loads(Path("~/.agent-display/popups.json").expanduser().read_text())
+    except (OSError, ValueError):
+        return []
+    return [
+        f"A system prompt is open: {each.get('owner')} {json.dumps(each.get('title') or 'untitled')} "
+        f"(window_id {each.get('window_id')}); mac_see window_id shows it."
+        for each in found if isinstance(each, dict)
+    ]
+
+
+def named(mac: MacOS, app: str | int, element: dict[str, object]) -> dict[str, object]:
+    """Selectors that name ``element`` alone, for a verb that takes no element."""
+    role = element.get("role")
+    for name in NAMES:
+        label = element.get(name)
+        if isinstance(role, str) and isinstance(label, str) and label:
+            found = mac.ax.query(app=app, role=role, limit=2, **{name: label})
+            if len(found) == 1 and found.complete:
+                return {"role": role, name: label}
+    raise MacOSError(
+        "No title, description or identifier names this control alone; click it, then mac_type",
+        code=ErrorCode.ELEMENT_UNKNOWN,
+    )
+
+
+def read_window(session: Session, mac: MacOS, app: str | int | None, values: dict[str, object]) -> dict[str, object]:
+    crop = values.get("crop")
+    if crop is not None:
+        values["crop"] = tuple(crop[name] for name in ("x", "y", "width", "height"))
+    seen = mac.see(app, **values)
+    about = {key: seen[key] for key in ("path", "window_id", "title", "width", "height", "on_screen", "warning", "note", "changed") if key in seen}
+    return {"see": seen, "image": seen["path"], "text": f"Pass this path as screenshot for x/y clicks.\n{json.dumps(about, ensure_ascii=False)}"}
+
+
+def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    if app not in session.scriptable:
+        session.scriptable[app] = scriptable(mac.status(app)["app"]["path"])
+    try:
+        state = mac.state(app, **values)
+    except MacOSError as exc:
+        if not session.scriptable[app]:
+            raise
+        raise annotated(exc, SCRIPTABLE) from exc
+    text = f"{state.text}\n{SCRIPTABLE}." if session.scriptable[app] else state.text
+    return {"text": text, "complete": state.complete}
+
+
+def find(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    matches = mac.ax.query(app=app, **values)
+    return listed({"matches": list(matches), "complete": matches.complete, "visited": matches.visited})
+
+
+def listed(result: dict[str, object]) -> dict[str, object]:
+    return {**result, "text": json.dumps(plain(result), ensure_ascii=False)}
+
+
+def launch(session: Session, mac: MacOS, app: str, values: dict[str, object]) -> dict[str, object]:
+    started = mac.launch(app, **values)
+    windows = [
+        {key: window[key] for key in ("window_id", "title", "bounds") if key in window}
+        for window in started.get("windows") or ()
+    ]
+    return {"launch": plain(started), "text": json.dumps(
+        {"app": started["app"], "launched": started["launched"], "windows": windows}, ensure_ascii=False, default=str
+    )}
+
+
+def ask(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    handoff = mac.handoff(app=app, **values)
+    return {"handoff": handoff.to_json(), "prompt": handoff.to_prompt(), "text": handoff.to_prompt()}
+
+
+def script(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    output = mac.script(**values)
+    return {"output": output, "text": output or "The script printed nothing."}
+
+
+def shortcut(session: Session, mac: MacOS, app: str | int | None, values: dict[str, object]) -> dict[str, object]:
+    if "-" in (values.get("input") or ()):
+        raise MacOSError(
+            "input takes file paths; write the text to a file and pass its path", code=ErrorCode.BAD_REQUEST,
+        )
+    return listed({"data": plain(mac.data.run_shortcut(**values))})
+
+
+def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    result = steps(mac, app, values)
+    state = look(mac, app, None)
+    if isinstance(state, AppState) and state.window_id is not None and looked(mac, app, state.window_id):
+        # The changes it prints are the ones since that look, so this is the newest look now.
+        str(state)
+    else:
+        glance(mac, app, state, result["steps"]["changes"])
+    failed = result["steps"]["status"] != "done"
+    text = "\n".join([result["summary"], *(prompts() if failed else ())])
+    return {**result, "failed": failed, "text": text}
+
+
+READS = {
+    "see": read_window,
+    "state": read_controls,
+    "query": find,
+    "windows": lambda session, mac, app, values: listed({"windows": plain(mac.windows(app, **values))}),
+    "launch": launch,
+    "handoff": ask,
+    "script": script,
+    "sdef": lambda session, mac, app, values: listed(mac.sdef(app)),
+    "menus": lambda session, mac, app, values: listed({"matches": mac.menu_search(app=app, **values)}),
+    "steps": batch,
+    "data": lambda session, mac, app, values: listed(data(mac, values)),
+    "shortcut": shortcut,
+}
+
+
+def shown_route(reply: dict[str, object]) -> dict[str, object]:
+    """A route's reply with the words the agent reads."""
+    run = reply.get("run")
+    if run is not None:
+        failed = run["status"] not in ("done", "already")
+        text = reply.get("prompt") or "\n".join(
+            [f"Replay {run['status']}." + (" Read the app with mac_state before acting, and replay only from the route's start." if failed else ""),
+             *(reply.get("steps") or ()), *([json.dumps(run, ensure_ascii=False)] if failed else ())]
+        )
+        return {**reply, "failed": failed, "text": text}
+    watch = reply.get("watch")
+    if watch is not None:
+        return {**reply, "failed": watch.get("status") == "unsaved", "text": json.dumps(watch, ensure_ascii=False)}
+    if "watching" in reply:
+        return {**reply, "text": (
+            f"Watching {reply['watching']}: ask the person to do the task by hand at an easy pace and press "
+            "Control-Option-Command-Period when done; the route is saved then. mac_route stop gives the result; "
+            "calling it earlier ends the watch at once."
+        )}
+    if "recording" in reply:
+        return {**reply, "text": (
+            f"Recording {reply['recording']}: each action you now send to this app is saved as a step, "
+            "until mac_route save."
+        )}
+    return listed(reply)
+
+
+def interrupt(_signal: int, _frame: object) -> None:
+    # The service cancels with SIGTERM; an interrupt lets MacOS close its private
+    # helpers, which a second one must not cut short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def answer(session: Session, line: str) -> dict[str, object]:
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            reply: dict[str, object] = {"ok": True, "result": run(session, json.loads(line))}
+    except MacOSError as exc:
+        receipt = exc.receipt.to_json() if isinstance(exc, OperationError) else None
+        changes = getattr(exc, "changes", None)
+        reply = {
+            "ok": False, "error": exc.to_json(), "receipt": receipt,
+            "text": "\n".join(part for part in (str(exc), changes) if part),
+        }
+    except Exception as exc:  # noqa: BLE001 - the process outlives any one call's failure
+        message = f"{type(exc).__name__}: {exc}"
+        reply = {"ok": False, "error": {"code": "internal", "message": message}, "text": message}
+    if session.holding():
+        reply["hold"] = True
+    return reply
+
+
+def main() -> int:
+    """Say ``ready``, then answer one request a line until stdin closes."""
+    signal.signal(signal.SIGTERM, interrupt)
+    session = Session()
+    try:
+        print(json.dumps({"ready": True}), flush=True)
+        for line in sys.stdin:
+            print(json.dumps(answer(session, line), separators=(",", ":"), default=str), flush=True)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        for mac in session.macs.values():
+            mac.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
