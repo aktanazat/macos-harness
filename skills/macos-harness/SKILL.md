@@ -5,15 +5,9 @@ description: "Drive native/Electron macOS apps, dialogs, menus, file prompts, cr
 
 # macOS Harness
 
-In OMP use the `mac_*` tools; otherwise Python. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
+Use the typed tools first: `mac_*` in OMP and any MCP client, `macos-harness call TOOL APP '{"text":"Save"}'` in another shell. One shared service runs them warm, and every action's reply says what changed (with a picture when only pixels did), so do not look again after it unless that does not answer you. `after:"see"` returns a picture, `expect` checks the result, `mac_wait` replaces any sleep, `mac_steps` sends what you already know in one call. Python is for what they lack. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
 
-One synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE` one line; `run flow.py` a file; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
-
-Start a spare once per bash shell (zsh: `spare`):
-
-```bash
-coproc SPARE { macos-harness spare; }; export MACOS_HARNESS_SPARE="${SPARE[0]},${SPARE[1]}"
-```
+In Python, one synchronous call per decision. Preloaded: `mac`, `Path`, `subprocess`, `present`, `gone`. `-c CODE` one line; `run flow.py` a file; `--agent-id NAME` for pointer and state diffs. After compaction: `macos-harness skill signatures`.
 
 ```bash
 macos-harness <<'PY'

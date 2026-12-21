@@ -165,6 +165,16 @@ def shown(reply: dict[str, object]) -> tuple[str, str | None]:
     return str(result["text"]), result.get("image")
 
 
+def status() -> dict[str, object]:
+    """The shared service as it runs now, for ``doctor``."""
+    connection = connect()
+    if connection is None:
+        return {"status": "not running" if _agent_plist().exists() else "not installed"}
+    with connection:
+        answer = connection.ask({"op": "status"})[0]
+    return {"status": "active", "pid": answer["pid"], "workers": len(answer["workers"])}
+
+
 def capture(request: dict[str, object]) -> tuple[dict[str, object], bytes] | None:
     """A picture the service renders, as its reply and raw BGRA rows, or None
     when there is no service to ask. A refusal raises as a local capture would."""

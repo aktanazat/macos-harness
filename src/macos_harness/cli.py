@@ -619,13 +619,16 @@ def main(argv: list[str] | None = None) -> int:
             result = _call_tool(args)
             return result
         if args.command == "doctor":
+            from .client import status as service_status
             from .macos import MacOS
             from .spare import status as spare_status
 
             with MacOS(agent_id=args.agent_id) as mac:
                 if args.request:
                     mac.request_permissions()
-                print(json.dumps({**mac.doctor(), "spare": spare_status()}, indent=2))
+                print(json.dumps({
+                    **mac.doctor(), "service": service_status(), "spare": spare_status(),
+                }, indent=2))
             result = 0
             return result
         if args.command == "apps":

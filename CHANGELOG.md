@@ -7,6 +7,15 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- One shared service for every agent on the Mac: `macos-harness serve`, which
+  `agent-screen serve` runs under launchd on the permissions it already holds.
+  It keeps a warm process per agent and app, takes every screenshot, so a
+  second agent's no longer take four times as long, and answers `mac_*` calls
+  from omp, from any MCP client (`macos-harness mcp`) and from a shell
+  (`macos-harness call`). `macos-harness tools` lists them.
+- The reply to every typed action says what changed in the app, with a picture
+  when only the picture changed.
+
 - `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
   `type`, `key`, `fill`, `paste` and `set` reach a password manager or a
   focused password field for N minutes. `secure_input_elsewhere` still
@@ -530,6 +539,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `macos-harness state` prints a window as compact text, a line per control;
+  `macos-harness tree` prints the whole accessibility tree as JSON, as `state`
+  did.
 - `vm stop` cuts a running guest's power only once the guest says its
   disk is flushed, however long that takes, reporting every 10 s; it gave
   up waiting after 30 s and cut the power anyway, also when the flush
