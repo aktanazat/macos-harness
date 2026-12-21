@@ -243,6 +243,9 @@ def _shortcut(held: list[str] | tuple[str, ...], key: str) -> tuple[frozenset[st
     return frozenset(held), key
 
 
+_DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
+
+
 class _Watcher:
     """The tap, the observer and what they saw, all on one thread of their
     own, with a second that samples secure keyboard entry; the caller reads
@@ -926,14 +929,27 @@ class _Watcher:
             within = self._scope(tree, scope)
             if within is not None:
                 kind = [index for index in tree.inside(scope) if tree.nodes[index].get("role") == role]
-                for locator in (*(_Locator(role, label.field, label.value, label.loose, within)
-                                  for label in labels),
-                                _Locator(role, within=within, position=(kind.index(at), len(kind)))):
+                found = [_Locator(role, label.field, label.value, label.loose, within) for label in labels]
+                if not self._in_data(tree, at, scope):
+                    found.append(_Locator(role, within=within, position=(kind.index(at), len(kind))))
+                for locator in found:
                     if [index for index in tree.find(locator, self._role_of) if tree.shown(index)] == [at]:
                         return locator
                 return None
             scope = tree.parents[scope]
         return None
+
+    @staticmethod
+    def _in_data(tree: _Tree, at: int, scope: int) -> bool:
+        """Whether node ``at`` is, or sits in, a row or cell inside ``scope``:
+        the same place holds another message or file once the data changes,
+        so a place there never names a control."""
+        index: int | None = at
+        while index is not None and index != scope:
+            if tree.nodes[index].get("role") in _DATA_ROLES:
+                return True
+            index = tree.parents[index]
+        return False
 
     def _scope(self, tree: _Tree, index: int) -> _Locator | None:
         """A label that finds node ``index`` and no other in ``tree``."""

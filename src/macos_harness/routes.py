@@ -668,9 +668,13 @@ class _Tree:
 
     def find(self, target: _Locator, role_of: Callable[[str], str | None]) -> list[int]:
         """Every node ``target`` names: inside any node its ``within``
-        names, of its role, and with its label or at its position."""
+        names, of its role, and with its label or at its position. A
+        position counts inside one control, so two that ``within`` names
+        leave it naming nothing."""
         scopes = ([range(len(self.nodes))] if target.within is None
                   else [self.inside(index) for index in self.find(target.within, role_of)])
+        if target.position is not None and len(scopes) != 1:
+            return []
         role = role_of(target.role)
         found: set[int] = set()
         for scope in scopes:

@@ -575,7 +575,10 @@ def test_a_control_without_a_unique_label_is_found_inside_the_nearest_labeled_on
     other = _El("AXButton", device, AXTitle="Delete", AXFrame=(10, 110, 80, 20))
     toolbar = _El("AXGroup", window, AXDescription="Toolbar", AXFrame=(0, 200, 400, 40))
     icons = [_El("AXButton", toolbar, AXFrame=(10 + 30 * index, 210, 20, 20)) for index in range(3)]
-    order = [window, account, delete, device, other, toolbar, *icons]
+    table = _El("AXTable", window, AXTitle="Inbox", AXFrame=(0, 300, 400, 200))
+    rows = [_El("AXRow", table, AXFrame=(0, 300 + 30 * index, 400, 30)) for index in range(3)]
+    archive = _El("AXCheckBox", rows[1], AXFrame=(0, 330, 20, 20))
+    order = [window, account, delete, device, other, toolbar, *icons, table, *rows[:2], archive, rows[2]]
 
     def node(index: int, element: _El) -> dict[str, object]:
         x, y, width, height = element.attributes["AXFrame"]
@@ -602,3 +605,6 @@ def test_a_control_without_a_unique_label_is_found_inside_the_nearest_labeled_on
     assert watcher._locate(icons[1]) == _Locator("AXButton", within=_Locator("AXGroup", "description", "Toolbar"),
                                                  position=(1, 3))
     assert watcher._locate(icons[1], place=False) is None
+    # Another message sits in the second row tomorrow: its place names neither it nor what is in it.
+    assert watcher._locate(rows[1]) is None
+    assert watcher._locate(archive) is None

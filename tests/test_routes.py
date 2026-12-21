@@ -26,7 +26,7 @@ from macos_harness import (
 from macos_harness.controls import Accessibility
 from macos_harness.macos import _AX_SEARCH_ROLES, MacOS, _AppIdentity
 from macos_harness.ops import Operations
-from macos_harness.routes import Routes
+from macos_harness.routes import Routes, _Locator, _Tree
 
 _APP = "com.example.demo"
 
@@ -673,6 +673,9 @@ class _Desk(FakeHost):
         frame = self.aimed.frame
         return frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2
 
+    def _own_window(self, element: object) -> None:
+        return None
+
     def _require_uncovered(self, element: object, pid: int, point: object, window_id: int) -> None:
         return None
 
@@ -1140,3 +1143,16 @@ def test_set_toggle_and_fill_act_on_the_one_control_inside_a_named_one(desk: Cal
     assert (result.status, result.error) == ("done", None)
     assert (billing.attributes["AXValue"], shipping.attributes["AXValue"], gift.attributes["AXValue"]) == (
         "", "Grace", True)
+
+
+def test_a_place_inside_a_group_names_nothing_once_a_second_group_has_that_label() -> None:
+    def group(buttons: int) -> list[dict[str, object]]:
+        return [{"depth": 1, "role": "AXGroup", "title": "Account"}, *({"depth": 2, "role": "AXButton"},) * buttons]
+
+    place = _Locator("AXButton", within=_Locator("AXGroup", "title", "Account"), position=(0, 2))
+    window = {"depth": 0, "role": "AXWindow", "title": "Settings"}
+    one = _Tree([window, *group(2)], True)
+    two = _Tree([window, *group(3), *group(2)], True)
+
+    assert one.find(place, lambda role: role) == [2]
+    assert two.find(place, lambda role: role) == []
