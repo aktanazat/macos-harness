@@ -17,6 +17,11 @@ for source in src/macos_harness/*.py; do
   cmp "$source" "$INSTALLED/$(basename "$source")"
 done
 
+# Agents read the skill text through this link: the installed copy always
+# describes the installed code, whatever a shared checkout is at.
+mkdir -p "$HOME/.agents/skills"
+ln -sfn "$INSTALLED/skill" "$HOME/.agents/skills/macos-harness"
+
 native/agent-screen/install.sh
 for job in dev.aktan.mac-service dev.aktan.agent-screen; do
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$job.plist" 2>/dev/null || true
