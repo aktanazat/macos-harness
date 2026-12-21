@@ -5328,3 +5328,39 @@ def test_state_lists_every_control_by_default(monkeypatch, tmp_path, depth, rows
 
     assert "Tree incomplete" not in text
     assert text.count('"Track ') == rows
+
+
+@pytest.mark.parametrize(("returncode", "outcome"), [(0, "succeeded"), (1, "failed")])
+def test_a_script_run_reaches_the_trail_as_its_app_never_its_source(
+    monkeypatch, returncode, outcome
+) -> None:
+    """Agents driving an app by AppleScript left no line in the companion's
+    trail; the line names the app and the outcome, never the source or
+    what the script printed."""
+    import socket
+    import tempfile
+    from contextlib import nullcontext
+
+    import macos_harness.activity as activity_module
+
+    monkeypatch.setattr(
+        macos_module.subprocess,
+        "run",
+        lambda command, **options: subprocess.CompletedProcess(
+            command, returncode, stdout="secret-output\n", stderr="secret-error"
+        ),
+    )
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = os.path.join(directory, "activity.sock")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        listener.bind(path)
+        listener.settimeout(2)
+        monkeypatch.setattr(activity_module, "socket_path", lambda: path)
+
+        with pytest.raises(MacOSError) if returncode else nullcontext():
+            MacOS().script('tell application "Notes" to make new note with body "hunter2"')
+
+        sent = json.loads(listener.recv(4096))
+        listener.close()
+    assert (sent["op"], sent["app"], sent["outcome"]) == ("script", "Notes", outcome)
+    assert not [s for s in ("hunter2", "secret-output", "secret-error") if s in json.dumps(sent)]

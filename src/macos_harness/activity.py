@@ -89,6 +89,20 @@ def receipt(agent: str | None, finished: Receipt) -> None:
     })
 
 
+def script(agent: str | None, app: str | None, *, failed: bool) -> None:
+    """A script ran, addressed to ``app`` when its source names one. Only
+    the app's name and whether it failed go out; the source and what the
+    script printed never do."""
+    _send({
+        "kind": "action",
+        "agent": agent,
+        "op": "script",
+        "source": "raw",
+        "app": app[:_LABEL_LIMIT] if app else None,
+        "outcome": "failed" if failed else "succeeded",
+    })
+
+
 def shortcut_name(key: str | None) -> str | None:
     """``key`` when it is a shortcut (``cmd+k``) or a named key (``return``),
     else None: a lone character could spell out what was typed."""

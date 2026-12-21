@@ -8881,6 +8881,8 @@ class MacOS:
         app's dialog or a permission prompt."""
         self._script_through_door(source, timeout=timeout)
         self._pictures_acted()
+        target = _SCRIPT_APPS.search(source)
+        app = (target[1] or target[2]) if target else None
         try:
             result = subprocess.run(
                 ["/usr/bin/osascript", "-l", language, "-"],
@@ -8891,8 +8893,8 @@ class MacOS:
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            target = _SCRIPT_APPS.search(source)
-            addressed = f"{target[1] or target[2]} " if target else "the app it addresses "
+            activity.script(self._overlay.agent_id, app, failed=True)
+            addressed = f"{app} " if app else "the app it addresses "
             raise MacOSError(
                 f"The script did not finish within {timeout:g}s and was stopped. "
                 f"{addressed}may be showing a dialog, or macOS may be asking "
@@ -8901,6 +8903,7 @@ class MacOS:
                 code=ErrorCode.TIMEOUT,
                 details={"timeout": timeout, "language": language},
             ) from None
+        activity.script(self._overlay.agent_id, app, failed=result.returncode != 0)
         if result.returncode != 0:
             raise MacOSError(
                 (result.stderr or result.stdout).strip(),
