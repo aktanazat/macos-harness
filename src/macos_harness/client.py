@@ -135,13 +135,14 @@ def reach() -> Connection:
 
 def call(
     verb: str, app: str | None, agent_id: str, args: dict[str, object],
-    opened: Callable[[Connection], None] = lambda connection: None,
+    opened: Callable[[Connection], None] = lambda connection: None, host: int | None = None,
 ) -> dict[str, object]:
-    """Run one tool and return its reply; `worker.answer` shapes it.
+    """Run one tool and return its reply; `worker.answer` shapes it. ``host``
+    is the process that lives as long as the agent does, this one unless given.
     ``opened`` is handed the connection, whose `interrupt` cancels the call."""
     args = dict(args)
     message = {
-        "op": "tool", "verb": verb, "app": app, "agent_id": agent_id,
+        "op": "tool", "verb": verb, "app": app, "agent_id": agent_id, "host": host or os.getpid(),
         "expect": args.pop("expect", None), "after": args.pop("after", None), "args": args,
     }
     while True:
@@ -178,7 +179,12 @@ def status() -> dict[str, object]:
         return {"status": "not running" if _agent_plist().exists() else "not installed"}
     with connection:
         answer = connection.ask({"op": "status"})[0]
-    return {"status": "active", "pid": answer["pid"], "workers": len(answer["workers"])}
+    if answer.get("ok") is not True:
+        return {"status": "restarting"}
+    return {
+        "status": "active", "pid": answer["pid"], "workers": len(answer["workers"]),
+        "new_code_waits_on": answer["new_code_waits_on"],
+    }
 
 
 def capture(request: dict[str, object]) -> tuple[dict[str, object], bytes] | None:

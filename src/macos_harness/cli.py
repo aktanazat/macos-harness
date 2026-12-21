@@ -303,7 +303,7 @@ def _call_tool(args: argparse.Namespace) -> int:
     if not isinstance(arguments, dict):
         raise MacOSError("args must be a JSON object", code=ErrorCode.BAD_REQUEST)
     agent = args.agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID") or f"shell:{os.getppid()}"
-    reply = client.call(args.tool.removeprefix("mac_"), args.app, agent, arguments)
+    reply = client.call(args.tool.removeprefix("mac_"), args.app, agent, arguments, host=os.getppid())
     shown, picture = client.shown(reply)
     print(shown if picture is None or picture in shown else f"{shown}\nPicture: {picture}")
     return 1 if client.failed(reply) else 0

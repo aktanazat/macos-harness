@@ -54,6 +54,14 @@ def _stamp() -> tuple[tuple[str, int, int], ...]:
     )
 
 
+def _runs(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except (OSError, OverflowError):
+        return False
+    return pid > 0
+
+
 def _error(message: str, code: str) -> dict[str, object]:
     return {"ok": False, "error": {"code": code, "message": message}, "receipt": None, "text": message}
 
@@ -107,6 +115,13 @@ class Lane:
     worker: Worker | None = None
     waiting: int = 0
     used: float = field(default_factory=time.monotonic)
+    # The process whose agent calls here.
+    host: int = 0
+
+    def holding(self) -> bool:
+        """Whether a route recording or watch lives in the worker and its
+        agent is still there to finish it."""
+        return self.worker is not None and self.worker.held and _runs(self.host)
 
 
 class Service:
@@ -149,6 +164,7 @@ class Service:
         key = (str(request.get("agent_id")), str(request.get("app") or "").casefold())
         lane = self.lanes.setdefault(key, Lane())
         lane.waiting += 1
+        lane.host = int(request.get("host") or 0)
         try:
             async with lane.turn:
                 if lane.worker is None or lane.worker.process.returncode is not None:
@@ -178,12 +194,13 @@ class Service:
             await asyncio.sleep(_IDLE_SECONDS / 10)
             old = time.monotonic() - _IDLE_SECONDS
             for key, lane in list(self.lanes.items()):
-                if lane.waiting or lane.used > old or (lane.worker is not None and lane.worker.held):
+                if lane.waiting or lane.used > old or lane.holding():
                     continue
                 del self.lanes[key]
                 if lane.worker is not None:
                     await lane.worker.end()
             self.catalogs.clear()
+            self.renew()
             self.pictures = {key: held for key, held in self.pictures.items() if held[2] > old}
 
     # --- pictures -------------------------------------------------------
@@ -219,6 +236,7 @@ class Service:
             case "status":
                 return {
                     "ok": True, "pid": os.getpid(), "calls": len(self.calls),
+                    "new_code_waits_on": self.holders() if self.loaded != _stamp() else [],
                     "workers": [
                         {"agent": agent, "app": app, "pid": lane.worker.process.pid}
                         for (agent, app), lane in self.lanes.items() if lane.worker is not None
@@ -281,9 +299,11 @@ class Service:
         """Stop between calls once the harness's code changed on disk; launchd
         starts the new code. While any call runs, or a route is being recorded or
         watched, which lives in its worker, the loaded code goes on serving."""
-        held = any(lane.worker is not None and lane.worker.held for lane in self.lanes.values())
-        if not self.calls and not held and self.loaded != _stamp():
+        if not self.calls and not self.holders() and self.loaded != _stamp():
             self.over.set()
+
+    def holders(self) -> list[str]:
+        return [f"{agent} in {app}" for (agent, app), lane in self.lanes.items() if lane.holding()]
 
     async def run(self) -> int:
         path = socket_path()
