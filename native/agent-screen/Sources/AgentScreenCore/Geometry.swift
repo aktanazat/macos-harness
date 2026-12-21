@@ -44,6 +44,15 @@ public enum Geometry {
                   width: size.width, height: size.height)
   }
 
+  /// The rect an image of `content` size takes when scaled to cover `bounds`, centred; the
+  /// overflow is clipped.
+  public static func aspectFill(_ content: CGSize, in bounds: CGRect) -> CGRect {
+    guard content.width > 0, content.height > 0 else { return bounds }
+    let scale = max(bounds.width / content.width, bounds.height / content.height)
+    let size = CGSize(width: content.width * scale, height: content.height * scale)
+    return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
+  }
+
   /// The size, in pixels, to capture a display of `display` pixels at for a picture of `view`
   /// pixels: the display's shape, as large as the picture shows it, never larger than the display.
   public static func captureSize(display: CGSize, view: CGSize) -> CGSize {

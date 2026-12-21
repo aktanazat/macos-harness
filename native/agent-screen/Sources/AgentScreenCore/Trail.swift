@@ -87,8 +87,9 @@ public struct Trail: Sendable {
 
   public init() {}
 
-  /// Adds `entry`. A `mac.do` receipt names the control it acted on and replaces the plain
-  /// clicks and keys the same process sent while it ran, which say less.
+  /// Adds `entry` in time order: browser agents' calls are read a few seconds after they
+  /// happen, after Mac actions that came later. A `mac.do` receipt names the control it acted
+  /// on and replaces the plain clicks and keys the same process sent while it ran, which say less.
   public mutating func add(_ entry: TrailEntry, receiptDuration: TimeInterval = 0) {
     if entry.fromReceipt {
       let start = entry.time.addingTimeInterval(-receiptDuration - 0.05)
@@ -104,7 +105,7 @@ public struct Trail: Sendable {
                               count: top.count + 1)
       return
     }
-    entries.insert(entry, at: 0)
+    entries.insert(entry, at: entries.firstIndex { $0.time <= entry.time } ?? entries.endIndex)
     if entries.count > Self.capacity { entries.removeLast(entries.count - Self.capacity) }
   }
 }

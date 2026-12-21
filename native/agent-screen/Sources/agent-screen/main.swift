@@ -58,11 +58,13 @@ private func run() -> Never {
   Activity.onChange = { Menu.peek.activityChanged() }
   Grabs.onChange = { Menu.update() }
   Battery.onChange = { Menu.peek.paceChanged() }
+  Browsers.onChange = { Menu.peek.browsersChanged() }
   WindowGuard.start()
   Menu.install()
   AgentApps.start()
   Activity.start()
   Battery.start()
+  Browsers.start()
   log("agent-screen on")
   NSApplication.shared.run()
   exit(0)

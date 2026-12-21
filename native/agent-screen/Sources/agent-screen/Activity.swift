@@ -141,6 +141,12 @@ enum Activity {
     }
   }
 
+  /// A browser agent's call, read from its daemon (`Browsers`).
+  static func addBrowser(_ entry: TrailEntry) {
+    trail.add(entry)
+    onChange()
+  }
+
   /// Drops arrows that have been still past `pointerLinger`; true while one is still moving.
   static func prunePointers(at now: Date) -> Bool {
     pointers = pointers.filter { now.timeIntervalSince($0.value.lastEvent) < pointerLinger }

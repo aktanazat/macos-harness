@@ -11,6 +11,8 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   private let sendBack = NSButton(title: "Send Back", target: nil, action: nil)
   private let hint = NSTextField(labelWithString: "Click a window to bring it to your screen")
   private let stream = LiveStream()
+  private let browsers = BrowserColumn()
+  private let browserScroll = NSScrollView()
   private var names = WindowNames()
   private var arrowNames: Set<String> = []
   private var motionTimer: Timer?
@@ -26,12 +28,15 @@ final class PeekWindow: NSObject, NSWindowDelegate {
       CGRequestScreenCaptureAccess()
     }
     startCapture()
+    Browsers.peek(open: true)
     refreshTrail()
     refreshGrabs()
+    browsersChanged()
   }
 
   func windowWillClose(_ notification: Notification) {
     stream.stop()
+    Browsers.peek(open: false)
     motionTimer?.invalidate()
     motionTimer = nil
   }
@@ -89,6 +94,16 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     }
   }
 
+  /// Browser agents beside the Mac screen; the column goes when none is active.
+  func browsersChanged() {
+    guard isOpen else { return }
+    browsers.cards = Browsers.cards
+    let hide = Browsers.cards.isEmpty
+    guard browserScroll.isHidden != hide else { return }
+    browserScroll.isHidden = hide
+    (panel?.contentView as? NSSplitView)?.adjustSubviews()
+  }
+
   func refreshGrabs() {
     let n = Grabs.book.grabs.count
     sendBack.isHidden = n == 0
@@ -96,7 +111,7 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   }
 
   private func makePanel() -> NSPanel {
-    let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 980, height: 420),
+    let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 440),
                     styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
                     backing: .buffered, defer: false)
     p.title = "Agents' Screen"
@@ -148,17 +163,29 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     trailView.isVerticallyResizable = true
     trailView.textContainer?.widthTracksTextView = true
 
+    browserScroll.documentView = browsers
+    browserScroll.hasVerticalScroller = true
+    browserScroll.drawsBackground = false
+    browserScroll.isHidden = true
+    browsers.autoresizingMask = [.width]
+    browsers.onClick = { port in
+      if let page = Browsers.page(port) { NSWorkspace.shared.open(page) }
+    }
+
     let split = NSSplitView()
     split.isVertical = true
     split.dividerStyle = .thin
     split.addArrangedSubview(left)
+    split.addArrangedSubview(browserScroll)
     split.addArrangedSubview(scroll)
     split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
     split.setHoldingPriority(.defaultHigh, forSubviewAt: 1)
+    split.setHoldingPriority(.defaultHigh, forSubviewAt: 2)
     p.contentView = split
     split.setPosition(680, ofDividerAt: 0)
+    split.setPosition(920, ofDividerAt: 1)
     if let screen = NSScreen.main?.visibleFrame {
-      p.setFrameTopLeftPoint(NSPoint(x: screen.maxX - 1000, y: screen.maxY - 20))
+      p.setFrameTopLeftPoint(NSPoint(x: screen.maxX - 1220, y: screen.maxY - 20))
     }
     return p
   }
@@ -254,6 +281,91 @@ struct WindowNames {
 func agentColor(_ name: String) -> NSColor {
   let c = Labels.color(of: name)
   return NSColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: 1)
+}
+
+/// Each active browser agent: its page when the harness has a picture of it, its name, its
+/// last call and, when not simply working, its state. A click opens the harness's agents page.
+final class BrowserColumn: NSView {
+  var cards: [Browsers.Card] = [] {
+    didSet { resize() }
+  }
+  var onClick: (Int) -> Void = { _ in }
+  private var tops: [CGFloat] = []
+
+  override var isFlipped: Bool { true }
+
+  override func setFrameSize(_ size: NSSize) {
+    let widened = size.width != frame.width
+    super.setFrameSize(size)
+    if widened { resize() }
+  }
+
+  private var inner: CGFloat { max(bounds.width - 20, 40) }
+
+  private func height(_ card: Browsers.Card) -> CGFloat {
+    var h: CGFloat = 10 + 16
+    if card.picture != nil { h += inner * 10 / 16 + 6 }
+    if let last = card.last { h += text(last, .secondaryLabelColor).boundingRect(with: CGSize(width: inner, height: 60),
+                                                                                  options: .usesLineFragmentOrigin).height + 2 }
+    if card.status != "working" { h += 16 }
+    return h + 10
+  }
+
+  private func resize() {
+    tops = []
+    var y: CGFloat = 0
+    for card in cards {
+      tops.append(y)
+      y += height(card)
+    }
+    setFrameSize(NSSize(width: superview?.bounds.width ?? bounds.width, height: max(y, superview?.bounds.height ?? 0)))
+    needsDisplay = true
+  }
+
+  private func text(_ s: String, _ color: NSColor, bold: Bool = false) -> NSAttributedString {
+    NSAttributedString(string: s, attributes: [.font: bold ? NSFont.boldSystemFont(ofSize: 12) : NSFont.systemFont(ofSize: 11),
+                                               .foregroundColor: color])
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    for (card, top) in zip(cards, tops) {
+      var y = top + 10
+      if let picture = card.picture {
+        let rect = CGRect(x: 10, y: y, width: inner, height: inner * 10 / 16)
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).addClip()
+        picture.draw(in: Geometry.aspectFill(picture.size, in: rect), from: .zero, operation: .sourceOver, fraction: 1,
+                     respectFlipped: true, hints: nil)
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.separatorColor.setStroke()
+        NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4).stroke()
+        y += rect.height + 6
+      }
+      text(card.label, agentColor(card.agent), bold: true)
+        .draw(with: CGRect(x: 10, y: y, width: inner, height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      y += 16
+      if let last = card.last {
+        let s = text(last, .secondaryLabelColor)
+        let r = s.boundingRect(with: CGSize(width: inner, height: 60), options: .usesLineFragmentOrigin)
+        s.draw(with: CGRect(x: 10, y: y, width: inner, height: r.height), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        y += r.height + 2
+      }
+      if card.status != "working" {
+        text(card.status.prefix(1).uppercased() + card.status.dropFirst(), .systemOrange)
+          .draw(with: CGRect(x: 10, y: y, width: inner, height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      }
+      NSColor.separatorColor.setFill()
+      CGRect(x: 10, y: top + height(card) - 1, width: inner, height: 1).fill()
+    }
+  }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func mouseDown(with event: NSEvent) {
+    let y = convert(event.locationInWindow, from: nil).y
+    guard let i = tops.lastIndex(where: { $0 <= y }), i < cards.count else { return }
+    onClick(cards[i].port)
+  }
 }
 
 /// The live picture of the agents' screen, with labels and arrows drawn over it.

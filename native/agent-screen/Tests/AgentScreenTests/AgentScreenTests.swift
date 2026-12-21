@@ -252,6 +252,14 @@ final class TrailTests: XCTestCase {
     XCTAssertEqual(trail.entries.map(\.senderPid), [1, 2, 1, 1])
   }
 
+  /// A browser call read a few seconds late goes below the Mac actions that came after it.
+  func testALateOlderLineGoesBelowNewerOnes() {
+    var trail = Trail()
+    trail.add(entry("clicked in Notes", sender: 1, at: 10))
+    trail.add(entry("opened a page in the browser", sender: 2, at: 8, agent: "b"))
+    XCTAssertEqual(trail.entries.map(\.text), ["clicked in Notes", "opened a page in the browser"])
+  }
+
   func testRepeatsCountUpOneLine() {
     var trail = Trail()
     trail.add(entry("pressed a key in Notes", sender: 1, at: 0))
@@ -304,6 +312,58 @@ final class TrailTests: XCTestCase {
     XCTAssertEqual(e?.windowID, 7)
     XCTAssertEqual(e?.agent, "codex")
     XCTAssertNil(ActivityEvent.decode(Data(#"{"v":2,"kind":"action","pid":1,"t":0}"#.utf8)))
+  }
+}
+
+/// Browser agents, as the harness's daemons report them on /agents.json.
+final class BrowserAgentsTests: XCTestCase {
+  /// Trimmed from a WebKit daemon's answer on 2026-12-21: arguments and error text are there,
+  /// and must never reach the trail.
+  private let sample = Data(#"""
+  {"now":1797885492705,"agents":[
+    {"id":"a1","owner":61925,"process":"omp","rex":null,"status":"working","since":1,"active":2,"raised":0,
+     "last":{"t":1797884466950,"tool":"type","args":"tab=52847 text=<7 chars>","tab":52792,"outcome":"ok","ms":20}},
+    {"id":"a2","owner":62760,"process":"login","rex":"Sona tests","status":"paused","since":1,"active":2,"raised":0,
+     "last":{"t":1797883540157,"tool":"eval","args":"tab=411","tab":411,"code":"effect_unknown","error":"hunter2 rejected"}},
+    {"id":"a3","owner":63020,"process":"omp","rex":null,"status":"ended","since":1,"active":2,"raised":0,"last":null}],
+   "windows":null,"recentTabs":[],"keptTabs":[],
+   "liveTabs":[{"tab":52792,"title":"Apply to Substance","url":"https://substance.fund/apply","thumbSecret":"s3cr3t"}]}
+  """#.utf8)
+
+  func testReadsAgentsTheirLastCallAndPagesWithPictures() throws {
+    let overview = try XCTUnwrap(BrowserOverview.decode(sample))
+    XCTAssertEqual(overview.agents.filter(\.active).map(\.id), ["a1", "a2"])
+    XCTAssertEqual(overview.liveTab(overview.agents[0].last?.tab)?.thumbSecret, "s3cr3t")
+    XCTAssertNil(overview.liveTab(overview.agents[1].last?.tab))
+    XCTAssertEqual(overview.agents[1].last?.failed, true)
+  }
+
+  /// The trail line names the action and the page, never the call's text or error.
+  func testWordingNamesThePageNotWhatWasTyped() throws {
+    let overview = try XCTUnwrap(BrowserOverview.decode(sample))
+    let typed = try XCTUnwrap(overview.agents[0].last)
+    XCTAssertEqual(BrowserWording.phrase(tool: typed.tool, page: overview.liveTab(typed.tab)?.title, failed: typed.failed),
+                   "typed in “Apply to Substance”")
+    let failed = try XCTUnwrap(overview.agents[1].last)
+    XCTAssertEqual(BrowserWording.phrase(tool: failed.tool, page: nil, failed: failed.failed), "tried: ran a script in the browser")
+  }
+
+  /// At the companion's start, the agents' earlier calls are history; each later call is news once.
+  func testOnlyCallsSinceTheStartAreNewsAndEachOnce() throws {
+    let overview = try XCTUnwrap(BrowserOverview.decode(sample))
+    var feed = BrowserFeed(started: Date(timeIntervalSince1970: 1_797_884_000))
+    XCTAssertEqual(feed.news(overview).map(\.agent.id), ["a1"])
+    XCTAssertEqual(feed.news(overview).map(\.agent.id), [])
+  }
+
+  func testDaemonPortsComeFromTheirFiles() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    for name in ["spaces-37336.json", "spaces-37334.json", "history-37338.json", "spaces-x.json", "spaces-99999.json"] {
+      try Data().write(to: folder.appendingPathComponent(name))
+    }
+    XCTAssertEqual(BrowserDaemons.ports(in: folder), [37334, 37336])
   }
 }
 

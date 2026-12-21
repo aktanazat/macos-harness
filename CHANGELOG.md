@@ -79,6 +79,12 @@ follows [Semantic Versioning](https://semver.org/).
   panel is closed or covered, and says so and starts over when the stream
   stops answering.
 
+- The agent screen's peek shows the browser harness's active agents beside
+  the Mac screen: each agent's page when its daemon has a picture of it, its
+  last call and its state; a click opens the harness's agents page. Their
+  actions join the trail, never what they typed. With no browser daemon
+  running the column is gone and the Mac view is unchanged.
+
 - The agent screen's trail now shows menu choices (`mac_menu`), scripts
   (`mac.script`, `mac.do.run`: the app and whether it failed, never the
   script), and apps agent-display opened or moved, and leaves out dry runs.
