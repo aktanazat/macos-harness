@@ -436,6 +436,13 @@ follows [Semantic Versioning](https://semver.org/).
   pressed (reason `no_match`).
 - `mac.route.list` lists a route file that does not load by its name and
   error instead of failing for every route of the app.
+- `macos-harness skill vm` lists every command `--vm` takes, says to
+  snapshot `clean` after the first start and `reset --to clean`, which
+  keeps the VM's address, rather than a bare reset, that `--source` sends
+  the checkout only when the guest lacks that version, and that a Mac runs
+  at most two macOS guests at once, a third failing with `VZErrorDomain`
+  code 6.
+
 - `macos-harness --vm NAME see APP --path FILE` saves the picture, with
   its capture record beside it, at FILE on this Mac, and prints that path.
   It saved it at FILE inside the guest, where it never came back. A guest
