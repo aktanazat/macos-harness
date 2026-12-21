@@ -10,9 +10,9 @@ import tempfile
 import threading
 import uuid
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol
@@ -20,11 +20,20 @@ from typing import TYPE_CHECKING, ClassVar, Literal, Protocol
 from ._paths import config_dir
 from .errors import ErrorCode, MacOSError
 from .handoff import HandoffReason, HumanHandoff
+from .macos import (
+    _AX_SEARCH_ROLES,
+    _SECURE_SUBROLE,
+    _WINDOW_BUTTONS,
+    _OwnedMatch,
+    _role_filter,
+)
 from .ops import (
+    _CONDITION_SECONDS,
     Operations,
     _Deadline,
     _has_control_character,
     _menu_steps,
+    _ReceiptBuilder,
     _validate_fill_value,
     _validate_type_text,
 )
@@ -32,6 +41,7 @@ from .receipts import (
     Acted,
     Equals,
     ErrorPayload,
+    Executor,
     Gone,
     JSONValue,
     Observation,
@@ -40,6 +50,7 @@ from .receipts import (
     Postcondition,
     Present,
     Receipt,
+    canonicalize,
 )
 
 if TYPE_CHECKING:
@@ -86,6 +97,12 @@ def _number(value: object, field: str) -> float:
     return value
 
 
+def _count(value: object, field: str) -> int:
+    if type(value) is not int or value < 0:
+        raise _invalid(field, "requires a whole number, 0 or more")
+    return value
+
+
 def _keys(value: object, keys: set[str], field: str) -> dict[str, JSONValue]:
     if not isinstance(value, dict) or value.keys() != keys:
         raise _invalid(field, "has missing or unsupported fields")
@@ -99,110 +116,268 @@ def _names(name: str, app: str) -> None:
         raise _invalid("app", "requires an exact bundle identifier")
 
 
+# What changes in a label from one run to the next while it still names the
+# same control: numbers with their separators ("3", "10:42", "12/21/26"),
+# month and weekday names, AM/PM and the days named relative to today. A
+# run of them, as "Dec 21, 2026, 10:42 AM", reads as one.
+_VARYING = re.compile(
+    r"\d+(?:[.,:/-]\d+)*|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?"
+    r"|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?"
+    r"|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:r(?:s(?:day)?)?)?|fri(?:day)?|sat(?:urday)?"
+    r"|sun(?:day)?|today|yesterday|tomorrow|am|pm)\b\.?",
+    re.IGNORECASE,
+)
+_VARYING_RUN = re.compile(r"#(?:[\s,]*#)+")
+
+
+def _loosened(label: str) -> str:
+    """``label`` with what may change between runs, numbers and dates, read
+    as ``#``: "Inbox (3)" and "Inbox (12)" both read "Inbox (#)"."""
+    return _VARYING_RUN.sub("#", _VARYING.sub("#", label))
+
+
+_Field = Literal["title", "identifier", "description"]
+_FIELDS: tuple[_Field, ...] = ("title", "identifier", "description")
+
+
 @dataclass(frozen=True, slots=True)
 class _Locator:
+    """How a route finds one control: its role and a label, exactly or with
+    its numbers and dates free to change (``loose``), or instead of a label
+    its ``position``, the index among the controls of its role inside
+    ``within`` and how many there were. ``within`` is a control the target
+    lies inside, found the same way. Every way finds exactly one control or
+    none: a route never acts on one of several."""
+
     role: str
-    field: Literal["title", "identifier", "description"]
-    value: str
+    field: _Field | None = None
+    value: str | None = None
+    loose: bool = False
+    within: _Locator | None = None
+    position: tuple[int, int] | None = None
+
+    @property
+    def exact(self) -> bool:
+        """Whether the operations' own exact search finds it, as every
+        route target did before flexible matching."""
+        return not self.loose and self.within is None and self.position is None
 
     def query(self) -> dict[str, str]:
+        """The operations' selector for an `exact` locator."""
+        if not self.exact or self.field is None or self.value is None:
+            raise _invalid("target", "only an exact label is one search")
         return {"role": self.role, self.field: self.value}
 
     def to_json(self) -> dict[str, JSONValue]:
-        return {"role": self.role, "field": self.field, "value": self.value}
+        data: dict[str, JSONValue] = {"role": self.role}
+        if self.field is not None:
+            data.update(field=self.field, value=self.value)
+        if self.loose:
+            data["loose"] = True
+        if self.within is not None:
+            data["within"] = self.within.to_json()
+        if self.position is not None:
+            data["position"] = {"index": self.position[0], "of": self.position[1]}
+        return data
+
+    def labels(self, node: Mapping[str, JSONValue]) -> bool:
+        """Whether ``node``, one control of an app's tree, carries this label."""
+        label = node.get(self.field) if self.field is not None else None
+        if not isinstance(label, str) or self.value is None:
+            return False
+        return _loosened(label) == _loosened(self.value) if self.loose else label == self.value
 
 
-def _locator(role: str, title: str | None, identifier: str | None,
-             description: str | None) -> _Locator:
+def _locator(role: str, title: str | None, identifier: str | None, description: str | None, *,
+             loose: bool = False, within: Mapping[str, object] | _Locator | None = None) -> _Locator:
     _text(role, "target.role")
-    selected = [(field, value) for field, value in (
-        ("title", title), ("identifier", identifier), ("description", description)
-    ) if value is not None]
+    selected = [(field, value) for field, value in zip(_FIELDS, (title, identifier, description), strict=True)
+                if value is not None]
     if len(selected) != 1:
         raise _invalid("target", "requires exactly one title, identifier or description")
+    if not isinstance(loose, bool):
+        raise _invalid("target.loose", "requires a boolean")
     field, value = selected[0]
-    return _Locator(role, field, _text(value, "target.value"))
+    return _Locator(role, field, _text(value, "target.value"), loose, _within(within))
 
 
-def _load_locator(value: object) -> _Locator:
-    data = _keys(value, {"role", "field", "value"}, "target")
-    field = data["field"]
-    if field not in ("title", "identifier", "description"):
-        raise _invalid("target.field", "requires an exact identity field")
-    return _Locator(_text(data["role"], "target.role"), field,
-                    _text(data["value"], "target.value"))
+def _within(value: Mapping[str, object] | _Locator | None) -> _Locator | None:
+    """The control a target lies inside, given as the same keywords a
+    target takes: ``{"role": "group", "title": "Account"}``."""
+    if value is None or isinstance(value, _Locator):
+        return value
+    if not isinstance(value, Mapping) or not set(value) <= {"role", *_FIELDS, "loose", "within"}:
+        raise _invalid("within", "requires a role and one title, identifier or description, as "
+                       "{'role': 'group', 'title': 'Account'}")
+    return _locator(value.get("role"), value.get("title"), value.get("identifier"),  # type: ignore[arg-type]
+                    value.get("description"), loose=value.get("loose", False),  # type: ignore[arg-type]
+                    within=value.get("within"))  # type: ignore[arg-type]
 
 
-def _condition(condition: Postcondition, app: str) -> Postcondition:
+def _load_locator(value: object, field: str = "target") -> _Locator:
+    if not isinstance(value, dict) or "role" not in value or not set(value) <= {
+            "role", "field", "value", "loose", "within", "position"}:
+        raise _invalid(field, "has missing or unsupported fields")
+    role = _text(value["role"], field + ".role")
+    within = _load_locator(value["within"], field + ".within") if "within" in value else None
+    if "position" in value:
+        if within is None or set(value) & {"field", "value", "loose"}:
+            raise _invalid(field + ".position", "counts controls inside within, in place of a label")
+        place = _keys(value["position"], {"index", "of"}, field + ".position")
+        index, of = _count(place["index"], field + ".position.index"), _count(place["of"], field + ".position.of")
+        if index >= of:
+            raise _invalid(field + ".position", "index must be below of")
+        return _Locator(role, within=within, position=(index, of))
+    if not {"field", "value"} <= set(value) or value["field"] not in _FIELDS:
+        raise _invalid(field + ".field", "requires an exact identity field")
+    if value.get("loose", True) is not True:
+        raise _invalid(field + ".loose", "is saved only as true")
+    return _Locator(role, value["field"], _text(value["value"], field + ".value"),
+                    "loose" in value, within)
+
+
+@dataclass(frozen=True, slots=True)
+class _Check:
+    """A condition a route checks in its own app: that a control is
+    present, gone, or reads ``value`` from ``attribute``."""
+
+    kind: Literal["present", "gone", "equals"]
+    target: _Locator
+    timeout: float | None = None
+    interval: float = 0.1
+    visible_only: bool = True
+    attribute: str | None = None
+    value: JSONValue = None
+
+    def postcondition(self, app: int) -> Postcondition:
+        """This check as the operations' own condition, for an `exact` target."""
+        args = {**self.target.query(), "app": app, "timeout": self.timeout,
+                "interval": self.interval, "visible_only": self.visible_only}
+        if self.kind == "present":
+            return Present(**args)
+        if self.kind == "gone":
+            return Gone(**args)
+        return Equals(**args, attribute=self.attribute or "AXValue", value=self.value)
+
+    def to_json(self) -> dict[str, JSONValue]:
+        data: dict[str, JSONValue] = {"kind": self.kind, "target": self.target.to_json(),
+                                      "timeout": self.timeout, "interval": self.interval,
+                                      "visible_only": self.visible_only}
+        if self.kind == "equals":
+            data.update(attribute=self.attribute, value=self.value)
+        return data
+
+
+def _check(kind: Literal["present", "gone", "equals"], target: _Locator, *, timeout: float | None,
+           interval: float, visible_only: bool, attribute: str | None = None,
+           value: JSONValue = None) -> _Check:
+    if timeout is not None:
+        _number(timeout, "condition.timeout")
+        if timeout < 0 or (kind == "gone" and timeout == 0):
+            raise _invalid("condition.timeout", "must be positive, or 0 for one look at a present control")
+    if _number(interval, "condition.interval") <= 0:
+        raise _invalid("condition.interval", "must be positive")
+    if not isinstance(visible_only, bool):
+        raise _invalid("condition.visible_only", "requires a boolean")
+    if kind == "equals":
+        _text(attribute, "condition.attribute")
+        value = _value(value)
+    return _Check(kind, target, timeout, interval, visible_only, attribute, value)
+
+
+def _condition(condition: Postcondition | _Check, app: str) -> _Check:
+    """A route condition from the operations' own exact one, scoped to the
+    route's app, or from one a route's builders made."""
+    if isinstance(condition, _Check):
+        return condition
     if not isinstance(condition, Postcondition):
         raise _invalid("condition", "requires present, gone or equals")
     if (condition.app not in (None, app) or condition.apps is not None or condition.all_apps
             or condition.text is not None or condition.search_key is not None
             or condition.direction != "next" or condition.immediate_descendants_only):
         raise _invalid("condition", "requires an exact target in the route's app")
-    if not isinstance(condition.visible_only, bool):
-        raise _invalid("condition.visible_only", "requires a boolean")
-    _number(condition.interval, "condition.interval")
-    if condition.timeout is not None:
-        _number(condition.timeout, "condition.timeout")
-    _locator(condition.role, condition.title, condition.identifier, condition.description)
-    if isinstance(condition, Equals):
-        _value(condition.value)
-    return replace(condition, app=None)
+    target = _locator(condition.role, condition.title, condition.identifier, condition.description)
+    kind: Literal["present", "gone", "equals"] = (
+        "equals" if isinstance(condition, Equals) else "gone" if isinstance(condition, Gone) else "present")
+    return _check(kind, target, timeout=condition.timeout, interval=condition.interval,
+                  visible_only=condition.visible_only,
+                  attribute=condition.attribute if isinstance(condition, Equals) else None,
+                  value=condition.value if isinstance(condition, Equals) else None)
 
 
-def _condition_json(condition: Postcondition) -> dict[str, JSONValue]:
-    data: dict[str, JSONValue] = {
-        "kind": type(condition).__name__.lower(),
-        "target": _locator(condition.role, condition.title, condition.identifier,
-                           condition.description).to_json(),
-        "timeout": condition.timeout, "interval": condition.interval,
-        "visible_only": condition.visible_only,
-    }
-    if isinstance(condition, Equals):
-        data.update(attribute=condition.attribute, value=condition.value)
-    return data
-
-
-def _load_condition(value: object, app: str) -> Postcondition:
+def _load_condition(value: object) -> _Check:
     if not isinstance(value, dict):
         raise _invalid("condition", "requires an object")
     kind = value.get("kind")
+    if kind not in ("present", "gone", "equals"):
+        raise _invalid("condition.kind", "requires present, gone or equals")
     fields = {"kind", "target", "timeout", "interval", "visible_only"}
     data = _keys(value, fields | ({"attribute", "value"} if kind == "equals" else set()), "condition")
-    target = _load_locator(data["target"])
-    timeout = None if data["timeout"] is None else _number(data["timeout"], "condition.timeout")
-    interval = _number(data["interval"], "condition.interval")
-    if not isinstance(data["visible_only"], bool):
-        raise _invalid("condition.visible_only", "requires a boolean")
-    args = {**target.query(), "timeout": timeout, "interval": interval,
-            "visible_only": data["visible_only"]}
-    match kind:
-        case "present":
-            result = Present(**args)
-        case "gone":
-            result = Gone(**args)
-        case "equals":
-            result = Equals(**args, attribute=_text(data["attribute"], "condition.attribute"),
-                            value=_value(data["value"]))
-        case _:
-            raise _invalid("condition.kind", "requires present, gone or equals")
-    return _condition(result, app)
+    return _check(kind, _load_locator(data["target"], "condition.target"), timeout=data["timeout"],
+                  interval=data["interval"], visible_only=data["visible_only"],
+                  attribute=data.get("attribute"), value=data.get("value"))
+
+
+def _present(target: _Locator, *, visible_only: bool = True) -> _Check:
+    return _Check("present", target, visible_only=visible_only)
+
+
+def _focused(target: _Locator) -> _Check:
+    return _Check("equals", target, attribute="AXFocused", value=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _Input:
+    """Text a run supplies under ``name``; the route holds only the name."""
+
+    name: str
+
+
+def _text_value(value: object, field: str) -> str | _Input:
+    """Saved text, or the name of the input that supplies it."""
+    if isinstance(value, dict):
+        return _Input(_text(_keys(value, {"input"}, field)["input"], field + ".input"))
+    return _text(value, field)
+
+
+def _text_json(value: str | _Input) -> JSONValue:
+    return {"input": value.name} if isinstance(value, _Input) else value
 
 
 @dataclass(frozen=True, slots=True)
 class _Press:
     target: _Locator
-    postcondition: Postcondition
+    postcondition: _Check
     verb: ClassVar[str] = "press"
 
 
 @dataclass(frozen=True, slots=True)
-class _Set:
+class _Click:
+    """A click at the center of the control, for one that ignores AXPress."""
+
     target: _Locator
-    value: bool | float
+    postcondition: _Check
+    verb: ClassVar[str] = "click"
+
+
+@dataclass(frozen=True, slots=True)
+class _Reveal:
+    """Scroll the control into view; the reveal confirms it itself."""
+
+    target: _Locator
+    postcondition: None = None
+    verb: ClassVar[str] = "reveal"
+
+
+@dataclass(frozen=True, slots=True)
+class _Set:
+    """Converge an attribute: a boolean or number, or text, which on a pop
+    up button is the title of the item to choose."""
+
+    target: _Locator
+    value: bool | float | str | _Input
     attribute: str
-    postcondition: Postcondition | None
+    postcondition: _Check | None
     verb: ClassVar[str] = "set"
 
 
@@ -211,14 +386,14 @@ class _Toggle:
     target: _Locator
     value: bool
     attribute: str
-    postcondition: Postcondition | None
+    postcondition: _Check | None
     verb: ClassVar[str] = "toggle"
 
 
 @dataclass(frozen=True, slots=True)
 class _Key:
     key: str
-    postcondition: Postcondition
+    postcondition: _Check
     verb: ClassVar[str] = "key"
 
 
@@ -226,22 +401,47 @@ class _Key:
 class _Fill:
     target: _Locator
     parameter: str
-    postcondition: Postcondition | None
+    postcondition: _Check | None
     verb: ClassVar[str] = "fill"
 
 
 @dataclass(frozen=True, slots=True)
 class _Type:
-    text: str
-    postcondition: Postcondition | None
+    text: str | _Input
+    postcondition: _Check | None
     verb: ClassVar[str] = "type"
 
 
 @dataclass(frozen=True, slots=True)
 class _Menu:
     path: str
-    postcondition: Postcondition
+    postcondition: _Check
     verb: ClassVar[str] = "menu"
+
+
+@dataclass(frozen=True, slots=True)
+class _MenuSearch:
+    text: str
+    postcondition: _Check
+    verb: ClassVar[str] = "menu_search"
+
+
+@dataclass(frozen=True, slots=True)
+class _StatusItem:
+    path: str | None
+    name: str | None
+    postcondition: _Check
+    verb: ClassVar[str] = "status_item"
+
+
+@dataclass(frozen=True, slots=True)
+class _Window:
+    """Close, minimize or zoom the one window ``target`` finds."""
+
+    action: str
+    target: _Locator
+    postcondition: _Check | None
+    verb: ClassVar[str] = "window"
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,69 +451,123 @@ class _Secret:
     verb: ClassVar[str] = "secret"
 
 
-_Step = _Press | _Set | _Toggle | _Key | _Fill | _Type | _Menu | _Secret
+_Step = (_Press | _Click | _Reveal | _Set | _Toggle | _Key | _Fill | _Type | _Menu | _MenuSearch
+         | _StatusItem | _Window | _Secret)
+_Targeted = _Press | _Click | _Reveal | _Set | _Toggle | _Fill | _Window | _Secret
+# Verbs whose saved step must say what to check after it.
+_CHECKED = {"press", "click", "key", "menu", "menu_search", "status_item"}
 
 
 def _step_json(step: _Step) -> dict[str, JSONValue]:
     data: dict[str, JSONValue] = {"verb": step.verb,
-        "expect": None if step.postcondition is None else _condition_json(step.postcondition)}
+        "expect": None if step.postcondition is None else step.postcondition.to_json()}
     match step:
         case _Key(key=key):
             data["key"] = key
+        case _Type(text=_Input() as text):
+            data["parameter"] = text.name
         case _Type(text=text):
             data["text"] = text
         case _Menu(path=path):
             data["path"] = path
+        case _MenuSearch(text=text):
+            data["text"] = text
+        case _StatusItem(path=path, name=name):
+            data.update(path=path, name=name)
         case _:
             data["target"] = step.target.to_json()
-    if isinstance(step, (_Set, _Toggle)):
-        data.update(value=step.value, attribute=step.attribute)
-    if isinstance(step, _Fill):
-        data["parameter"] = step.parameter
+    match step:
+        case _Set(value=_Input() as value):
+            data.update(parameter=value.name, attribute=step.attribute)
+        case _Set() | _Toggle():
+            data.update(value=step.value, attribute=step.attribute)
+        case _Fill(parameter=parameter):
+            data["parameter"] = parameter
+        case _Window(action=action):
+            data["action"] = action
     return data
 
 
-def _load_step(value: object, app: str) -> _Step:
+def _load_step(value: object) -> _Step:
     if not isinstance(value, dict):
         raise _invalid("step", "requires an object")
     verb = value.get("verb")
+
+    def fields(*names: str) -> dict[str, JSONValue]:
+        data = _keys(value, {"verb", "expect", *names}, "step")
+        if verb in _CHECKED and data["expect"] is None:
+            raise _invalid("step.expect", f"a {verb} step needs a check")
+        return data
+
+    def expect(data: Mapping[str, JSONValue]) -> _Check | None:
+        return None if data["expect"] is None else _load_condition(data["expect"])
+
     match verb:
-        case "press" | "key" | "menu":
-            field = {"press": "target", "key": "key", "menu": "path"}[verb]
-            data = _keys(value, {"verb", "expect", field}, "step")
-            condition = _load_condition(data["expect"], app)
-            if verb == "key":
-                return _Key(_text(data["key"], "key"), condition)
-            if verb == "menu":
-                return _Menu(_text(data["path"], "path"), condition)
-            return _Press(_load_locator(data["target"]), condition)
+        case "press" | "click":
+            data = fields("target")
+            return (_Press if verb == "press" else _Click)(_load_locator(data["target"]), _load_condition(data["expect"]))
+        case "key":
+            data = fields("key")
+            return _Key(_text(data["key"], "key"), _load_condition(data["expect"]))
+        case "menu":
+            data = fields("path")
+            return _Menu(_text(data["path"], "path"), _load_condition(data["expect"]))
+        case "menu_search":
+            data = fields("text")
+            return _MenuSearch(_text(data["text"], "text"), _load_condition(data["expect"]))
+        case "status_item":
+            data = fields("path", "name")
+            path, name = (None if data[key] is None else _text(data[key], key) for key in ("path", "name"))
+            return _StatusItem(path, name, _load_condition(data["expect"]))
         case "set" | "toggle":
-            data = _keys(value, {"verb", "expect", "target", "value", "attribute"}, "step")
+            given = "parameter" if verb == "set" and "parameter" in value else "value"
+            data = fields("target", given, "attribute")
             target = _load_locator(data["target"])
-            condition = None if data["expect"] is None else _load_condition(data["expect"], app)
             attribute = _text(data["attribute"], "attribute")
-            desired = _value(data["value"])
             if verb == "toggle":
-                if not isinstance(desired, bool):
+                if not isinstance(data["value"], bool):
                     raise _invalid("value", "toggle requires a boolean")
-                return _Toggle(target, desired, attribute, condition)
-            return _Set(target, desired, attribute, condition)
+                return _Toggle(target, data["value"], attribute, expect(data))
+            return _Set(target, _set_value(data, given), attribute, expect(data))
         case "fill":
-            data = _keys(value, {"verb", "expect", "target", "parameter"}, "step")
-            condition = None if data["expect"] is None else _load_condition(data["expect"], app)
-            return _Fill(_load_locator(data["target"]), _text(data["parameter"], "parameter"), condition)
+            data = fields("target", "parameter")
+            return _Fill(_load_locator(data["target"]), _text(data["parameter"], "parameter"), expect(data))
         case "type":
-            data = _keys(value, {"verb", "expect", "text"}, "step")
-            condition = None if data["expect"] is None else _load_condition(data["expect"], app)
-            return _Type(_text(data["text"], "text"), condition)
-        case "secret":
-            data = _keys(value, {"verb", "expect", "target"}, "step")
+            given = "parameter" if "parameter" in value else "text"
+            data = fields(given)
+            text = _Input(_text(data[given], "parameter")) if given == "parameter" else _text(data[given], "text")
+            return _Type(text, expect(data))
+        case "reveal" | "secret":
+            data = fields("target")
             if data["expect"] is not None:
-                raise _invalid("step.expect", "a secret step checks nothing")
-            return _Secret(_load_locator(data["target"]))
+                raise _invalid("step.expect", f"a {verb} step checks nothing")
+            return (_Reveal if verb == "reveal" else _Secret)(_load_locator(data["target"]))
+        case "window":
+            data = fields("target", "action")
+            if data["action"] not in _WINDOW_BUTTONS:
+                raise _invalid("action", f"requires one of {', '.join(_WINDOW_BUTTONS)}")
+            return _Window(data["action"], _load_locator(data["target"]), expect(data))
         case _:
-            raise _invalid("step.verb",
-                           "only press, set, toggle, key, fill, type, menu and secret are supported")
+            raise _invalid("step.verb", "only press, click, reveal, set, toggle, key, fill, type, menu, "
+                           "menu_search, status_item, window and secret are supported")
+
+
+def _set_value(data: Mapping[str, JSONValue], given: str) -> bool | float | str | _Input:
+    """A saved set step's value: an input's name, text, a boolean or a number."""
+    match given, data[given]:
+        case "parameter", name:
+            return _Input(_text(name, "parameter"))
+        case _, str() as text:
+            return _text(text, "value")
+        case _, value:
+            return _value(value)
+
+
+def _parameters(step: _Step) -> set[str]:
+    match step:
+        case _Fill(parameter=name) | _Type(text=_Input(name=name)) | _Set(value=_Input(name=name)):
+            return {name}
+    return set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,19 +578,19 @@ class _Route:
     recorded_at: str
     version: str | None
     build: str | None
-    entry: Postcondition
-    goal: Postcondition
+    entry: _Check
+    goal: _Check
     steps: tuple[_Step, ...]
 
     @property
     def parameters(self) -> tuple[str, ...]:
-        return tuple(sorted({step.parameter for step in self.steps if isinstance(step, _Fill)}))
+        return tuple(sorted(set().union(*(_parameters(step) for step in self.steps))))
 
     def to_json(self) -> dict[str, JSONValue]:
         return {"schema": 1, "name": self.name, "app": self.app,
                 "recorded": {"at": self.recorded_at, "app_name": self.app_name,
                              "version": self.version, "build": self.build},
-                "entry": _condition_json(self.entry), "goal": _condition_json(self.goal),
+                "entry": self.entry.to_json(), "goal": self.goal.to_json(),
                 "steps": [_step_json(step) for step in self.steps]}
 
 
@@ -358,8 +612,95 @@ def _load_route(value: object, name: str, app: str) -> _Route:
         raise _invalid("steps", "requires at least one step")
     return _Route(name, app, _text(recorded["app_name"], "recorded.app_name"), at,
                   recorded["version"], recorded["build"],
-                  _load_condition(data["entry"], app), _load_condition(data["goal"], app),
-                  tuple(_load_step(step, app) for step in steps))
+                  _load_condition(data["entry"]), _load_condition(data["goal"]),
+                  tuple(_load_step(step) for step in steps))
+
+
+class _Tree:
+    """One walk of an app's accessibility tree, as `MacOS.get_app_state`
+    hands it out: its nodes in document order, each with its depth."""
+
+    def __init__(self, nodes: Sequence[Mapping[str, JSONValue]], complete: bool) -> None:
+        self.nodes = nodes
+        self.complete = complete
+        self.parents: list[int | None] = []
+        open_: list[int] = []
+        for index, node in enumerate(nodes):
+            while open_ and nodes[open_[-1]]["depth"] >= node["depth"]:  # type: ignore[operator]
+                open_.pop()
+            self.parents.append(open_[-1] if open_ else None)
+            open_.append(index)
+
+    def inside(self, index: int) -> range:
+        """The nodes under ``index``."""
+        depth = self.nodes[index]["depth"]
+        end = index + 1
+        while end < len(self.nodes) and self.nodes[end]["depth"] > depth:  # type: ignore[operator]
+            end += 1
+        return range(index + 1, end)
+
+    def shown(self, index: int) -> bool:
+        """Whether the control has a frame on screen inside every scroll
+        area and window that holds it, as a search of visible controls
+        finds it. An open menu, which has a size, floats over its window;
+        a closed one has none."""
+        frame = self.nodes[index].get("frame")
+        if not _area(frame):
+            return False
+        at = self.parents[index]
+        while at is not None:
+            node = self.nodes[at]
+            if node.get("role") == "AXMenu":
+                return _area(node.get("frame"))
+            if node.get("role") in ("AXScrollArea", "AXWindow") and not _overlap(frame, node.get("frame")):
+                return False
+            at = self.parents[at]
+        return True
+
+    def find(self, target: _Locator, role_of: Callable[[str], str | None]) -> list[int]:
+        """Every node ``target`` names: inside any node its ``within``
+        names, of its role, and with its label or at its position."""
+        scopes = ([range(len(self.nodes))] if target.within is None
+                  else [self.inside(index) for index in self.find(target.within, role_of)])
+        role = role_of(target.role)
+        found: set[int] = set()
+        for scope in scopes:
+            kind = [index for index in scope if role is None or self.nodes[index].get("role") == role]
+            if target.position is None:
+                found.update(index for index in kind if target.labels(self.nodes[index]))
+            elif len(kind) == target.position[1]:
+                found.add(kind[target.position[0]])
+        return sorted(found)
+
+
+def _area(frame: object) -> bool:
+    return (isinstance(frame, Mapping) and isinstance(frame.get("width"), (int, float))
+            and isinstance(frame.get("height"), (int, float)) and frame["width"] > 0 and frame["height"] > 0)
+
+
+def _overlap(frame: Mapping[str, float], outer: object) -> bool:
+    if not isinstance(outer, Mapping) or not _area(outer):
+        return True
+    return (frame["x"] < outer["x"] + outer["width"] and outer["x"] < frame["x"] + frame["width"]
+            and frame["y"] < outer["y"] + outer["height"] and outer["y"] < frame["y"] + frame["height"])
+
+
+def _ax_role(search_key: Callable[[str | None, str | None], str], role: str) -> str | None:
+    """The AX role a match of ``role`` carries, as the operations read it:
+    "button" is "AXButton"; "any" is every role."""
+    key = search_key(None, role)
+    return _role_filter(key) or _AX_SEARCH_ROLES.get(key)
+
+
+def _roles(target: _Locator) -> Iterator[str]:
+    while target is not None:
+        yield target.role
+        target = target.within
+
+
+def _secure_set(step: _Step, value: object) -> bool:
+    """Whether a set step types text, which a secure field never takes from a route."""
+    return isinstance(step, _Set) and isinstance(value, str)
 
 
 class _RouteHost(Protocol):
@@ -399,6 +740,15 @@ class RouteResult:
                     "current": {"version": self.current_version[0], "build": self.current_version[1]}}}
 
 
+class _NeedsPerson(Exception):
+    """A step stopped before acting where only the person may go on: a
+    secure field. ``check`` found it."""
+
+    def __init__(self, check: Receipt) -> None:
+        super().__init__("secure field")
+        self.check = check
+
+
 class Routes:
     """``mac.route``: explicit recording, watching the person, private files
     and sequential replay."""
@@ -413,6 +763,37 @@ class Routes:
             raise MacOSError("This route surface's MacOS instance is no longer available",
                              code=ErrorCode.UNSUPPORTED_OP)
         return host
+
+    # --- conditions a caller builds -------------------------------------
+
+    def present(self, *, role: str, title: str | None = None, identifier: str | None = None,
+                description: str | None = None, loose: bool = False,
+                within: Mapping[str, object] | None = None, timeout: float | None = None,
+                interval: float = 0.1, visible_only: bool = True) -> _Check:
+        """A route condition met by exactly one control: ``present`` with
+        ``loose`` to let numbers and dates in its label change, and
+        ``within`` to name a control it lies inside."""
+        return _check("present", _locator(role, title, identifier, description, loose=loose, within=within),
+                      timeout=timeout, interval=interval, visible_only=visible_only)
+
+    def gone(self, *, role: str, title: str | None = None, identifier: str | None = None,
+             description: str | None = None, loose: bool = False,
+             within: Mapping[str, object] | None = None, timeout: float | None = None,
+             interval: float = 0.1, visible_only: bool = True) -> _Check:
+        """A route condition met once no control matches, as `present` finds them."""
+        return _check("gone", _locator(role, title, identifier, description, loose=loose, within=within),
+                      timeout=timeout, interval=interval, visible_only=visible_only)
+
+    def equals(self, value: bool | float, *, role: str, title: str | None = None,
+               identifier: str | None = None, description: str | None = None, loose: bool = False,
+               within: Mapping[str, object] | None = None, attribute: str = "AXValue",
+               timeout: float | None = None, interval: float = 0.1, visible_only: bool = True) -> _Check:
+        """A route condition met once the one control `present` finds reads ``value``."""
+        return _check("equals", _locator(role, title, identifier, description, loose=loose, within=within),
+                      timeout=timeout, interval=interval, visible_only=visible_only,
+                      attribute=attribute, value=value)
+
+    # --- files ----------------------------------------------------------
 
     def _path(self, name: str, app: str) -> Path:
         _names(name, app)
@@ -458,6 +839,8 @@ class Routes:
                            "inputs": list(route.parameters), "recorded": route.to_json()["recorded"]})
         return result
 
+    # --- the app ----------------------------------------------------------
+
     def _bind(self, app: str) -> _AppIdentity:
         identity = self._host._process_identity(app)
         if identity.bundle_id != app:
@@ -470,84 +853,312 @@ class Routes:
                              code=ErrorCode.APP_NOT_FOUND,
                              details={"pid": identity.pid, "reason": "process_changed"})
 
+    def _role_of(self, role: str) -> str | None:
+        return _ax_role(self._host.do._host.ax._search_key, role)
+
+    def _tree(self, pid: int, *, enhance: bool) -> _Tree:
+        state = self._host.do._host.get_app_state(pid, include_values=False, include_actions=False,
+                                                  include_settable=False, enhance=enhance)
+        return _Tree(state["nodes"], bool(state["coverage"]["complete"]))
+
+    def _find(self, target: _Locator, pid: int, timeout: float, *, shown: bool) -> Mapping[str, JSONValue]:
+        """The one control ``target`` names in ``pid`` now, as a match the
+        operations act on: by their own exact search, else from walks of
+        the app's tree, again each ``interval`` until it shows. Several
+        controls refuse at once; none past ``timeout``."""
+        ops = self._host.do
+        if target.exact:
+            return ops._host.ax_wait(app=pid, search_key=ops._host.ax._search_key(None, target.role),
+                                     **{target.field: target.value}, visible_only=shown,
+                                     timeout=timeout, actionable=True)
+        deadline = _Deadline(timeout, ops._monotonic)
+        while True:
+            tree = self._tree(pid, enhance=True)
+            found = [index for index in tree.find(target, self._role_of) if not shown or tree.shown(index)]
+            if len(found) > 1:
+                raise MacOSError(f"The route's target matches {len(found)} controls; it acts on one only",
+                                 code=ErrorCode.BAD_REQUEST,
+                                 details={"target": target.to_json(), "count": len(found)})
+            if found:
+                return _OwnedMatch({**tree.nodes[found[0]], "pid": pid}, ops._host)
+            if deadline.exhausted():
+                raise MacOSError("No control matches the route's target"
+                                 + ("; a position also needs as many controls of its role as when "
+                                    "recorded" if target.position is not None else ""),
+                                 code=ErrorCode.TIMEOUT,
+                                 details={"target": target.to_json(), "timeout": timeout,
+                                          "complete": tree.complete})
+            ops._sleep(min(0.1, deadline.remaining()))
+
+    def _window_id(self, target: _Locator, pid: int, timeout: float) -> int:
+        """The window server's id for the one window ``target`` finds: the
+        one of the app's windows at that window's frame."""
+        window = self._find(target, pid, timeout, shown=False)
+        frame = window.get("frame")
+        ids = [entry["window_id"] for entry in self._host.do._host.windows(pid)
+               if isinstance(frame, Mapping) and all(
+                   abs(frame[key] - entry["bounds"][key]) < 1 for key in ("x", "y", "width", "height"))]
+        if len(ids) != 1:
+            raise MacOSError(f"{len(ids)} of the app's windows sit where the route's window is; "
+                             "it acts on one only", code=ErrorCode.ELEMENT_UNKNOWN,
+                             details={"target": target.to_json(), "count": len(ids)})
+        return int(ids[0])
+
+    def _validate_check(self, check: _Check) -> None:
+        for role in _roles(check.target):
+            self._host.do._host.ax._search_key(None, role)
+
     def _validate_step(self, step: _Step) -> None:
         ops = self._host.do
         match step:
             case _Key(key=key):
                 ops._host._validate_key(key)
-            case _Type(text=text):
+            case _Type(text=str() as text):
                 _validate_type_text(text)
                 if _has_control_character(text):
                     raise _invalid("text", "a type step holds printable text; keys are key steps")
             case _Menu(path=path):
                 _menu_steps(path, least=2)
-            case _:
-                ops._host.ax._search_key(None, step.target.role)
-        ops._validate_postcondition(ops._host, step.postcondition)
+            case _StatusItem(path=path, name=name):
+                if path is not None:
+                    _menu_steps(path, least=1)
+                if name is not None and not name.strip():
+                    raise _invalid("name", "names a status item by its title or description")
+            case _MenuSearch(text=text):
+                if not re.sub(r"[\s>]+", "", text):
+                    raise _invalid("text", "search the menus for some words")
+            case _Set(value=str() as value):
+                _validate_type_text(value)
+        if isinstance(step, _Targeted):
+            for role in _roles(step.target):
+                ops._host.ax._search_key(None, role)
+            popup = isinstance(step, _Set) and self._role_of(step.target.role) == "AXPopUpButton" \
+                and isinstance(step.value, (str, _Input))
+            if isinstance(step, (_Set, _Toggle, _Fill)) and not step.target.exact and not popup:
+                raise _invalid("target", f"a {step.verb} step finds its control by one exact title, "
+                               "identifier or description")
+        if step.postcondition is not None:
+            self._validate_check(step.postcondition)
 
-    def _expect(self, condition: Postcondition, identity: _AppIdentity,
-                deadline: _Deadline, *, probe: bool = False) -> Receipt:
+    # --- checks -----------------------------------------------------------
+
+    def _expect(self, check: _Check, identity: _AppIdentity, deadline: _Deadline,
+                *, probe: bool = False) -> Receipt:
         self._check_identity(identity)
         deadline.check_dispatch()
         timeout = deadline.timeout()
-        if condition.timeout is not None:
-            timeout = condition.timeout if timeout is None else min(timeout, condition.timeout)
+        if check.timeout is not None:
+            timeout = check.timeout if timeout is None else min(timeout, check.timeout)
         if probe:
-            once = condition.interval if isinstance(condition, Gone) else 0.0
+            once = check.interval if check.kind == "gone" else 0.0
             timeout = once if timeout is None else min(timeout, once)
-        receipt = self._host.do.expect(replace(condition, app=identity.pid, timeout=timeout))
+        if check.target.exact:
+            receipt = self._host.do.expect(
+                _Check(check.kind, check.target, timeout, check.interval, check.visible_only,
+                       check.attribute, check.value).postcondition(identity.pid))
+        else:
+            receipt = self._observe(check, identity.pid, _CONDITION_SECONDS if timeout is None else timeout)
         self._check_identity(identity)
         return receipt
 
-    def _dispatch(self, step: _Step, identity: _AppIdentity, deadline: _Deadline,
-                  token: str, inputs: Mapping[str, str]) -> Receipt:
-        self._check_identity(identity)
-        deadline.check_dispatch()
+    def _observe(self, check: _Check, pid: int, timeout: float) -> Receipt:
+        """`Operations.expect` for a check the operations' exact search
+        cannot make, read from walks of the app's tree, with the same
+        receipt: met, or unmet, or unobservable when the walk was cut
+        short or several controls matched."""
         ops = self._host.do
-        condition = None if step.postcondition is None else replace(step.postcondition, app=identity.pid)
-        args: dict[str, object] = {"app": identity.pid, "postcondition": condition}
+        host = ops._host
+        deadline = _Deadline(timeout, ops._monotonic)
+        builder = _ReceiptBuilder(op="expect", host=host, backend=host._backend, executor=Executor.PYTHON,
+                                  request={"op": "expect", "condition": check.to_json()}, once=None,
+                                  deadline=deadline, wall_clock=ops._wall_clock)
+        state, reason, observed, error = Observation.UNOBSERVABLE, "observation_refused", None, None
+        with ops._dispatch_lock:
+            try:
+                _, info = host._resolve_app(pid)
+                builder.bind_app(info)
+                state, reason, observed, error = self._watch_tree(check, pid, deadline)
+            except MacOSError as exc:
+                error = exc.to_json()
+            met = state is Observation.MET
+            return ops._finish(builder.build(
+                outcome=Outcome.DONE if met else Outcome.FAILED, acted=Acted.NO, changed=None,
+                verified=met, observed=observed if met else {"state": state.value, "reason": reason},
+                error=error))
+
+    def _watch_tree(self, check: _Check, pid: int, deadline: _Deadline,
+                    ) -> tuple[Observation, str | None, JSONValue, ErrorPayload | None]:
+        """Walk the app until ``check`` holds or the deadline passes: its
+        state, the reason it did not hold, what it found, and the error."""
+        ops = self._host.do
+        empty = 0
+        while True:
+            tree = self._tree(pid, enhance=False)
+            found = [index for index in tree.find(check.target, self._role_of)
+                     if not check.visible_only or tree.shown(index)]
+            if len(found) > 1:
+                return Observation.UNOBSERVABLE, "ambiguous_match", None, MacOSError(
+                    f"The route's condition matches {len(found)} controls", code=ErrorCode.BAD_REQUEST,
+                    details={"count": len(found)}).to_json()
+            empty = empty + 1 if not found and tree.complete else 0
+            summary = None if not found else {
+                key: tree.nodes[found[0]].get(key) for key in ("role", "title", "description", "identifier")}
+            if check.kind == "present" and found:
+                return Observation.MET, None, summary, None
+            if check.kind == "gone" and empty >= 2:
+                return Observation.MET, None, None, None
+            if check.kind == "equals" and found:
+                reading = ops._host.get(tree.nodes[found[0]]["element_index"], check.attribute)
+                if canonicalize(reading) == canonicalize(check.value):
+                    return Observation.MET, None, summary, None
+            if deadline.exhausted():
+                state, reason = (
+                    (Observation.UNOBSERVABLE, "incomplete_search") if not tree.complete
+                    else (Observation.UNOBSERVABLE, "absence_unconfirmed") if check.kind == "gone" and empty
+                    else (Observation.UNMET, {"present": "searched_and_absent", "gone": "still_present",
+                                              "equals": "value_differs" if found else "searched_and_absent"}
+                          [check.kind]))
+                return state, reason, None, MacOSError(
+                    "The route's condition did not hold in time", code=ErrorCode.TIMEOUT,
+                    details={"timeout": deadline.timeout(), "complete": tree.complete}).to_json()
+            ops._sleep(min(check.interval, deadline.remaining()))
+
+    # --- steps -------------------------------------------------------------
+
+    def _secure(self, step: _Step, identity: _AppIdentity, deadline: _Deadline,
+                inputs: Mapping[str, str]) -> Receipt | None:
+        """The check that found a secret step's field, or a field a set
+        step would type text into, when it is secure; None when the step
+        goes on."""
+        if isinstance(step, _Secret):
+            return self._expect(_present(step.target), identity, deadline)
+        if not _secure_set(step, self._resolve(step, inputs)) or self._role_of(step.target.role) == "AXPopUpButton":
+            return None
+        match = self._find(step.target, identity.pid, deadline.timeout() or _CONDITION_SECONDS, shown=True)
+        if match.get("subrole") != _SECURE_SUBROLE:
+            return None
+        return self._expect(_present(step.target), identity, deadline)
+
+    @staticmethod
+    def _resolve(step: _Step, inputs: Mapping[str, str]) -> object:
+        value = step.value if isinstance(step, (_Set, _Toggle)) else step.text if isinstance(step, _Type) else None
+        return inputs[value.name] if isinstance(value, _Input) else value
+
+    def _dispatch(self, step: _Step, identity: _AppIdentity, deadline: _Deadline, token: str,
+                  inputs: Mapping[str, str], receipts: list[Receipt], *, patient: bool) -> None:
+        """Send ``step`` through the operations. Each receipt, a failed
+        one too, goes on ``receipts``; ``patient`` sends an operation again
+        each time the person at this Mac kept it from sending anything,
+        while the route's time lasts."""
+        ops = self._host.do
+        pid = identity.pid
+        check = step.postcondition
+        # Whether the operation itself checks the step's condition: only one
+        # the operations' exact search can make, and not a pop up choice.
+        handed = check is not None and check.target.exact
+        args: dict[str, object] = {"app": pid, "postcondition": check.postcondition(pid) if handed else None}
         timeout = deadline.timeout()
         if timeout is not None:
             # A route with no deadline leaves each step its verb's own.
             args["timeout"] = timeout
-        if isinstance(step, _Key):
-            return ops.key(step.key, **args, once=token)
-        if isinstance(step, _Type):
-            return ops.type(step.text, **args, once=token)
-        if isinstance(step, _Menu):
-            return ops.menu(step.path, **args, once=token)
-        if isinstance(step, _Press):
-            return ops.press(**step.target.query(), **args, once=token)
-        if isinstance(step, _Fill):
-            return ops.fill(inputs[step.parameter], **step.target.query(), **args, once=token)
-        if isinstance(step, _Toggle):
-            return ops.toggle(step.value, attribute=step.attribute, **step.target.query(), **args)
-        return ops.set(step.value, attribute=step.attribute, **step.target.query(), **args)
+        budget = _CONDITION_SECONDS if timeout is None else timeout
 
-    def _dispatch_past_person(self, step: _Step, identity: _AppIdentity, deadline: _Deadline,
-                              token: str, inputs: Mapping[str, str]) -> Receipt:
-        """`_dispatch`, again each time the person at this Mac kept the step
-        from sending anything, while the route's time lasts."""
-        while True:
-            try:
-                return self._dispatch(step, identity, deadline, token, inputs)
-            except OperationError as exc:
-                if (exc.receipt.acted is not Acted.NO or exc.details.get("reason") != "person_active"
-                        or deadline.exhausted()):
+        def send(call: Callable[[], Receipt]) -> Receipt:
+            while True:
+                self._check_identity(identity)
+                deadline.check_dispatch()
+                try:
+                    receipt = call()
+                except OperationError as exc:
+                    if (patient and exc.receipt.acted is Acted.NO
+                            and exc.details.get("reason") == "person_active" and not deadline.exhausted()):
+                        continue
+                    receipts.append(exc.receipt)
                     raise
+                receipts.append(receipt)
+                if receipt.outcome not in (Outcome.DONE, Outcome.ALREADY):
+                    raise _invalid("step", "operation did not confirm its effect")
+                return receipt
+
+        value = self._resolve(step, inputs)
+        match step:
+            case _Key(key=key):
+                last = send(lambda: ops.key(key, **args, once=token))
+            case _Type():
+                last = send(lambda: ops.type(value, **args, once=token))
+            case _Menu(path=path):
+                last = send(lambda: ops.menu(path, **args, once=token))
+            case _MenuSearch(text=text):
+                last = send(lambda: ops.menu_search(text, **args, once=token))
+            case _StatusItem(path=path, name=name):
+                last = send(lambda: ops.status_item(path, name=name, **args, once=token))
+            case _Window(action=action, target=target):
+                window_id = self._window_id(target, pid, budget)
+                last = send(lambda: ops.window(action, window_id=window_id, **args, once=token))
+            case _Reveal(target=target):
+                element = self._find(target, pid, budget, shown=False)
+                del args["postcondition"]
+                last = send(lambda: ops.reveal(element, **args, once=token))
+            case _Click(target=target):
+                element = self._find(target, pid, budget, shown=True)
+                last = send(lambda: ops.click(element=element, **args, once=token))
+            case _Press(target=target) if not target.exact:
+                element = self._find(target, pid, budget, shown=True)
+                last = send(lambda: ops.press(element=element, **args, once=token))
+            case _Press(target=target):
+                last = send(lambda: ops.press(**target.query(), **args, once=token))
+            case _Fill(target=target, parameter=parameter):
+                last = send(lambda: ops.fill(inputs[parameter], **target.query(), **args, once=token))
+            case _Toggle(target=target):
+                last = send(lambda: ops.toggle(step.value, attribute=step.attribute, **target.query(), **args))
+            case _Set(target=target) if isinstance(value, str) and self._role_of(target.role) == "AXPopUpButton":
+                last = self._choose(target, value, identity, deadline, token, budget, send)
+                handed = False
+            case _Set(target=target):
+                last = send(lambda: ops.set(value, attribute=step.attribute, **target.query(), **args))
+        if check is not None and not handed:
+            last = send(lambda: self._expect(check, identity, deadline))
+        if check is not None and not last.verified:
+            raise _invalid("step", "operation did not confirm its recorded effect")
+
+    def _choose(self, popup: _Locator, title: str, identity: _AppIdentity, deadline: _Deadline,
+                token: str, budget: float, send: Callable[[Callable[[], Receipt]], Receipt]) -> Receipt:
+        """Choose ``title`` in a pop up button as a person does: open it,
+        then press the item of that title in its own menu, unless it
+        already reads ``title``."""
+        ops = self._host.do
+        pid = identity.pid
+        chosen = _Check("equals", popup, attribute="AXValue", value=title)
+        try:
+            already = self._expect(chosen, identity, deadline, probe=True)
+        except OperationError as exc:
+            observed = exc.receipt.observed
+            if not isinstance(observed, Mapping) or observed.get("state") != Observation.UNMET:
+                raise
+        else:
+            return send(lambda: already)
+        element = self._find(popup, pid, budget, shown=True)
+        send(lambda: ops.press(element=element, app=pid, once=token + ":open"))
+        item = self._find(_Locator("AXMenuItem", "title", title, within=popup), pid, budget, shown=True)
+        confirm = chosen.postcondition(pid) if popup.exact else None
+        last = send(lambda: ops.press(element=item, app=pid, postcondition=confirm, once=token + ":choose"))
+        return last if popup.exact else send(lambda: self._expect(chosen, identity, deadline))
+
+    # --- recording, watching, running -----------------------------------
 
     @contextmanager
-    def record(self, name: str, *, app: str, entry: Postcondition,
-               goal: Postcondition, timeout: float | None = None,
+    def record(self, name: str, *, app: str, entry: Postcondition | _Check,
+               goal: Postcondition | _Check, timeout: float | None = None,
                inputs: Mapping[str, str] | None = None) -> Iterator[_Recorder]:
-        """Record explicit calls; fill steps save input names, never supplied text."""
+        """Record explicit calls; fill steps, and type and set steps given a
+        ``parameter``, save input names, never supplied text."""
         ops = self._host.do
         ops._check_owner()
         self._path(name, app)
         values = _inputs(inputs)
         entry, goal = _condition(entry, app), _condition(goal, app)
-        ops._validate_postcondition(ops._host, entry)
-        ops._validate_postcondition(ops._host, goal)
+        self._validate_check(entry)
+        self._validate_check(goal)
         deadline = _Deadline(timeout, ops._monotonic)
         with ops._dispatch_lock:
             identity = self._bind(app)
@@ -567,7 +1178,7 @@ class Routes:
                 recorder._active = False
                 values.clear()
 
-    def watch(self, name: str, *, app: str, entry: Postcondition, goal: Postcondition,
+    def watch(self, name: str, *, app: str, entry: Postcondition | _Check, goal: Postcondition | _Check,
               timeout: float | None = None) -> RouteWatch:
         """Watch the person at this Mac do the task once and save it as ``name``.
 
@@ -578,7 +1189,8 @@ class Routes:
         """
         from .watch import watch
 
-        return watch(self, name, app=app, entry=entry, goal=goal, timeout=timeout)
+        return watch(self, name, app=app, entry=_condition(entry, app), goal=_condition(goal, app),
+                     timeout=timeout)
 
     def run(self, name: str, *, app: str, timeout: float | None = None,
             dry_run: bool = False, inputs: Mapping[str, str] | None = None) -> RouteResult:
@@ -594,7 +1206,7 @@ class Routes:
             if values.keys() != set(route.parameters):
                 raise _invalid("inputs", "must supply exactly the recorded parameter names")
             for condition in (route.entry, route.goal):
-                ops._validate_postcondition(ops._host, condition)
+                self._validate_check(condition)
             for step in route.steps:
                 self._validate_step(step)
         except (MacOSError, OSError, ValueError, TypeError, OverflowError) as exc:
@@ -625,28 +1237,21 @@ class Routes:
                 check = self._expect(route.entry, identity, deadline)
                 if dry_run:
                     first = route.steps[0]
-                    if not isinstance(first, (_Key, _Type, _Menu)):
+                    if isinstance(first, _Targeted):
                         at = "steps[0]"
-                        check = self._expect(Present(**first.target.query()), identity, deadline)
+                        check = self._expect(_present(first.target, visible_only=not isinstance(
+                            first, (_Reveal, _Window))), identity, deadline)
                     return RouteResult(name, run_id, "planned", (), deadline.elapsed(),
                                        check=check, **versions)
                 for index, step in enumerate(route.steps):
                     at = f"steps[{index}]"
-                    if isinstance(step, _Secret):
-                        check = self._expect(Present(**step.target.query()), identity, deadline)
+                    secure = self._secure(step, identity, deadline, values)
+                    if secure is not None:
                         return RouteResult(name, run_id, "handoff", tuple(receipts), deadline.elapsed(),
-                            at=at, check=check, **versions, handoff=self._host.handoff(
+                            at=at, check=secure, **versions, handoff=self._host.handoff(
                                 reason=HandoffReason.AUTHENTICATION_REQUIRED, app=identity.pid))
-                    try:
-                        receipt = self._dispatch_past_person(step, identity, deadline,
-                            f"route:{app}:{name}:{run_id}:{index}", values)
-                    except OperationError as exc:
-                        receipts.append(exc.receipt)
-                        raise
-                    receipts.append(receipt)
-                    if receipt.outcome not in (Outcome.DONE, Outcome.ALREADY) or (
-                            step.postcondition is not None and not receipt.verified):
-                        raise _invalid(at, "operation did not confirm its recorded effect")
+                    self._dispatch(step, identity, deadline, f"route:{app}:{name}:{run_id}:{index}",
+                                   values, receipts, patient=True)
                 at = "goal"
                 check = self._expect(route.goal, identity, deadline)
                 return RouteResult(name, run_id, "done", tuple(receipts), deadline.elapsed(),
@@ -656,6 +1261,9 @@ class Routes:
                     check = exc.receipt
                 return RouteResult(name, run_id, "diverged", tuple(receipts), deadline.elapsed(),
                                    at=at, error=exc.to_json(), check=check, **versions)
+
+
+_Within = Mapping[str, object] | None
 
 
 class _Recorder:
@@ -687,57 +1295,146 @@ class _Recorder:
             raise _invalid("recording", "is closed or has failed")
 
     def _apply(self, step: _Step) -> Receipt:
-        self._routes._validate_step(step)
+        routes = self._routes
+        routes._validate_step(step)
+        for name in _parameters(step):
+            if name not in self._inputs:
+                raise _invalid("inputs", f"{step.verb} requires a supplied parameter")
+        if routes._secure(step, self._identity, self._deadline, self._inputs) is not None:
+            raise _invalid("target", "a secure field's text never goes in a route; watch the person "
+                           "type it, and the route stops there for them")
+        sent: list[Receipt] = []
         self._failed = True
         try:
-            receipt = self._routes._dispatch(step, self._identity, self._deadline,
-                f"record:{self._app}:{self._run_id}:{len(self._steps)}", self._inputs)
-        except OperationError as exc:
-            self._receipts.append(exc.receipt)
-            self._failed = exc.receipt.acted is not Acted.NO
+            routes._dispatch(step, self._identity, self._deadline,
+                             f"record:{self._app}:{self._run_id}:{len(self._steps)}", self._inputs, sent,
+                             patient=False)
+        except MacOSError:
+            self._failed = any(receipt.acted is not Acted.NO for receipt in sent)
             raise
-        self._receipts.append(receipt)
-        if receipt.outcome not in (Outcome.DONE, Outcome.ALREADY) or (
-                step.postcondition is not None and not receipt.verified):
-            raise _invalid("recording", "operation did not confirm its effect")
+        finally:
+            self._receipts.extend(sent)
         self._steps.append(step)
         self._failed = False
-        return receipt
+        return sent[-1]
 
-    def press(self, *, role: str, postcondition: Postcondition, title: str | None = None,
-              identifier: str | None = None, description: str | None = None) -> Receipt:
+    def _target(self, role: str, title: str | None, identifier: str | None, description: str | None,
+                loose: bool, within: _Within, index: int | None) -> _Locator:
+        """A target by its label, or by its ``index`` among the controls of
+        its role inside ``within``, which the route saves with how many
+        there are now."""
+        if index is None:
+            return _locator(role, title, identifier, description, loose=loose, within=within)
+        _text(role, "target.role")
+        scope = _within(within)
+        if scope is None or loose or (title, identifier, description) != (None, None, None):
+            raise _invalid("index", "counts controls of the role inside within=, in place of a label")
+        _count(index, "index")
+        routes = self._routes
+        tree = routes._tree(self._identity.pid, enhance=True)
+        scopes = tree.find(scope, routes._role_of)
+        if len(scopes) != 1:
+            raise _invalid("within", f"matches {len(scopes)} controls; it must match one")
+        role_ax = routes._role_of(role)
+        count = sum(1 for at in tree.inside(scopes[0])
+                    if role_ax is None or tree.nodes[at].get("role") == role_ax)
+        if index >= count:
+            raise _invalid("index", f"there are {count} controls of that role inside within=")
+        return _Locator(role, within=scope, position=(index, count))
+
+    def _expectation(self, postcondition: Postcondition | _Check | None) -> _Check | None:
+        return None if postcondition is None else _condition(postcondition, self._app)
+
+    def press(self, *, role: str, postcondition: Postcondition | _Check, title: str | None = None,
+              identifier: str | None = None, description: str | None = None, loose: bool = False,
+              within: _Within = None, index: int | None = None) -> Receipt:
         self._begin()
-        return self._apply(_Press(_locator(role, title, identifier, description),
+        return self._apply(_Press(self._target(role, title, identifier, description, loose, within, index),
                                   _condition(postcondition, self._app)))
 
-    def set(self, value: bool | float, *, role: str, title: str | None = None,
-            identifier: str | None = None, description: str | None = None,
-            attribute: str = "AXValue", postcondition: Postcondition | None = None) -> Receipt:
+    def click(self, *, role: str, postcondition: Postcondition | _Check, title: str | None = None,
+              identifier: str | None = None, description: str | None = None, loose: bool = False,
+              within: _Within = None, index: int | None = None) -> Receipt:
+        """Click the center of the control, for one that ignores a press."""
         self._begin()
-        return self._apply(_Set(_locator(role, title, identifier, description), _value(value),
-            _text(attribute, "attribute"),
-            None if postcondition is None else _condition(postcondition, self._app)))
+        return self._apply(_Click(self._target(role, title, identifier, description, loose, within, index),
+                                  _condition(postcondition, self._app)))
+
+    def reveal(self, *, role: str, title: str | None = None, identifier: str | None = None,
+               description: str | None = None, loose: bool = False, within: _Within = None,
+               index: int | None = None) -> Receipt:
+        """Scroll the control into view."""
+        self._begin()
+        return self._apply(_Reveal(self._target(role, title, identifier, description, loose, within, index)))
+
+    def set(self, value: bool | float | str | None = None, *, role: str, title: str | None = None,
+            identifier: str | None = None, description: str | None = None,
+            attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None,
+            parameter: str | None = None, loose: bool = False, within: _Within = None,
+            index: int | None = None) -> Receipt:
+        """Converge ``attribute`` to ``value``, a boolean, number or text, or
+        to the text supplied as input ``parameter``. Text on a pop up button
+        chooses the item of that title."""
+        self._begin()
+        if (value is None) == (parameter is None):
+            raise _invalid("value", "set takes a value or a parameter")
+        desired = _Input(_text(parameter, "parameter")) if parameter is not None else (
+            _text(value, "value") if isinstance(value, str) else _value(value))
+        return self._apply(_Set(self._target(role, title, identifier, description, loose, within, index),
+                                desired, _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def toggle(self, desired: bool, *, role: str, title: str | None = None,
                identifier: str | None = None, description: str | None = None,
-               attribute: str = "AXValue", postcondition: Postcondition | None = None) -> Receipt:
+               attribute: str = "AXValue", postcondition: Postcondition | _Check | None = None) -> Receipt:
         self._begin()
         if not isinstance(desired, bool):
             raise _invalid("value", "toggle requires a boolean")
         return self._apply(_Toggle(_locator(role, title, identifier, description), desired,
-            _text(attribute, "attribute"),
-            None if postcondition is None else _condition(postcondition, self._app)))
+            _text(attribute, "attribute"), self._expectation(postcondition)))
 
     def fill(self, parameter: str, *, role: str = "text field", title: str | None = None,
              identifier: str | None = None, description: str | None = None,
-             postcondition: Postcondition | None = None) -> Receipt:
+             postcondition: Postcondition | _Check | None = None) -> Receipt:
         self._begin()
-        _text(parameter, "parameter")
-        if parameter not in self._inputs:
-            raise _invalid("inputs", "fill requires a supplied parameter")
-        return self._apply(_Fill(_locator(role, title, identifier, description), parameter,
-            None if postcondition is None else _condition(postcondition, self._app)))
+        return self._apply(_Fill(_locator(role, title, identifier, description),
+                                 _text(parameter, "parameter"), self._expectation(postcondition)))
 
-    def key(self, key: str, *, postcondition: Postcondition) -> Receipt:
+    def key(self, key: str, *, postcondition: Postcondition | _Check) -> Receipt:
         self._begin()
         return self._apply(_Key(_text(key, "key"), _condition(postcondition, self._app)))
+
+    def type(self, text: str | None = None, *, parameter: str | None = None,
+             postcondition: Postcondition | _Check | None = None) -> Receipt:
+        """Type ``text`` into the focused field, or the text supplied as
+        input ``parameter``."""
+        self._begin()
+        if (text is None) == (parameter is None):
+            raise _invalid("text", "type takes text or a parameter")
+        typed = _Input(_text(parameter, "parameter")) if parameter is not None else _text(text, "text")
+        return self._apply(_Type(typed, self._expectation(postcondition)))
+
+    def menu(self, path: str, *, postcondition: Postcondition | _Check) -> Receipt:
+        self._begin()
+        return self._apply(_Menu(_text(path, "path"), _condition(postcondition, self._app)))
+
+    def menu_search(self, text: str, *, postcondition: Postcondition | _Check) -> Receipt:
+        """Choose the one menu item that best matches ``text``, as
+        `Operations.menu_search` does."""
+        self._begin()
+        return self._apply(_MenuSearch(_text(text, "text"), _condition(postcondition, self._app)))
+
+    def status_item(self, path: str | None = None, *, name: str | None = None,
+                    postcondition: Postcondition | _Check) -> Receipt:
+        """Press the app's status item, or the item ``path`` names in its menu."""
+        self._begin()
+        return self._apply(_StatusItem(path, name, _condition(postcondition, self._app)))
+
+    def window(self, action: str, *, title: str | None = None, identifier: str | None = None,
+               description: str | None = None, loose: bool = False,
+               postcondition: Postcondition | _Check | None = None) -> Receipt:
+        """Close, minimize or zoom the one window of that title, identifier or description."""
+        self._begin()
+        if action not in _WINDOW_BUTTONS:
+            raise _invalid("action", f"requires one of {', '.join(_WINDOW_BUTTONS)}")
+        return self._apply(_Window(action, _locator("AXWindow", title, identifier, description, loose=loose),
+                                   self._expectation(postcondition)))

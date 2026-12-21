@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_ops import FakeHost, FormHost, _SleepClock
@@ -17,11 +18,13 @@ from macos_harness import (
     MacOSError,
     OperationError,
     Outcome,
+    Present,
     equals,
     gone,
     present,
 )
-from macos_harness.macos import MacOS, _AppIdentity
+from macos_harness.controls import Accessibility
+from macos_harness.macos import _AX_SEARCH_ROLES, MacOS, _AppIdentity
 from macos_harness.ops import Operations
 from macos_harness.routes import Routes
 
@@ -160,7 +163,7 @@ def test_a_bad_later_step_is_rejected_before_the_first_mutation(host: RouteHost)
     path = record_navigation(host)
     data = json.loads(path.read_text())
     data["steps"][2] = {"verb": "set", "target": data["steps"][2]["target"],
-                        "value": "route-secret-canary", "attribute": "AXValue", "expect": None}
+                        "value": ["not", "a", "value"], "attribute": "AXValue", "expect": None}
     path.write_text(json.dumps(data))
 
     result = host.route.run("navigate", app=_APP)
@@ -186,7 +189,7 @@ def test_a_watched_secret_step_stops_the_run_for_the_person_before_later_steps(h
     assert host.pressed_pages == [0]
 
 
-def test_caught_string_recording_attempt_does_not_replace_a_saved_route(host: RouteHost) -> None:
+def test_caught_bad_value_recording_attempt_does_not_replace_a_saved_route(host: RouteHost) -> None:
     path = record_navigation(host)
     original = path.read_bytes()
 
@@ -197,7 +200,7 @@ def test_caught_string_recording_attempt_does_not_replace_a_saved_route(host: Ro
                           goal=present(role="button", identifier="page-0")) as rec,
         pytest.raises(MacOSError, match="only boolean and numeric"),
     ):
-        rec.set("route-secret-canary", role="button", identifier="value")
+        rec.set(["not", "a", "value"], role="button", identifier="value")
 
     assert path.read_bytes() == original
     assert host.value is False
@@ -498,6 +501,544 @@ def test_watching_lasts_until_the_person_stops_it_by_default(
     assert asked["timeout"] is None
 
 
+# --- an app of controls, for the steps that act on one control -----------
+
+
+class _Node:
+    """One control of `_Desk`'s app: its accessibility attributes by AX
+    name, its frame, its children, and what pressing or clicking it does."""
+
+    def __init__(self, role: str, *children: _Node, frame: tuple[float, float, float, float] = (10, 10, 80, 20),
+                 press: Callable[[], None] | None = None, click: Callable[[], None] | None = None,
+                 **attributes: object) -> None:
+        self.role = role
+        self.children = list(children)
+        self.parent: _Node | None = None
+        for child in children:
+            child.parent = self
+        self.frame = dict(zip(("x", "y", "width", "height"), map(float, frame), strict=True))
+        self.press = press
+        self.click = click
+        self.attributes = attributes
+
+    def add(self, *children: _Node) -> None:
+        for child in children:
+            child.parent = self
+            self.children.append(child)
+
+
+_FIELDS = {"title": "AXTitle", "description": "AXDescription", "identifier": "AXIdentifier",
+           "subrole": "AXSubrole"}
+
+
+class _Desk(FakeHost):
+    """The app the operations reach through the host interface: a window
+    "Demo" of `_Node`s, the menu items in ``menus`` and what a menu search
+    finds. Each press, click, key, typed text and pick goes on ``log`` and
+    shows as the title of the static text ``last``."""
+
+    def __init__(self, *controls: _Node) -> None:
+        super().__init__()
+        self.clock = _SleepClock()
+        self.do = Operations(self, _monotonic=self.clock.monotonic, _sleep=self.clock.sleep)
+        self.route = Routes(self)
+        self.identity = _AppIdentity(41, _APP, 1000.0, "Demo", None)
+        self.ax = SimpleNamespace(_search_key=Accessibility._search_key)
+        self.log: list[str] = []
+        self.last = _Node("AXStaticText", AXIdentifier="last", AXTitle="start")
+        self.window = _Node("AXWindow", self.last, *controls, frame=(0, 0, 800, 600), AXTitle="Demo")
+        self.app = _Node("AXApplication", self.window)
+        self.menus: dict[tuple[str, tuple[str | None, ...]], str] = {
+            ("AXMenuBar", ("File", "New Note")): "new note",
+            ("AXExtrasMenuBar", (None,)): "opened status item",
+            ("AXExtrasMenuBar", (None, "Open Demo")): "opened demo",
+        }
+        self.searches: dict[str, list[tuple[str, ...]]] = {"new note": [("File", "New Note")]}
+        self.aimed: _Node | None = None
+
+    def did(self, what: str) -> None:
+        self.log.append(what)
+        self.last.attributes["AXTitle"] = what
+
+    def button(self, what: str, **attributes: object) -> _Node:
+        return _Node("AXButton", press=lambda: self.did(what), **attributes)
+
+    # identity and person
+
+    def _process_identity(self, query: str | int) -> _AppIdentity:
+        return self.identity
+
+    def _bundle_version(self, path: str | None) -> tuple[str | None, str | None]:
+        return "1", "10"
+
+    def handoff(self, *, reason: HandoffReason | str, app: str | int) -> HumanHandoff:
+        return HumanHandoff(reason=HandoffReason(reason), target_is_frontmost=app == self.identity.pid)
+
+    # the tree
+
+    def _walk(self) -> list[tuple[_Node, int]]:
+        found: list[tuple[_Node, int]] = []
+        pending = [(self.app, 0)]
+        while pending:
+            node, depth = pending.pop()
+            found.append((node, depth))
+            pending.extend((child, depth + 1) for child in reversed(node.children))
+        return found
+
+    def _index(self, node: _Node) -> int:
+        return self._remember_element(node)
+
+    def _shown(self, node: _Node) -> bool:
+        frame = node.frame
+        if frame["width"] <= 0 or frame["height"] <= 0:
+            return False
+        holder = node.parent
+        while holder is not None:
+            if holder.role in ("AXScrollArea", "AXWindow"):
+                outer = holder.frame
+                if not (frame["y"] < outer["y"] + outer["height"] and outer["y"] < frame["y"] + frame["height"]):
+                    return False
+            holder = holder.parent
+        return True
+
+    def _match(self, node: _Node) -> dict[str, object]:
+        return {"element_index": self._index(node), "pid": 41, "role": node.role, "frame": dict(node.frame),
+                "app": dict(self.app_info), "actions": ["AXPress"] if node.press else [],
+                **{field: node.attributes.get(attribute) for field, attribute in _FIELDS.items()}}
+
+    def get_app_state(self, app: int, **options: object) -> dict[str, object]:
+        nodes = [{**self._match(node), "depth": depth} for node, depth in self._walk()]
+        return {"nodes": nodes, "coverage": {"complete": True}}
+
+    def _candidates(self, query: Mapping[str, object]) -> list[_Node]:
+        key = str(query.get("search_key", "AXAnyTypeSearchKey"))
+        role = None if key == "AXAnyTypeSearchKey" else _AX_SEARCH_ROLES.get(key, key)
+        return [node for node, _ in self._walk()
+                if (role is None or node.role == role)
+                and all(node.attributes.get(attribute) == query[field]
+                        for field, attribute in _FIELDS.items() if query.get(field) is not None)
+                and (not query.get("visible_only", True) or self._shown(node))]
+
+    def ax_wait(self, **query: object) -> dict[str, object]:
+        found = self._candidates(query)
+        if len(found) > 1:
+            raise MacOSError(f"AX wait found {len(found)} matches", code=ErrorCode.BAD_REQUEST,
+                             details={"count": len(found)})
+        if not found:
+            timeout = float(query.get("timeout", 5.0))
+            self.clock.sleep(timeout)
+            raise MacOSError("No matching control", code=ErrorCode.TIMEOUT,
+                             details={"timeout": timeout, "polls": 1, "query": {}})
+        return self._match(found[0])
+
+    def ax_wait_gone(self, **query: object) -> None:
+        if self._candidates(query):
+            timeout = float(query.get("timeout", 5.0))
+            self.clock.sleep(timeout)
+            raise MacOSError("Still there", code=ErrorCode.TIMEOUT,
+                             details={"timeout": timeout, "consecutive_empty_polls": 0})
+
+    def ax_press(self, **query: object) -> dict[str, object]:
+        match = self.ax_wait(**query)
+        self.perform_action(int(match["element_index"]))
+        return match
+
+    def _element(self, element_index: int | Mapping[str, object]) -> object:
+        if isinstance(element_index, Mapping):
+            element_index = int(element_index["element_index"])
+        return self.elements[element_index]
+
+    def _element_pid(self, element: int | Mapping[str, object]) -> int | None:
+        return 41
+
+    def perform_action(self, element_index: int | Mapping[str, object], action: str = "AXPress") -> None:
+        node = self._element(element_index)
+        if node.press is None:
+            raise MacOSError("The control has no AXPress", code=ErrorCode.UNSUPPORTED_OP)
+        node.press()
+
+    def get(self, element_index: int | Mapping[str, object], attribute: str = "AXValue") -> object:
+        return self._element(element_index).attributes.get(attribute)
+
+    def set(self, element_index: int | Mapping[str, object], value: object, attribute: str = "AXValue") -> None:
+        node = self._element(element_index)
+        node.attributes[attribute] = value
+        self.log.append(f"set {node.attributes.get('AXIdentifier') or node.attributes.get('AXTitle')} {value}")
+
+    # pointer, scrolling and windows
+
+    def _element_point(self, element: object, pid: int, *, within: float) -> tuple[float, float]:
+        self.aimed = self._element(element)
+        frame = self.aimed.frame
+        return frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2
+
+    def _require_uncovered(self, element: object, pid: int, point: object, window_id: int) -> None:
+        return None
+
+    def _post_click(self, pid: int, point: tuple[float, float], window: object, *, button: str,
+                    clicks: int) -> None:
+        assert self.aimed is not None
+        action = self.aimed.click or self.aimed.press
+        if action is not None:
+            action()
+
+    def _reveal_target(self, element: object, pid: int) -> tuple[int, int | None]:
+        node = self._element(element)
+        area = node.parent
+        while area is not None and area.role != "AXScrollArea":
+            area = area.parent
+        return self._index(node), None if area is None else self._index(area)
+
+    def _reveal(self, node: int, area: int | None, pid: int, deadline: object) -> dict[str, object]:
+        shown = self.elements[node]
+        if area is not None:
+            shown.frame["y"] = self.elements[area].frame["y"] + 5
+        self.log.append(f"revealed {shown.attributes.get('AXTitle')}")
+        return dict(shown.frame)
+
+    def windows(self, app: object = None, **options: object) -> list[dict[str, object]]:
+        return [{"window_id": 7000 + index, "title": window.attributes.get("AXTitle"),
+                 "bounds": dict(window.frame)}
+                for index, window in enumerate(self.app.children)]
+
+    def _window_button(self, pid: int, action: str, *, window_id: int | None,
+                       window_index: int) -> tuple[int, dict[str, object]]:
+        entry = next(entry for entry in self.windows() if entry["window_id"] == window_id)
+        window = self.app.children[int(entry["window_id"]) - 7000]
+
+        def close() -> None:
+            self.app.children.remove(window)
+            self.log.append(f"{action} {window.attributes.get('AXTitle')}")
+
+        return self._index(_Node("AXButton", press=close)), entry
+
+    def _window_done(self, window: Mapping[str, object], action: str) -> bool:
+        return all(entry["title"] != window["title"] for entry in self.windows())
+
+    def _window_sheet(self, button: int) -> None:
+        return None
+
+    # menus, keys and text
+
+    def _menu_item(self, pid: int, steps: Sequence[str | None], *, bar: str) -> dict[str, object]:
+        what = self.menus.get((bar, tuple(steps)))
+        if what is None:
+            raise MacOSError("No such menu item", code=ErrorCode.ELEMENT_UNKNOWN)
+        item = _Node("AXMenuItem", press=lambda: self.did(what), AXTitle=steps[-1])
+        return {**self._match(item), "enabled": True}
+
+    def _menu_find(self, pid: int, text: str) -> tuple[dict[str, object], dict[str, object]]:
+        paths = self.searches.get(text.casefold(), [])
+        if len(paths) != 1:
+            raise MacOSError(f"{len(paths)} menu items match {text!r}",
+                             code=ErrorCode.BAD_REQUEST if paths else ErrorCode.ELEMENT_UNKNOWN,
+                             details={"count": len(paths)})
+        return self._menu_item(pid, paths[0], bar="AXMenuBar"), {"steps": list(paths[0])}
+
+    def key(self, key: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+        self.did(f"key {key}")
+
+    def type(self, text: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+        self.did(f"typed {text}")
+
+
+def _said(what: str) -> Present:
+    return present(role="AXStaticText", title=what)
+
+
+def _desk_route(desk: _Desk, name: str, record: Callable[[object], object], *,
+                goal: object, inputs: dict[str, str] | None = None) -> dict[str, object]:
+    """Record ``name`` from the app's start, put the app back, and return the
+    saved file's contents."""
+    with desk.route.record(name, app=_APP, entry=_said("start"), goal=goal, inputs=inputs) as rec:
+        record(rec)
+    desk.last.attributes["AXTitle"] = "start"
+    desk.log.clear()
+    return json.loads(rec.path.read_text())
+
+
+@pytest.fixture
+def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[..., _Desk]:
+    monkeypatch.setenv("MACOS_HARNESS_HOME", str(tmp_path))
+    return _Desk
+
+
+def test_a_click_step_round_trips_and_clicks_nothing_once_its_control_is_gone(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    canvas = _Node("AXImage", click=lambda: app.did("drew"), AXDescription="Canvas")
+    app.window.add(canvas)
+    saved = _desk_route(app, "draw", lambda rec: rec.click(role="image", description="Canvas",
+                                                            postcondition=_said("drew")), goal=_said("drew"))
+
+    done = app.route.run("draw", app=_APP)
+    app.window.children.remove(canvas)
+    app.last.attributes["AXTitle"] = "start"
+    diverged = app.route.run("draw", app=_APP)
+
+    assert saved["steps"][0]["verb"] == "click"
+    assert (done.status, [receipt.op for receipt in done.steps_run]) == ("done", ["click"])
+    assert (diverged.status, diverged.at, app.log) == ("diverged", "steps[0]", ["drew"])
+
+
+def test_a_reveal_step_scrolls_its_control_into_view_before_the_press(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    far = app.button("pressed far", AXTitle="Far")
+    far.frame["y"] = 900
+    area = _Node("AXScrollArea", far, frame=(0, 100, 800, 200))
+    app.window.add(area)
+
+    def record(rec: object) -> None:
+        rec.reveal(role="button", title="Far")
+        rec.press(role="button", title="Far", postcondition=_said("pressed far"))
+
+    saved = _desk_route(app, "far", record, goal=_said("pressed far"))
+    far.frame["y"] = 900
+    done = app.route.run("far", app=_APP)
+    area.children.remove(far)
+    app.last.attributes["AXTitle"] = "start"
+    diverged = app.route.run("far", app=_APP)
+
+    assert [step["verb"] for step in saved["steps"]] == ["reveal", "press"]
+    assert (done.status, app.log[:2]) == ("done", ["revealed Far", "pressed far"])
+    assert (diverged.status, diverged.at, len(app.log)) == ("diverged", "steps[0]", 2)
+
+
+def test_a_window_step_closes_the_one_window_of_its_title(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    gone_window = gone(role="window", title="Demo")
+    saved = _desk_route(app, "close", lambda rec: rec.window("close", title="Demo"), goal=gone_window)
+    app.app.add(app.window)
+    done = app.route.run("close", app=_APP)
+    twin = _Node("AXWindow", frame=(0, 0, 800, 600), AXTitle="Demo")
+    app.app.add(app.window, twin)
+    diverged = app.route.run("close", app=_APP)
+
+    assert saved["steps"][0] | {"expect": None} == {
+        "verb": "window", "action": "close", "expect": None,
+        "target": {"role": "AXWindow", "field": "title", "value": "Demo"}}
+    assert (done.status, app.log) == ("done", ["close Demo"])
+    assert (diverged.status, diverged.at, app.log) == ("diverged", "steps[0]", ["close Demo"])
+
+
+def _refuse_typing(app: _Desk) -> None:
+    app.secret_refusal = MacOSError("Secure input is on", code=ErrorCode.UNSUPPORTED_OP,
+                                    details={"reason": "secure_input_elsewhere"})
+
+
+@pytest.mark.parametrize(
+    ("record", "verb", "what", "breaks"),
+    [
+        (lambda rec: rec.status_item("Open Demo", postcondition=_said("opened demo")), "status_item",
+         "opened demo", lambda app: app.menus.pop(("AXExtrasMenuBar", (None, "Open Demo")))),
+        (lambda rec: rec.menu_search("New Note", postcondition=_said("new note")), "menu_search",
+         "new note", lambda app: app.searches["new note"].append(("Note", "New Note"))),
+        (lambda rec: rec.menu("File > New Note", postcondition=_said("new note")), "menu",
+         "new note", lambda app: app.menus.pop(("AXMenuBar", ("File", "New Note")))),
+        (lambda rec: rec.type("hello", postcondition=_said("typed hello")), "type", "typed hello",
+         _refuse_typing),
+    ],
+    ids=["status-item", "menu-search", "menu", "type"],
+)
+def test_menu_status_item_and_typed_steps_round_trip_and_stop_where_the_app_changed(
+    desk: Callable[..., _Desk], record: Callable[[object], object], verb: str, what: str,
+    breaks: Callable[[_Desk], object],
+) -> None:
+    app = desk()
+    saved = _desk_route(app, "steps", record, goal=_said(what))
+
+    done = app.route.run("steps", app=_APP)
+    app.last.attributes["AXTitle"] = "start"
+    app.log.clear()
+    breaks(app)
+    diverged = app.route.run("steps", app=_APP)
+
+    assert saved["steps"][0]["verb"] == verb
+    assert (done.status, [receipt.op for receipt in done.steps_run]) == ("done", [verb])
+    assert (diverged.status, diverged.at, app.log) == ("diverged", "steps[0]", [])
+
+
+def test_typed_text_from_an_input_is_saved_by_name_and_typed_from_each_run(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    saved = _desk_route(app, "search", lambda rec: rec.type(parameter="query",
+                                                            postcondition=present(role="AXStaticText", identifier="last")),
+                        goal=present(role="AXStaticText", identifier="last"),
+                        inputs={"query": "recorded-query-canary"})
+
+    result = app.route.run("search", app=_APP, inputs={"query": "harbor"})
+    refused = app.route.run("search", app=_APP)
+
+    assert "recorded-query-canary" not in json.dumps(saved)
+    assert saved["steps"][0]["parameter"] == "query"
+    assert app.route.list(app=_APP)[0]["inputs"] == ["query"]
+    assert (result.status, app.log) == ("done", ["typed harbor"])
+    assert refused.status == "invalid"
+
+
+def test_set_puts_text_in_a_field_and_hands_a_secure_field_to_the_person(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    name = _Node("AXTextField", AXIdentifier="name", AXValue="")
+    password = _Node("AXTextField", AXIdentifier="password", AXSubrole="AXSecureTextField", AXValue="")
+    app.window.add(name, password)
+    with app.route.record("name", app=_APP, entry=_said("start"), inputs={"name": "recorded-name-canary"},
+                          goal=present(role="text field", identifier="name")) as rec:
+        rec.set(parameter="name", role="text field", identifier="name")
+        with pytest.raises(MacOSError, match="secure field"):
+            rec.set("hunter2", role="text field", identifier="password")
+    data = json.loads(rec.path.read_text())
+    data["steps"].append({**data["steps"][0], "target": {"role": "text field", "field": "identifier",
+                                                          "value": "password"}})
+    rec.path.write_text(json.dumps(data))
+
+    result = app.route.run("name", app=_APP, inputs={"name": "Ada"})
+
+    assert "hunter2" not in rec.path.read_text() and "recorded-name-canary" not in rec.path.read_text()
+    assert (result.status, result.at, name.attributes["AXValue"], password.attributes["AXValue"]) == (
+        "handoff", "steps[1]", "Ada", "")
+
+
+def test_set_chooses_a_pop_up_item_and_does_nothing_when_it_already_reads_it(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+
+    def open_menu() -> None:
+        def item(title: str) -> _Node:
+            def choose() -> None:
+                popup.attributes["AXValue"] = title
+                popup.children.clear()
+                app.did(f"chose {title}")
+            return _Node("AXMenuItem", press=choose, AXTitle=title)
+        popup.add(_Node("AXMenu", item("Light"), item("Dark")))
+        app.log.append("opened")
+
+    popup = _Node("AXPopUpButton", press=open_menu, AXTitle="Theme", AXValue="Light")
+    app.window.add(popup)
+    saved = _desk_route(app, "theme", lambda rec: rec.set(parameter="theme", role="pop up button", title="Theme"),
+                        goal=present(role="pop up button", title="Theme"), inputs={"theme": "Dark"})
+    popup.attributes["AXValue"] = "Light"
+
+    done = app.route.run("theme", app=_APP, inputs={"theme": "Dark"})
+    chosen = list(app.log)
+    app.log.clear()
+    app.last.attributes["AXTitle"] = "start"
+    again = app.route.run("theme", app=_APP, inputs={"theme": "Dark"})
+    missing = app.route.run("theme", app=_APP, inputs={"theme": "Sepia"})
+
+    assert saved["steps"][0]["parameter"] == "theme"
+    assert (done.status, chosen, popup.attributes["AXValue"]) == ("done", ["opened", "chose Dark"], "Dark")
+    assert (again.status, [receipt.op for receipt in again.steps_run]) == ("done", ["expect"])
+    assert (missing.status, app.log, popup.attributes["AXValue"]) == ("diverged", ["opened"], "Dark")
+
+
+def _deletes(app: _Desk) -> tuple[_Node, _Node]:
+    account = _Node("AXGroup", app.button("deleted account", AXTitle="Delete"), AXTitle="Account")
+    device = _Node("AXGroup", app.button("deleted device", AXTitle="Delete"), AXTitle="Device")
+    app.window.add(account, device)
+    return account, device
+
+
+def test_a_label_inside_a_named_control_finds_its_one_twin_and_refuses_two(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    _deletes(app)
+    with pytest.raises(OperationError, match="2 matches"):
+        app.do.press(role="button", title="Delete", app=41)
+    saved = _desk_route(app, "account", lambda rec: rec.press(
+        role="button", title="Delete", within={"role": "group", "title": "Account"},
+        postcondition=_said("deleted account")), goal=_said("deleted account"))
+
+    done = app.route.run("account", app=_APP)
+    app.last.attributes["AXTitle"] = "start"
+    app.log.clear()
+    app.window.add(_Node("AXGroup", app.button("deleted second account", AXTitle="Delete"), AXTitle="Account"))
+    refused = app.route.run("account", app=_APP)
+
+    assert saved["steps"][0]["target"]["within"] == {"role": "group", "field": "title", "value": "Account"}
+    assert (done.status, done.steps_run[0].acted) == ("done", Acted.YES)
+    assert (refused.status, refused.error["code"], app.log) == ("diverged", ErrorCode.BAD_REQUEST, [])
+
+
+@pytest.mark.parametrize(
+    ("now", "status", "pressed"),
+    [("Inbox (12)", "done", ["opened inbox"]), ("Inbox (3)", "done", ["opened inbox"]),
+     ("Outbox (3)", "diverged", [])],
+    ids=["count-changed", "same-count", "other-label"],
+)
+def test_a_loose_label_lets_its_numbers_change(desk: Callable[..., _Desk], now: str, status: str,
+                                               pressed: list[str]) -> None:
+    app = desk()
+    inbox = app.button("opened inbox", AXTitle="Inbox (3)")
+    app.window.add(inbox)
+    _desk_route(app, "inbox", lambda rec: rec.press(role="button", title="Inbox (3)", loose=True,
+                                                    postcondition=_said("opened inbox")),
+                goal=_said("opened inbox"))
+    inbox.attributes["AXTitle"] = now
+
+    result = app.route.run("inbox", app=_APP, timeout=1)
+
+    assert (result.status, app.log) == (status, pressed)
+
+
+def test_a_loose_label_matching_two_controls_presses_neither(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    app.window.add(app.button("opened inbox", AXTitle="Inbox (3)"))
+    _desk_route(app, "inbox", lambda rec: rec.press(role="button", title="Inbox (3)", loose=True,
+                                                    postcondition=_said("opened inbox")),
+                goal=_said("opened inbox"))
+    app.window.add(app.button("opened other inbox", AXTitle="Inbox (40)"))
+
+    result = app.route.run("inbox", app=_APP)
+
+    assert (result.status, result.error["code"], app.log) == ("diverged", ErrorCode.BAD_REQUEST, [])
+
+
+def test_a_position_among_its_role_presses_that_one_and_refuses_once_the_count_changes(
+    desk: Callable[..., _Desk],
+) -> None:
+    app = desk()
+    toolbar = _Node("AXGroup", *(app.button(f"tool {index}") for index in range(3)), AXTitle="Toolbar")
+    app.window.add(toolbar)
+    saved = _desk_route(app, "tool", lambda rec: rec.press(
+        role="button", within={"role": "group", "title": "Toolbar"}, index=1,
+        postcondition=_said("tool 1")), goal=_said("tool 1"))
+
+    done = app.route.run("tool", app=_APP)
+    app.last.attributes["AXTitle"] = "start"
+    app.log.clear()
+    toolbar.add(app.button("tool 3"))
+    refused = app.route.run("tool", app=_APP, timeout=1)
+
+    assert saved["steps"][0]["target"]["position"] == {"index": 1, "of": 3}
+    assert (done.status, done.steps_run[0].acted) == ("done", Acted.YES)
+    assert (refused.status, refused.at, app.log) == ("diverged", "steps[0]", [])
+
+
+@pytest.mark.parametrize(
+    ("kind", "now", "status"),
+    [("present", "12 unread", "done"), ("present", "no mail", "diverged"),
+     ("gone", "no mail", "done"), ("gone", "12 unread", "diverged")],
+)
+def test_a_loose_goal_inside_a_named_control_checks_the_one_control_it_finds(
+    desk: Callable[..., _Desk], kind: str, now: str, status: str,
+) -> None:
+    app = desk()
+    counter = _Node("AXStaticText", AXTitle="3 unread")
+    app.window.add(_Node("AXGroup", counter, AXTitle="Mail"),
+                   _Node("AXGroup", _Node("AXStaticText", AXTitle="9 unread"), AXTitle="Chat"),
+                   app.button("refreshed", AXTitle="Refresh"))
+    goal = getattr(app.route, kind)(role="static text", title="3 unread", loose=True,
+                                    within={"role": "group", "title": "Mail"}, timeout=1)
+    refresh = {"present": "12 unread", "gone": "no mail"}[kind]
+    app.window.children[-1].press = lambda: counter.attributes.update(AXTitle=refresh)
+    saved = _desk_route(app, "mail", lambda rec: rec.press(role="button", title="Refresh",
+                                                           postcondition=goal), goal=goal)
+    counter.attributes["AXTitle"] = "3 unread" if kind == "gone" else "no mail"
+    app.window.children[-1].press = lambda: counter.attributes.update(AXTitle=now)
+
+    result = app.route.run("mail", app=_APP)
+
+    assert saved["goal"]["target"] == {"role": "static text", "field": "title", "value": "3 unread",
+                                       "loose": True, "within": {"role": "group", "field": "title", "value": "Mail"}}
+    assert (result.status, result.check.op) == (status, "expect")
+
+
 def test_list_names_a_route_file_that_does_not_load_and_lists_the_rest(host: RouteHost) -> None:
     folder = record_navigation(host).parent
     (folder / "broken.json").write_text("{not json")
@@ -507,3 +1048,50 @@ def test_list_names_a_route_file_that_does_not_load_and_lists_the_rest(host: Rou
 
     assert [(entry["name"], entry.get("error", {}).get("code")) for entry in listed] == [
         ("Bad Name", ErrorCode.BAD_REQUEST), ("broken", ErrorCode.BAD_REQUEST), ("navigate", None)]
+
+
+# A route file as the harness saved it before clicks, reveals, windows,
+# status items, menu searches and flexible matching.
+_SAVED_BEFORE = {
+    "schema": 1, "name": "older", "app": _APP,
+    "recorded": {"at": "2026-12-01T10:00:00.000+00:00", "app_name": "Demo", "version": "1", "build": "10"},
+    "entry": {"kind": "present", "target": {"role": "AXStaticText", "field": "title", "value": "start"},
+              "timeout": None, "interval": 0.1, "visible_only": True},
+    "goal": {"kind": "present", "target": {"role": "AXStaticText", "field": "title", "value": "typed hi"},
+             "timeout": None, "interval": 0.1, "visible_only": True},
+    "steps": [
+        {"verb": "press", "target": {"role": "button", "field": "title", "value": "Go"},
+         "expect": {"kind": "present", "target": {"role": "AXStaticText", "field": "title", "value": "went"},
+                    "timeout": None, "interval": 0.1, "visible_only": True}},
+        {"verb": "toggle", "target": {"role": "checkbox", "field": "identifier", "value": "keep"},
+         "value": True, "attribute": "AXValue", "expect": None},
+        {"verb": "set", "target": {"role": "AXTextField", "field": "identifier", "value": "name"},
+         "value": True, "attribute": "AXFocused",
+         "expect": {"kind": "equals", "target": {"role": "AXTextField", "field": "identifier", "value": "name"},
+                    "timeout": None, "interval": 0.1, "visible_only": True, "attribute": "AXFocused",
+                    "value": True}},
+        {"verb": "key", "key": "cmd+n",
+         "expect": {"kind": "present", "target": {"role": "AXStaticText", "field": "title", "value": "key cmd+n"},
+                    "timeout": None, "interval": 0.1, "visible_only": True}},
+        {"verb": "menu", "path": "File > New Note",
+         "expect": {"kind": "present", "target": {"role": "AXStaticText", "field": "title", "value": "new note"},
+                    "timeout": None, "interval": 0.1, "visible_only": True}},
+        {"verb": "type", "text": "hi", "expect": None},
+    ],
+}
+
+
+def test_a_route_saved_before_these_steps_still_loads_and_runs(desk: Callable[..., _Desk]) -> None:
+    app = desk()
+    keep = _Node("AXCheckBox", AXIdentifier="keep", AXValue=False)
+    keep.press = lambda: keep.attributes.update(AXValue=True)
+    app.window.add(app.button("went", AXTitle="Go"), keep, _Node("AXTextField", AXIdentifier="name"))
+    folder = app.route._path("older", _APP).parent
+    folder.mkdir(parents=True)
+    (folder / "older.json").write_text(json.dumps(_SAVED_BEFORE))
+
+    result = app.route.run("older", app=_APP)
+
+    assert (result.status, result.error) == ("done", None)
+    assert app.log == ["went", "set name True", "key cmd+n", "new note", "typed hi"]
+    assert keep.attributes["AXValue"] is True

@@ -42,6 +42,21 @@ follows [Semantic Versioning](https://semver.org/).
   app answered with an AX error is never clicked too: the error names
   the `mac.click(element=..., app=...)` call to send once a look shows
   nothing happened.
+- Routes can click a control at its center, scroll one into view, close,
+  minimize or zoom a window, open a status item or pick from its menu, and
+  search the menus, through `rec.click`, `reveal`, `window`, `status_item`
+  and `menu_search`; `rec.type` and `rec.menu` record typing and menu
+  picks. `mac.route.watch` keeps these from what the person does, and a
+  keyboard shortcut of exactly one menu item as a search for it.
+- A route finds a control whose label changes its numbers or dates
+  (`loose=True`), a label inside a named control (`within=`), or a
+  control's place among others of its role there (`index=`); conditions
+  take the same through `mac.route.present`, `gone` and `equals`. A run
+  that finds two controls, or a list whose count changed, stops without
+  acting.
+- A route's `set` takes text, and on a pop up button chooses the item of
+  that title. Typed and set text can come from a run's `inputs`, saved
+  only by name; a secure field still stops the run for the person.
 
 - `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
   `type`, `key`, `fill`, `paste` and `set` reach a password manager or a

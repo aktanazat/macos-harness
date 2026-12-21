@@ -1,12 +1,17 @@
 """Learn a route by watching the person at this Mac do the task once.
 
-A listen-only event tap sees their clicks and keys and passes each one on
-unchanged; accessibility notifications report menus opening and closing
-and where keyboard focus goes. A click is kept as the control under it, a
-click on a menu bar item as a menu step, keys as key and type steps, and
-nothing typed while a secure text field has focus: the route holds a
-``secret`` step there instead. Each type step checks that its field has
-keyboard focus, and so does the step before it.
+A listen-only event tap sees their clicks, keys and scrolling and passes
+each one on unchanged; accessibility notifications report menus opening
+and closing and where keyboard focus goes. A click is kept as the control
+under it: pressed when it takes a press, else clicked at its center; a
+click on a menu bar item as a menu step, on a status item or in its menu
+as a status item step, on a pop up button's item as the set of its value,
+on a title bar button as a window step. A control clicked after scrolling
+is first revealed. Keys are kept as key and type steps, a shortcut of
+exactly one menu item as a search for that item, and nothing typed while
+a secure text field has focus: the route holds a ``secret`` step there
+instead. Each type step checks that its field has keyboard focus, and so
+does the step before it.
 The watch saves nothing once it falls behind the person, since what it
 reads of the app may then show their later input, nor when keys came as
 a secure text field took focus before the app showed it there: an app
@@ -19,7 +24,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import pairwise
@@ -29,30 +34,40 @@ import ApplicationServices as AS
 import objc
 
 from .errors import AccessibilityPermissionError, ErrorCode, MacOSError
-from .macos import _KEYCODES, _SECURE_SUBROLE, MacOS, _secure_input_holder
-from .ops import _Deadline
-from .receipts import (
-    Equals,
-    ErrorPayload,
-    JSONValue,
-    OperationError,
-    Postcondition,
-    Present,
-    Receipt,
+from .macos import (
+    _KEYCODES,
+    _SECURE_SUBROLE,
+    _WINDOW_BUTTONS,
+    MacOS,
+    _secure_input_holder,
 )
+from .menu_index import _ranked, read_index
+from .ops import _Deadline
+from .receipts import ErrorPayload, JSONValue, OperationError, Receipt
 from .routes import (
+    _ax_role,
+    _Check,
+    _Click,
     _condition,
+    _focused,
     _invalid,
     _Key,
     _Locator,
+    _loosened,
     _Menu,
+    _MenuSearch,
+    _present,
     _Press,
+    _Reveal,
     _Route,
     _Secret,
     _Set,
+    _StatusItem,
     _Step,
     _step_json,
+    _Tree,
     _Type,
+    _Window,
 )
 
 if TYPE_CHECKING:
@@ -89,6 +104,8 @@ _FIELDS = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
 _ADJUSTERS = frozenset({"AXSlider", "AXIncrementor"})
 _MENU_PARTS = frozenset({"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"})
 _TOPS = frozenset({"AXWindow", "AXSheet", "AXApplication"})
+# A title bar button's subrole, by the window step it is.
+_TITLE_BUTTONS = {subrole: action for action, subrole in _WINDOW_BUTTONS.items()}
 # Calculator on macOS 27 posted AXMenuItemSelected for a key equivalent and
 # not for a pick made by clicking, so picks are read from the click itself.
 _NOTICES = ("AXMenuOpened", "AXMenuClosed", "AXFocusedUIElementChanged")
@@ -98,7 +115,8 @@ _UNSURE_SECRET = ("the app was slow to show which field had focus, so keys typed
                   "another field, such as a password field; do the task again and pause a moment after "
                   "Tab or a click")
 
-_Verb = Literal["press", "focus", "select", "key", "type", "menu", "secret"]
+_Verb = Literal["press", "click", "reveal", "focus", "select", "set", "key", "type", "menu", "menu_search",
+                "status_item", "window", "secret"]
 _Kind = Literal["press", "focus", "select", "item", "menu", "adjust"]
 _Stop = Literal["hotkey", "timeout", "stop"]
 # What the watch saw since the person last moved focus: keys it kept as
@@ -118,37 +136,57 @@ _Event: TypeAlias = object
 @dataclass(slots=True)
 class _Seen:
     """One thing the person did, held until the next shows what to check
-    after it: the control that next action went to, or this one still there."""
+    after it: the control that next action went to, or this one still there.
+    ``text`` is what a step names beyond its target: typed text, a key, a
+    menu path, a window action or a pop up's choice; ``name`` a status
+    item's; ``reveal`` that the person scrolled before clicking the target."""
 
     verb: _Verb
     target: _Locator | None
     text: str
     anchor: _Locator | None
     after: _Locator | None = None
+    name: str | None = None
+    reveal: bool = False
 
-    def check(self, following: _Seen) -> Postcondition | None:
+    def check(self, following: _Seen) -> _Check | None:
         """What to check once this is done: before typing, that the field
-        typed into has keyboard focus; else what ``following`` went to."""
+        typed into has keyboard focus; before a reveal, that its control is
+        there, maybe scrolled away; else what ``following`` went to."""
         if following.verb == "type" and following.target is not None:
             return _focused(following.target)
-        return None if self.after is None else Present(**self.after.query())
+        if following.verb == "reveal" and following.target is not None:
+            return _present(following.target, visible_only=False)
+        return None if self.after is None else _present(self.after)
 
-    def step(self, expect: Postcondition | None, at: str) -> _Step:
+    def step(self, expect: _Check | None, at: str) -> _Step:
         match self.verb, self.target:
             case "secret", _Locator() as target:
                 return _Secret(target)
             case "type", _Locator() as target:
                 return _Type(self.text, _focused(target))
-            case "focus", _Locator() as target:
-                return _Set(target, True, "AXFocused", expect)
-            case "select", _Locator() as target:
-                return _Set(target, True, "AXSelected", expect)
+            case "reveal", _Locator() as target:
+                return _Reveal(target)
+            case "window", _Locator() as target:
+                return _Window(self.text, target, expect)
+            case "set", _Locator() as target:
+                return _Set(target, self.text, "AXValue", expect)
+            case "focus" | "select", _Locator(exact=True) as target:
+                return _Set(target, True, "AXFocused" if self.verb == "focus" else "AXSelected", expect)
+            case "focus" | "select" | "click", _Locator() as target if expect is not None:
+                # A set finds its control by one exact search; a click finds
+                # any target, as the person reached it.
+                return _Click(target, expect)
             case "press", _Locator() as target if expect is not None:
                 return _Press(target, expect)
             case "key", None if expect is not None:
                 return _Key(self.text, expect)
             case "menu", None if expect is not None:
                 return _Menu(self.text, expect)
+            case "menu_search", None if expect is not None:
+                return _MenuSearch(self.text, expect)
+            case "status_item", None if expect is not None:
+                return _StatusItem(self.text or None, self.name, expect)
         raise _invalid(at, f"nothing the route could check was seen after this {self.verb}")
 
 
@@ -203,8 +241,8 @@ def _event_text(event: _Event) -> str:
         size *= 2
 
 
-def _focused(target: _Locator) -> Equals:
-    return Equals(**target.query(), attribute="AXFocused", value=True)
+def _shortcut(held: list[str] | tuple[str, ...], key: str) -> tuple[frozenset[str], str]:
+    return frozenset(held), key
 
 
 class _Watcher:
@@ -240,6 +278,9 @@ class _Watcher:
         self._hiding = False
         self._menus_open = 0
         self._closing = False
+        self._scrolled = False
+        self._menu_items: list[dict[str, JSONValue]] = []
+        self._shortcuts: dict[tuple[frozenset[str], str], list[dict[str, JSONValue]]] = {}
         self._callbacks: tuple[Callable[..., Any], ...] = ()
 
     def stop(self, reason: _Stop, at: int | None = None) -> None:
@@ -286,9 +327,10 @@ class _Watcher:
                 self._notice(element, str(notification))
 
         self._callbacks = (on_event, on_notice)
+        self._read_shortcuts()
         mask = 0
         for kind in (AS.kCGEventLeftMouseDown, AS.kCGEventLeftMouseUp,
-                     AS.kCGEventRightMouseDown, AS.kCGEventKeyDown):
+                     AS.kCGEventRightMouseDown, AS.kCGEventKeyDown, AS.kCGEventScrollWheel):
             mask |= AS.CGEventMaskBit(kind)
         tap = AS.CGEventTapCreate(AS.kCGAnnotatedSessionEventTap, AS.kCGTailAppendEventTap,
                                   AS.kCGEventTapOptionListenOnly, mask, on_event, None)
@@ -356,6 +398,8 @@ class _Watcher:
             self._fail(_UNSURE_SECRET)
         elif kind == AS.kCGEventKeyDown:
             self._key(event)
+        elif kind == AS.kCGEventScrollWheel:
+            self._scrolled = True
         elif kind == AS.kCGEventRightMouseDown:
             if self._hit(*_point(event)) is not None:
                 self._fail("a right click opens a context menu, which a route cannot replay")
@@ -375,15 +419,16 @@ class _Watcher:
 
     # --- what the person did ----------------------------------------------
 
-    def _act(self, verb: _Verb, *, target: _Locator | None = None, text: str = "",
-             anchor: _Locator | None) -> None:
+    def _act(self, seen: _Seen) -> None:
+        if seen.reveal:
+            self._act(_Seen("reveal", seen.target, "", None))
         if self.seen and self.seen[-1].after is None:
             last = self.seen[-1]
-            if anchor is not None:
-                last.after = anchor
+            if seen.anchor is not None:
+                last.after = seen.anchor
             elif last.anchor is not None and self._find(last.anchor) is not None:
                 last.after = last.anchor
-        self.seen.append(_Seen(verb, target, text, anchor))
+        self.seen.append(_Seen(seen.verb, seen.target, seen.text, seen.anchor, name=seen.name))
 
     def _late(self, event: _Event) -> bool:
         """Whether ``event`` came before the watch's last read of the app,
@@ -407,12 +452,14 @@ class _Watcher:
         if not self._settled():
             return
         self._since, self._since_at = "moved", AS.CGEventGetTimestamp(event)
+        if found is None and not menu_open:
+            found = self._clickable(element)
         if found is None:
             self._skip("click", "closed the open menu" if menu_open else "no control under the pointer")
             return
         kind, control = found
         if kind == "menu":
-            self._down = (x, y, None)
+            self._down = (x, y, self._status_item(control))
             return
         if menu_open and kind != "item":
             self._skip("click", "closed the open menu")
@@ -429,17 +476,22 @@ class _Watcher:
         if clicks > 1 and kind == "focus":
             self._fail("a double click in a text field selects text, which a route cannot repeat")
             return
-        if clicks > 1 and kind == "select":
-            self._fail("a double click on a row, which a route cannot replay")
+        if clicks > 1 and kind in ("select", "click"):
+            self._fail("a double click, which a route cannot replay")
             return
         if kind == "item":
-            titles, top = self._menu_trail(control)
-            if top == "AXMenuBar":
-                if len(titles) < 2 or not all(titles):
-                    self._fail("a menu item without a title was picked")
-                else:
-                    self._down = (x, y, _Seen("menu", None, " > ".join(str(title) for title in reversed(titles)), None))
+            picked = self._pick(control)
+            if picked is not None:
+                self._down = (x, y, picked)
                 return
+        if kind == "press" and (action := _TITLE_BUTTONS.get(MacOS._copy_attribute(control, "AXSubrole"))):
+            window = MacOS._copy_attribute(control, "AXWindow")
+            located = None if window is None else self._locate(window)
+            if located is None:
+                self._fail(f"the window whose {action} button was clicked has no unique title")
+            else:
+                self._down = (x, y, _Seen("window", located, action, None))
+            return
         target = self._locate(control)
         if target is None:
             role = MacOS._copy_attribute(control, "AXRole")
@@ -447,8 +499,11 @@ class _Watcher:
                        "changed before the watch could read one; if clicking changes it, click a "
                        "little slower")
             return
+        reveal = self._scrolled and self._scrolls(control)
+        self._scrolled = False
         if kind != "focus":
-            self._down = (x, y, _Seen("select" if kind == "select" else "press", target, "", target))
+            verb: _Verb = "select" if kind == "select" else "click" if kind == "click" else "press"
+            self._down = (x, y, _Seen(verb, target, "", target, reveal=reveal))
             return
         if self._secure(control):
             self._secret(control)
@@ -456,8 +511,70 @@ class _Watcher:
         self._field = control
         last = self.seen[-1] if self.seen else None
         if last is None or last.verb != "focus" or last.target != target:
-            self._act("focus", target=target, anchor=target)
+            self._act(_Seen("focus", target, "", target, reveal=reveal))
         self._down = (x, y, _Seen("focus", target, "", target))
+
+    def _clickable(self, element: _Element) -> tuple[_Kind, _Element] | None:
+        """A control under a click that takes no press: the nearest one the
+        route can find again, from ``element`` up to its window."""
+        hit = element
+        while element is not None:
+            values = MacOS._copy_attributes(element, ("AXRole", "AXParent"))
+            if values.get("AXRole") in _TOPS:
+                break
+            if self._locate(element, place=False) is not None:
+                return "click", element
+            element = values.get("AXParent")
+        # One walk of the app's tree, for the element itself, keeps the
+        # watch up with the person.
+        return ("click", hit) if self._locate(hit) is not None else None
+
+    def _status_item(self, control: _Element) -> _Seen | None:
+        """A click on one of the app's status items, which opens it; None
+        for a menu bar title, which only opens its menu."""
+        values = MacOS._copy_attributes(control, ("AXRole", "AXParent", "AXTitle", "AXDescription"))
+        if values.get("AXRole") != "AXMenuBarItem" or values.get("AXParent") != self._extras():
+            return None
+        label = values.get("AXTitle") or values.get("AXDescription")
+        return _Seen("status_item", None, "", None, name=str(label) if label else None)
+
+    def _pick(self, item: _Element) -> _Seen | None:
+        """An item picked in the menu bar, a status item's menu or a pop up
+        button, as its step; None for an item of another menu."""
+        titles, top, holder = self._menu_trail(item)
+        if top == "AXMenuBar":
+            if len(titles) < 2 or not all(titles):
+                self._fail("a menu item without a title was picked")
+                return None
+            return _Seen("menu", None, " > ".join(str(title) for title in reversed(titles)), None)
+        if top == "AXExtrasMenuBar":
+            if len(titles) < 2 or not all(titles[:-1]):
+                self._fail("a status item's menu item without a title was picked")
+                return None
+            return _Seen("status_item", None, " > ".join(str(title) for title in reversed(titles[:-1])), None,
+                         name=titles[-1])
+        if top == "AXPopUpButton":
+            popup = None if holder is None else self._locate(holder)
+            if popup is None or not titles[0]:
+                self._fail("a pop up button or item with no unique title was chosen")
+                return None
+            return _Seen("set", popup, str(titles[0]), popup)
+        return None
+
+    def _scrolls(self, element: _Element) -> bool:
+        """Whether a scroll area holds ``element``, which a reveal scrolls."""
+        element = MacOS._copy_attribute(element, "AXParent")
+        while element is not None:
+            role = MacOS._copy_attribute(element, "AXRole")
+            if role == "AXScrollArea":
+                return True
+            if role in _TOPS:
+                return False
+            element = MacOS._copy_attribute(element, "AXParent")
+        return False
+
+    def _extras(self) -> _Element | None:
+        return MacOS._copy_attribute(self._app, "AXExtrasMenuBar")
 
     def _mouse_up(self, event: _Event) -> None:
         if self._down is None:
@@ -470,13 +587,22 @@ class _Watcher:
             self._fail(_BEHIND)
             return
         dragged = math.dist((x, y), _point(event)) > _CLICK_SLOP
-        if seen is None or seen.verb == "menu" or (seen.target is not None and seen.target.role == "AXMenuItem"):
+        if (seen is None or seen.verb in ("menu", "status_item", "set")
+                or (seen.target is not None and seen.target.role == "AXMenuItem")):
             if dragged:
                 self._fail("a menu item picked by dragging, which the watch cannot read; "
                            "click the menu, then click the item")
             elif seen is not None:
-                self._act(seen.verb, target=seen.target, text=seen.text, anchor=seen.anchor)
-                self._closing = True
+                last = self.seen[-1] if self.seen else None
+                # The press or click that opened what this picks from is part of the pick.
+                if last is not None and (
+                        (seen.verb == "status_item" and seen.text and last.verb == "status_item"
+                         and not last.text and last.name == seen.name)
+                        or (seen.verb == "set" and last.verb == "press" and last.target == seen.target)):
+                    self.seen.pop()
+                self._act(seen)
+                # A status item's own click opens its menu; a pick closes one.
+                self._closing = seen.verb != "status_item" or bool(seen.text)
             return
         if dragged and seen.verb == "select":
             self._fail("a drag across rows, which a route cannot replay")
@@ -485,7 +611,7 @@ class _Watcher:
         elif dragged:
             self._skip("click", "a drag, not a click")
         elif seen.verb != "focus":
-            self._act(seen.verb, target=seen.target, anchor=seen.anchor)
+            self._act(seen)
 
     def _key(self, event: _Event) -> None:
         keycode = int(AS.CGEventGetIntegerValueField(event, AS.kCGKeyboardEventKeycode))
@@ -580,7 +706,11 @@ class _Watcher:
             return
         if name in _FOCUS_KEYS and not self._settled():
             return
-        self._act("key", text="+".join([*held, name]), anchor=self._anchor(focused))
+        search = self._menu_search(held, name) if "cmd" in held else None
+        if search is not None:
+            self._act(_Seen("menu_search", None, search, self._anchor(focused)))
+        else:
+            self._act(_Seen("key", None, "+".join([*held, name]), self._anchor(focused)))
         if name in _FOCUS_KEYS:
             self._since, self._since_at = "moved", at
             if self._field is not None:
@@ -616,7 +746,7 @@ class _Watcher:
             self._fail(f"text was typed into a {role} with no unique title, description or identifier")
             return
         self._field = focused
-        self._act("type", target=target, text=text, anchor=target)
+        self._act(_Seen("type", target, text, target))
 
     def _menu_open(self) -> bool:
         """Whether one of the app's menus is open and not just closing on a
@@ -692,7 +822,7 @@ class _Watcher:
             self._since = "secret"
         last = self.seen[-1] if self.seen else None
         if last is None or last.verb != "secret" or last.target != target:
-            self._act("secret", target=target, anchor=target)
+            self._act(_Seen("secret", target, "", target))
 
     # --- reading the app --------------------------------------------------
 
@@ -725,22 +855,26 @@ class _Watcher:
             if element is None:
                 return None
 
-    def _menu_trail(self, item: _Element) -> tuple[list[str | None], str | None]:
-        """The titles from ``item`` up through its menus, and the role of
-        what holds the outermost menu: "AXMenuBar" for the app's menu bar."""
+    def _menu_trail(self, item: _Element) -> tuple[list[str | None], str | None, _Element | None]:
+        """The titles from ``item`` up through its menus, the role of what
+        holds the outermost menu, and that holder: "AXMenuBar" for the app's
+        menu bar, "AXExtrasMenuBar" for its status items' bar. A status item
+        goes by its title or, having none, its description."""
         titles: list[str | None] = []
         element = item
         while True:
-            values = MacOS._copy_attributes(element, ("AXRole", "AXTitle", "AXParent"))
+            values = MacOS._copy_attributes(element, ("AXRole", "AXTitle", "AXDescription", "AXParent"))
             role = values.get("AXRole")
             if role in ("AXMenuItem", "AXMenuBarItem"):
-                title = values.get("AXTitle")
+                title = values.get("AXTitle") or (values.get("AXDescription") if role == "AXMenuBarItem" else None)
                 titles.append(str(title) if isinstance(title, str) and title else None)
             elif role != "AXMenu":
-                return titles, None if role is None else str(role)
+                if role == "AXMenuBar" and element == self._extras():
+                    role = "AXExtrasMenuBar"
+                return titles, None if role is None else str(role), element
             element = values.get("AXParent")
             if element is None:
-                return titles, None
+                return titles, None, None
 
     def _secure(self, element: _Element) -> bool:
         return MacOS._copy_attribute(element, "AXSubrole") == _SECURE_SUBROLE
@@ -748,32 +882,102 @@ class _Watcher:
     def _anchor(self, focused: _Element | None) -> _Locator | None:
         """What a key went to: the focused control when the route can find
         it again, else the focused window."""
-        if focused is not None and (target := self._locate(focused)) is not None:
+        if focused is not None and (target := self._locate(focused, place=False)) is not None:
             return target
         window = MacOS._copy_attribute(self._app, "AXFocusedWindow")
-        return None if window is None else self._locate(window)
+        return None if window is None else self._locate(window, place=False)
 
-    def _locate(self, element: _Element) -> _Locator | None:
-        """How a route finds ``element`` again: its role and the first of
-        title, description and identifier that the same search a run makes
-        resolves to exactly this element."""
+    def _locate(self, element: _Element, *, place: bool = True) -> _Locator | None:
+        """How a route finds ``element`` again, as the same search a run
+        makes resolves to exactly this element: its role and the first of
+        title, description and identifier, with its numbers and dates free
+        to change when it has some; else, with ``place``, which walks the
+        app's whole tree, that label or its place among the controls of its
+        role inside the nearest control around it that a label finds."""
         values = MacOS._copy_attributes(element, ("AXRole", "AXTitle", "AXDescription", "AXIdentifier"))
         role = values.get("AXRole")
         if not isinstance(role, str) or not role:
             return None
+        labels = self._labels(str(role), values)
+        for locator in labels:
+            if self._find(locator) == element:
+                return locator
+        return self._place(element, str(role), labels) if place else None
+
+    @staticmethod
+    def _labels(role: str, values: Mapping[str, object]) -> list[_Locator]:
+        """Each way a label names a control, the steadiest first: a label
+        with numbers or dates in it loosely, then exactly."""
+        found: list[_Locator] = []
         for field, attribute in (("title", "AXTitle"), ("description", "AXDescription"),
                                  ("identifier", "AXIdentifier")):
             value = values.get(attribute)
             if isinstance(value, str) and value:
-                locator = _Locator(str(role), field, str(value))
-                if self._find(locator) == element:
-                    return locator
+                if _loosened(value) != value:
+                    found.append(_Locator(role, field, value, loose=True))
+                found.append(_Locator(role, field, value))
+        return found
+
+    def _place(self, element: _Element, role: str, labels: list[_Locator]) -> _Locator | None:
+        tree = self._tree()
+        at = None if tree is None else self._node_of(tree, element)
+        if tree is None or at is None:
+            return None
+        scope = tree.parents[at]
+        while scope is not None and tree.nodes[scope].get("role") != "AXApplication":
+            within = self._scope(tree, scope)
+            if within is not None:
+                kind = [index for index in tree.inside(scope) if tree.nodes[index].get("role") == role]
+                for locator in (*(_Locator(role, label.field, label.value, label.loose, within)
+                                  for label in labels),
+                                _Locator(role, within=within, position=(kind.index(at), len(kind)))):
+                    if [index for index in tree.find(locator, self._role_of) if tree.shown(index)] == [at]:
+                        return locator
+                return None
+            scope = tree.parents[scope]
+        return None
+
+    def _scope(self, tree: _Tree, index: int) -> _Locator | None:
+        """A label that finds node ``index`` and no other in ``tree``."""
+        node = tree.nodes[index]
+        values = {attribute: node.get(field) for field, attribute in (
+            ("title", "AXTitle"), ("description", "AXDescription"), ("identifier", "AXIdentifier"))}
+        for locator in self._labels(str(node.get("role")), values):
+            if tree.find(locator, self._role_of) == [index]:
+                return locator
+        return None
+
+    def _role_of(self, role: str) -> str | None:
+        assert self._finder is not None
+        return _ax_role(self._finder.ax._search_key, role)
+
+    def _tree(self) -> _Tree | None:
+        finder = self._finder
+        if finder is None:
+            return None
+        try:
+            state = finder.get_app_state(self._pid, include_values=False, include_actions=False,
+                                         include_settable=False)
+        except MacOSError:
+            return None
+        return _Tree(state["nodes"], bool(state["coverage"]["complete"]))
+
+    def _node_of(self, tree: _Tree, element: _Element) -> int | None:
+        assert self._finder is not None
+        for index, node in enumerate(tree.nodes):
+            if self._finder._element(int(node["element_index"])) == element:
+                return index
         return None
 
     def _find(self, locator: _Locator) -> _Element | None:
         finder = self._finder
         if finder is None:
             return None
+        if not locator.exact:
+            tree = self._tree()
+            found = [] if tree is None else [
+                index for index in tree.find(locator, self._role_of) if tree.shown(index)]
+            return finder._element(int(tree.nodes[found[0]]["element_index"])) if len(found) == 1 else None
         try:
             match = finder.ax_wait(app=self._pid, search_key=locator.role, timeout=0.0, explain=False,
                                    **{locator.field: locator.value})
@@ -781,7 +985,36 @@ class _Watcher:
         except MacOSError:
             return None
 
-    def steps(self, goal: Postcondition) -> list[_Step]:
+    def _read_shortcuts(self) -> None:
+        """The app's menu items by keyboard shortcut, read once before the
+        person starts; an app whose menus do not read keeps its shortcuts
+        as key steps."""
+        assert self._finder is not None
+        try:
+            items = read_index(self._finder, self._pid).items
+        except MacOSError:
+            return
+        self._menu_items = items
+        for item in items:
+            shortcut = item.get("shortcut")
+            if isinstance(shortcut, str):
+                *held, key = shortcut.split("+")
+                self._shortcuts.setdefault(_shortcut(held, key), []).append(item)
+
+    def _menu_search(self, held: list[str], key: str) -> str | None:
+        """What a menu search for the one item on this shortcut asks for:
+        its title, when that alone finds it first, else its whole path."""
+        items = self._shortcuts.get(_shortcut(held, key), [])
+        if len(items) != 1:
+            return None
+        steps = items[0]["steps"]
+        assert isinstance(steps, list)
+        title = str(steps[-1])
+        ranked = _ranked(self._menu_items, title)
+        best = [item for tier, item in ranked if tier == ranked[0][0]]
+        return title if best == items else " > ".join(str(step) for step in steps)
+
+    def steps(self, goal: _Check) -> list[_Step]:
         if not self.seen:
             raise _invalid("watch", "saw nothing done in the app")
         checks = [seen.check(following) for seen, following in pairwise(self.seen)]
@@ -794,7 +1027,7 @@ class RouteWatch:
     limit, or `stop` it now; either saves the route once its goal holds."""
 
     def __init__(self, routes: Routes, name: str, app: str, identity: _AppIdentity,
-                 entry: Postcondition, goal: Postcondition, version: tuple[str | None, str | None],
+                 entry: _Check, goal: _Check, version: tuple[str | None, str | None],
                  watcher: _Watcher, thread: threading.Thread) -> None:
         self._routes = routes
         self._name = name
@@ -852,14 +1085,14 @@ class RouteWatch:
                            path=path, check=check, error=None if error is None else error.to_json())
 
 
-def watch(routes: Routes, name: str, *, app: str, entry: Postcondition, goal: Postcondition,
+def watch(routes: Routes, name: str, *, app: str, entry: _Check, goal: _Check,
           timeout: float | None) -> RouteWatch:
     ops = routes._host.do
     ops._check_owner()
     routes._path(name, app)
     entry, goal = _condition(entry, app), _condition(goal, app)
-    ops._validate_postcondition(ops._host, entry)
-    ops._validate_postcondition(ops._host, goal)
+    routes._validate_check(entry)
+    routes._validate_check(goal)
     deadline = _Deadline(timeout, ops._monotonic)
     routes._host._ensure_accessibility()
     with ops._dispatch_lock:
