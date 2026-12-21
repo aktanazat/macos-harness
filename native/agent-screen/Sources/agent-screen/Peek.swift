@@ -127,9 +127,7 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     guard isOpen else { return }
     browsers.cards = Browsers.cards
     let hide = Browsers.cards.isEmpty
-    guard browserScroll.isHidden != hide else { return }
     browserScroll.isHidden = hide
-    (panel?.contentView as? NSSplitView)?.adjustSubviews()
   }
 
   func refreshGrabs() {
@@ -182,9 +180,9 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     promptRows.spacing = 4
     promptRows.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 0, right: 8)
     promptRows.isHidden = true
-    let left = NSStackView(views: [picture, promptRows, bar])
-    left.orientation = .vertical
-    left.spacing = 0
+    let mac = NSStackView(views: [picture, promptRows, bar])
+    mac.orientation = .vertical
+    mac.spacing = 0
     picture.setContentHuggingPriority(.defaultLow, for: .vertical)
 
     trailView.isEditable = false
@@ -203,23 +201,30 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     browserScroll.hasVerticalScroller = true
     browserScroll.drawsBackground = false
     browserScroll.isHidden = true
+    browserScroll.widthAnchor.constraint(equalToConstant: 230).isActive = true
     browsers.autoresizingMask = [.width]
     browsers.onClick = { port in
       if let page = Browsers.page(port) { NSWorkspace.shared.open(page) }
     }
+    // A stack drops a hidden view from its layout, so the column takes its room from the
+    // picture only while browser agents are active.
+    let left = NSStackView(views: [mac, browserScroll])
+    left.orientation = .horizontal
+    left.spacing = 0
+    left.alignment = .height
 
-    let split = NSSplitView()
+    // Panes sized by frame: the trail starts 290 wide and the picture takes the rest and
+    // any later growth. Arranged subviews split the width evenly and ignored setPosition.
+    let split = NSSplitView(frame: NSRect(x: 0, y: 0, width: 1200, height: 440))
     split.isVertical = true
     split.dividerStyle = .thin
-    split.addArrangedSubview(left)
-    split.addArrangedSubview(browserScroll)
-    split.addArrangedSubview(scroll)
+    left.frame = NSRect(x: 0, y: 0, width: 1200 - 290 - split.dividerThickness, height: 440)
+    scroll.frame = NSRect(x: left.frame.maxX + split.dividerThickness, y: 0, width: 290, height: 440)
+    split.addSubview(left)
+    split.addSubview(scroll)
     split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
     split.setHoldingPriority(.defaultHigh, forSubviewAt: 1)
-    split.setHoldingPriority(.defaultHigh, forSubviewAt: 2)
     p.contentView = split
-    split.setPosition(680, ofDividerAt: 0)
-    split.setPosition(920, ofDividerAt: 1)
     if let screen = NSScreen.main?.visibleFrame {
       p.setFrameTopLeftPoint(NSPoint(x: screen.maxX - 1220, y: screen.maxY - 20))
     }
@@ -550,9 +555,11 @@ private final class MarksView: NSView {
   override func draw(_ dirtyRect: NSRect) {
     guard let peek else { return }
     let shown = peek.shown, display = peek.display
+    if display.width > 0, peek.hasPicture { mark(peek.windows, shown: shown, display: display) }
     if let status = peek.status { say(status, over: shown, alone: !peek.hasPicture) }
-    guard display.width > 0, peek.hasPicture else { return }
-    let windows = peek.windows
+  }
+
+  private func mark(_ windows: [PeekView.Label], shown: CGRect, display: CGRect) {
     let hovered = hover.flatMap { Geometry.displayPoint(viewPoint: $0, shown: shown, display: display) }
     let top = hovered.flatMap { p in windows.last { $0.frame.contains(p) } }
     for w in windows where w.needsUser {
@@ -593,7 +600,7 @@ private final class MarksView: NSView {
     }
   }
 
-  /// The status in the middle of an empty picture, or along its top over the last frame.
+  /// The status in the middle of an empty picture, or along its bottom over the last frame.
   private func say(_ text: String, over shown: CGRect, alone: Bool) {
     let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: alone ? 13 : 11, weight: .medium),
                                                 .foregroundColor: NSColor.white]
@@ -602,7 +609,7 @@ private final class MarksView: NSView {
     if alone {
       s.draw(at: CGPoint(x: shown.midX - size.width / 2, y: shown.midY - size.height / 2))
     } else {
-      pill(s, in: CGRect(x: shown.minX + 8, y: shown.maxY - 12 - size.height, width: size.width + 10, height: size.height + 4),
+      pill(s, in: CGRect(x: shown.minX + 8, y: shown.minY + 8, width: size.width + 10, height: size.height + 4),
            fill: NSColor(white: 0.1, alpha: 0.94))
     }
   }

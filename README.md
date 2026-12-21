@@ -745,21 +745,27 @@ It keeps the display diagonally past the bottom-right corner of your screens,
 so your pointer cannot cross, and moves a window to your screen only when you
 ask, or after a display change for the windows that were on your screens just
 before it and that macOS left on the agents' display. Its
-peek shows the display live: each window labelled with the agent using it,
-each agent's named arrow, and beside it a trail of what each agent clicked,
-typed into, and pressed, newest first. Click a window in the peek to bring
+peek streams the display live (up to 30 frames a second, only while open):
+each window labelled with the agent using it, each agent's named arrow, the
+browser harness's active agents and their pages beside it, and a trail of
+what each Mac and browser agent clicked, typed into, pressed, chose from a
+menu, ran a script in, or opened, newest first. Click a window in the peek to bring
 it to your screen; it goes back to exactly where it was when you press Send
 Back, or after two minutes unused (45 s for a Safari helper window).
 Control-Option-Command-B, the menu, or `agent-screen bring-back` move all
-your windows back. On battery or when the Mac runs hot, the peek refreshes
-less often and apps an agent launched that sit idle in the background for 10
-minutes are paused until power returns, you bring one forward, or an agent
-acts on it.
+your windows back. macOS's own prompts (Gatekeeper, permissions, passwords)
+on an agent display, or raised by an app an agent launched, show in the menu
+and the peek with a way to bring each to your screen; the companion never
+answers one, and lists them in `~/.agent-display/popups.json` for agents. On
+battery or when the Mac runs hot, the peek takes fewer frames and apps an
+agent launched that sit idle in the background for 10 minutes are paused
+until power returns, you bring one forward, or an agent acts on it.
 
 While it runs, the harness sends it one small local datagram per action
 (`activity.py`): the verb, the app, the window, and a `mac.do` control's
 role and labels. Typed text, values and script source are never sent. With
-no companion listening, the send fails at once and nothing is kept.
+no companion listening, the send fails at once and nothing is kept. Browser
+agents are read from the browser harness daemons' local `/agents.json`.
 
 ```bash
 native/agent-screen/install.sh   # build, sign, install ~/.local/bin/agent-screen
