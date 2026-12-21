@@ -3284,26 +3284,28 @@ class MacOS:
         self, pid: int, candidates: Sequence[Mapping[str, JSONValue]]
     ) -> list[dict[str, JSONValue]]:
         """The window each of ``pid``'s ``candidates`` sits in: its title,
-        and the window server's id for it, or None where no window or
-        several have its frame. AX names no window id, so the id is the
-        one window whose bounds match the AX window's frame."""
-        read: list[tuple[JSONValue, JSONValue]] = []
+        and the window server's id for it, or None where it cannot be told.
+        The id is the AX window's own number, else the one window whose
+        bounds match the AX window's frame; tabs of one window share a
+        frame, so only the number tells them apart."""
+        read: list[tuple[JSONValue, JSONValue, int | None]] = []
         for candidate in candidates:
             element = self._elements[int(candidate["element_index"])]
             window = self._copy_attribute(element, "AXWindow") if self._is_ax_element(element) else None
-            raw: Mapping[str, object] = (
-                self._copy_attributes(window, ("AXTitle", "AXFrame"))
-                if window is not None and self._is_ax_element(window) else {}
-            )
-            read.append((self._lenient_json(raw, "AXTitle", []), self._lenient_json(raw, "AXFrame", [])))
+            local = window is not None and self._is_ax_element(window)
+            raw: Mapping[str, object] = self._copy_attributes(window, ("AXTitle", "AXFrame")) if local else {}
+            read.append((
+                self._lenient_json(raw, "AXTitle", []), self._lenient_json(raw, "AXFrame", []),
+                self._ax_window_id(window) if local else None,
+            ))
         listed = [
             self._window_entry(value)
             for value in self._server_windows(on_screen_only=False)
             if int(value.get(AS.kCGWindowOwnerPID, -1)) == pid
-        ] if any(isinstance(frame, Mapping) for _, frame in read) else []
+        ] if any(number is None and isinstance(frame, Mapping) for _, frame, number in read) else []
         located: list[dict[str, JSONValue]] = []
-        for title, frame in read:
-            ids = [
+        for title, frame, number in read:
+            ids = [number] if number is not None else [
                 entry["window_id"]
                 for entry in listed
                 if isinstance(frame, Mapping)
@@ -4142,6 +4144,83 @@ class MacOS:
             )
         return selectors, cross_process
 
+    def _search_root(
+        self,
+        *,
+        app: str | int | None,
+        cross_process: bool,
+        window_id: int | None,
+        within: ElementRef | None,
+    ) -> tuple[object, int] | None:
+        """The element a wait or press scoped to one window or element
+        searches under, and the process it belongs to; None when neither
+        ``window_id`` nor ``within`` scopes it. ``window_id`` is the
+        window server's number, as `windows` lists it, of a window of
+        ``app`` (or of its owner, with no ``app``); ``within`` is a match
+        or index, such as a sheet's, whose subtree alone is searched."""
+        if window_id is None and within is None:
+            return None
+        if window_id is not None and within is not None:
+            raise MacOSError(
+                "Pass window_id or within, not both",
+                code=ErrorCode.BAD_REQUEST,
+                details={"parameter": "within"},
+            )
+        if cross_process:
+            raise MacOSError(
+                "window_id and within scope a search to one app's window or element; "
+                "they cannot be combined with all_apps or apps",
+                code=ErrorCode.BAD_REQUEST,
+                details={"parameter": "window_id" if within is None else "within"},
+            )
+        if within is not None:
+            root = self._local_element(within)
+            pid = self._element_pid(within)
+            if pid is None:
+                raise MacOSError(
+                    "Which app the within element is in is unknown; pass a match a search returned",
+                    code=ErrorCode.BAD_REQUEST,
+                    details={"parameter": "within"},
+                )
+            if app is not None and self._pid(app) != pid:
+                raise MacOSError(
+                    f"The within element is in process {pid}, not {app!r}",
+                    code=ErrorCode.BAD_REQUEST,
+                    details={"parameter": "within", "pid": pid},
+                )
+            return root, pid
+        assert window_id is not None
+        if app is None:
+            app = self._described_window(window_id)["pid"]
+        pid = self._pid(app)
+        assert pid is not None
+        return self._state_window(pid, window_id), pid
+
+    def _scoped(
+        self, matches: SearchMatches, pid: int, window_id: int | None
+    ) -> SearchMatches:
+        """``matches`` of a search under one window or element (`_search_root`),
+        each naming its process and, under a window, that window's id, so a
+        later run finds it again there (`_find_again`)."""
+        if window_id is not None:
+            for match in matches:
+                match["window_id"] = window_id
+        return _with_pid(matches, pid, self)
+
+    def _match_window_id(self, match: Mapping[str, JSONValue]) -> int | None:
+        """The window server's number for the window ``match``'s element
+        sits in: the one it names, else the one Accessibility gives for its
+        ``AXWindow``; None for an agent's handle or where neither says."""
+        named = match.get("window_id")
+        if type(named) is int:
+            return named
+        index = match.get("element_index")
+        element = self._elements.get(index) if type(index) is int else None
+        if element is None or not self._is_ax_element(element):
+            return None
+        window = self._copy_attribute(element, "AXWindow")
+        return None if window is None else self._ax_window_id(window)
+
     def ax_search_all(
         self,
         *,
@@ -4442,8 +4521,16 @@ class MacOS:
         interval: float = 0.1,
         actionable: bool = False,
         explain: bool = True,
+        window_id: int | None = None,
+        within: ElementRef | None = None,
     ) -> dict[str, Any]:
         """Wait for exactly one AX match and fail closed on ambiguity.
+
+        ``window_id`` searches only that window of the app, and ``within``
+        only under that element, as a sheet: identical buttons in two
+        windows, or in a sheet and the window behind it, are told apart
+        that way. Without either, an ambiguity error names each match's
+        ``window_id``.
 
         With an exact selector (``title``/``identifier``/``description``),
         a single match requires a complete search to rule out a twin.
@@ -4482,6 +4569,11 @@ class MacOS:
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "interval", "value": interval},
             )
+        scope = self._search_root(
+            app=app, cross_process=cross_process, window_id=window_id, within=within
+        )
+        if scope is not None:
+            app = scope[1]
 
         from ._ax_changes import AppChanges
 
@@ -4515,7 +4607,8 @@ class MacOS:
                         )
                     else:
                         matches = self.ax_search(
-                            app=app,
+                            app=app if scope is None else None,
+                            element_index=None if scope is None else self._remember_element(scope[0]),
                             search_key=search_key,
                             text=text,
                             title=title,
@@ -4530,6 +4623,8 @@ class MacOS:
                             max_nodes=max_nodes,
                             enhance=enhance,
                         )
+                        if scope is not None:
+                            matches = self._scoped(matches, scope[1], window_id)
                 except MacOSError as exc:
                     if not _did_not_answer(exc):
                         raise
@@ -4546,14 +4641,20 @@ class MacOS:
                     )
                     if settled is not None:
                         return settled
-                    summary = "; ".join(self._match_summary(match) for match in matches)
+                    windows = [self._match_window_id(match) for match in matches]
+                    summary = "; ".join(
+                        self._match_summary(match)
+                        + ("" if number is None else f" in window_id {number}")
+                        for match, number in zip(matches, windows, strict=True)
+                    )
+                    narrow = "" if scope is not None else "; pass window_id= or within= to pick one"
                     # More than one match is the caller's search criteria being too loose,
                     # not an unknown element -- and not worth retrying, since a second
                     # identical search will not resolve the ambiguity either. Mirrors the
                     # native agent's `PressCoordinator`, which reports the same condition as
                     # `bad_request` rather than `element.unknown` for exactly this reason.
                     raise MacOSError(
-                        f"AX wait found {len(matches)} matches: {summary}",
+                        f"AX wait found {len(matches)} matches: {summary}{narrow}",
                         code=ErrorCode.BAD_REQUEST,
                         details={
                             "count": len(matches),
@@ -4566,8 +4667,9 @@ class MacOS:
                                     "enabled": match.get("enabled"),
                                     "frame": match.get("frame"),
                                     "app": match.get("app"),
+                                    "window_id": number,
                                 }
-                                for match in matches
+                                for match, number in zip(matches, windows, strict=True)
                             ],
                         },
                     )
@@ -4719,8 +4821,13 @@ class MacOS:
         enhance: bool = True,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: ElementRef | None = None,
     ) -> None:
         """Wait for an AX match to be absent in two consecutive polls.
+
+        ``window_id`` and ``within`` look only in that window or under that
+        element, as `ax_wait` does; once it is gone, so is the match.
 
         Only a complete empty search counts as an empty poll: a walk that
         ``max_nodes`` cut short before finding anything, or a search the
@@ -4752,6 +4859,9 @@ class MacOS:
                 code=ErrorCode.BAD_REQUEST,
                 details={"parameter": "interval", "value": interval},
             )
+        scope = self._search_root(
+            app=app, cross_process=cross_process, window_id=window_id, within=within
+        )
 
         from ._ax_changes import AppChanges
 
@@ -4778,7 +4888,8 @@ class MacOS:
                         )
                     else:
                         matches = self.ax_search(
-                            app=app,
+                            app=app if scope is None else None,
+                            element_index=None if scope is None else self._remember_element(scope[0]),
                             search_key=search_key,
                             text=text,
                             title=title,
@@ -4792,11 +4903,15 @@ class MacOS:
                             max_nodes=max_nodes,
                             enhance=enhance,
                         )
+                        if scope is not None:
+                            matches = self._scoped(matches, scope[1], window_id)
                 except ApplicationNotFoundError:
                     if app is not None or (selectors is not None and len(selectors) == 1):
                         return
                     raise
                 except MacOSError as exc:
+                    if scope is not None and exc.details.get("ax_error") == AS.kAXErrorInvalidUIElement:
+                        return
                     if not _did_not_answer(exc):
                         raise
                     matches = _unanswered_search()
@@ -4844,11 +4959,14 @@ class MacOS:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: ElementRef | None = None,
         _deadline: _Deadline | None = None,
     ) -> dict[str, Any]:
         """Press one unique AX target and detect foreground activation.
 
-        Uniqueness follows `ax_wait`: an exact selector is pressed only
+        Uniqueness follows `ax_wait`, which ``window_id`` and ``within``
+        scope to one window or element: an exact selector is pressed only
         once a complete search has shown its single match. The deadline
         includes app resolution, agent setup, search, and the focus reading.
         A raw zero timeout allows one attempt without retry; a deadline
@@ -4874,7 +4992,7 @@ class MacOS:
             )
         single_attempt = _deadline is None and timeout == 0
         deadline = _deadline if _deadline is not None else _Deadline(timeout, time.monotonic)
-        targeted = not cross_process
+        targeted = not cross_process and window_id is None and within is None
         if targeted and self._backend != "python" and _role_filter(search_key) is None:
             if direction.casefold() not in {"next", "previous"}:
                 raise MacOSError(
@@ -4935,6 +5053,8 @@ class MacOS:
                 timeout=deadline.remaining(),
                 interval=interval,
                 actionable=True,
+                window_id=window_id,
+                within=within,
             )
         except MacOSError as exc:
             # A wait that ran out found no one match, so nothing was

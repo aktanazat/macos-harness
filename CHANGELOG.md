@@ -15,6 +15,13 @@ follows [Semantic Versioning](https://semver.org/).
   (`macos-harness call`). `macos-harness tools` lists them.
 - The reply to every typed action says what changed in the app, with a picture
   when only the picture changed.
+- `mac.ax.wait`, `wait_gone` and `press`, and `mac.do.press`, `set`,
+  `toggle` and `fill`, take `window_id=` (a window of the app) or
+  `within=` (a match, such as a sheet's) to search only there, so
+  identical buttons in two windows, or in a sheet and the window behind
+  it, can be told apart. Without them a tie still fails, and its error
+  now names each match's `window_id`. `mac.do.set`, `toggle` and `fill`
+  take `element=` as `press` does.
 
 - `macos-harness allow-secret-input --minutes N` (`--off` ends it) lets
   `type`, `key`, `fill`, `paste` and `set` reach a password manager or a

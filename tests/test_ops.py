@@ -1147,6 +1147,77 @@ def test_press_element_presses_the_held_match_and_refuses_another_apps() -> None
     assert host.wait_calls == []
 
 
+@pytest.mark.parametrize("op", ["set", "toggle"])
+def test_set_and_toggle_element_act_on_the_held_match_and_refuse_another_apps(op: str) -> None:
+    """Only press took element=, so a route holding the one control it
+    meant had to search again for set and toggle."""
+    host, operations = _ops()
+    host.toggle_on_press = True
+    own = {"element_index": 7, "role": "AXCheckBox", "title": "Wi-Fi", "pid": 41}
+
+    def act(element: dict[str, object]) -> Receipt:
+        return operations.set(True, app="Demo", element=element) if op == "set" else operations.toggle(
+            True, app="Demo", element=element
+        )
+
+    foreign = _failed(lambda: act({**own, "pid": 99}))
+    receipt = act(own)
+
+    assert (foreign.receipt.acted, foreign.receipt.changed) == (Acted.NO, False)
+    assert (receipt.outcome, receipt.acted, host.value) == (Outcome.DONE, Acted.YES, True)
+    assert receipt.request["element"]["title"] == "Wi-Fi"
+    assert host.wait_calls == []
+
+
+def test_fill_element_fills_the_held_field_without_searching() -> None:
+    host, operations = _form_ops()
+
+    receipt = operations.fill("example.org", app="Demo", element={"element_index": 7, "pid": 41})
+
+    assert (receipt.outcome, host.model, host.wait_calls) == (Outcome.DONE, "example.org", [])
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda do: do.press(app="Demo", element={"element_index": 7, "pid": 41}, window_id=5),
+        lambda do: do.set(True, app="Demo", element={"element_index": 7, "pid": 41}, title="Wi-Fi"),
+        lambda do: do.toggle(True, element={"element_index": 7, "pid": 41}),
+        lambda do: do.fill("x", app="Demo", element={"element_index": 7, "pid": 41}, role="text field"),
+    ],
+    ids=["press+window", "set+title", "toggle-no-app", "fill+role"],
+)
+def test_a_held_element_beside_a_search_is_refused_before_anything_resolves(call) -> None:
+    host, operations = _ops()
+
+    with pytest.raises(MacOSError) as refused:
+        call(operations)
+
+    assert (refused.value.code, refused.value.details["parameter"]) == (ErrorCode.BAD_REQUEST.value, "element")
+    assert (host.wait_calls, host.press_calls, host.action_calls) == ([], [], 0)
+
+
+@pytest.mark.parametrize(
+    ("call", "searched"),
+    [
+        (lambda do: do.press("Save", app="Demo", window_id=5), "press_calls"),
+        (lambda do: do.press("Save", app="Demo", window_id=5, dry_run=True), "wait_calls"),
+        (lambda do: do.set(True, app="Demo", text="Wi-Fi", window_id=5), "wait_calls"),
+        (lambda do: do.toggle(True, app="Demo", text="Wi-Fi", window_id=5), "wait_calls"),
+        (lambda do: do.fill("x", app="Demo", window_id=5), "wait_calls"),
+    ],
+    ids=["press", "press-dry-run", "set", "toggle", "fill"],
+)
+def test_do_verbs_search_only_the_window_they_name(call, searched: str) -> None:
+    host, operations = _form_ops()
+    host.toggle_on_press = True
+
+    receipt = call(operations)
+
+    assert [found["window_id"] for found in getattr(host, searched)] == [5]
+    assert receipt.request["window_id"] == 5
+
+
 def test_press_atomic_focus_changed_is_acted_yes() -> None:
     host, operations = _ops()
     host.press_results.append(FocusChangedError("focus moved"))

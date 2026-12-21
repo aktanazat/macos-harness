@@ -86,9 +86,9 @@ mac.ax.set(element_index, attribute, value)
 mac.ax.perform(element_index, action="AXPress")
 mac.ax.query(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, limit=None, max_nodes=None)
 mac.ax.query_all(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, limit=None, max_nodes=None)
-mac.ax.wait(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1)
-mac.ax.wait_gone(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1)
-mac.ax.press(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1)
+mac.ax.wait(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1, window_id=None, within=None)
+mac.ax.wait_gone(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1, window_id=None, within=None)
+mac.ax.press(text=None, *, app=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, interval=0.1, window_id=None, within=None)
 ```
 
 Rarer keywords: `help(mac.ax.query)`. `perform` takes an app's own action by name (`"Close"`).
@@ -96,10 +96,10 @@ Rarer keywords: `help(mac.ax.query)`. `perform` takes an app's own action by nam
 ## Receipted operations
 
 ```text
-mac.do.press(text=None, *, app=None, element=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
-mac.do.set(value, *, app=None, all_apps=False, apps=None, role=None, text=None, title=None, identifier=None, description=None, attribute="AXValue", timeout=5.0, postcondition=None, dry_run=False)
-mac.do.toggle(desired, *, app=None, all_apps=False, apps=None, role=None, text=None, title=None, identifier=None, description=None, attribute="AXValue", timeout=5.0, postcondition=None, dry_run=False)
-mac.do.fill(value, *, app, role="text field", text=None, title=None, identifier=None, description=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
+mac.do.press(text=None, *, app=None, element=None, all_apps=False, apps=None, role=None, title=None, identifier=None, description=None, max_nodes=None, timeout=5.0, window_id=None, within=None, postcondition=None, once=None, dry_run=False)
+mac.do.set(value, *, app=None, element=None, all_apps=False, apps=None, role=None, text=None, title=None, identifier=None, description=None, attribute="AXValue", timeout=5.0, window_id=None, within=None, postcondition=None, dry_run=False)
+mac.do.toggle(desired, *, app=None, element=None, all_apps=False, apps=None, role=None, text=None, title=None, identifier=None, description=None, attribute="AXValue", timeout=5.0, window_id=None, within=None, postcondition=None, dry_run=False)
+mac.do.fill(value, *, app, element=None, role=None, text=None, title=None, identifier=None, description=None, window_id=None, within=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.key(key, *, app, window_id=None, repeat=1, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.type(text, *, app, window_id=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.paste(text=None, *, app, html=None, rtf=None, tsv=None, files=(), window_id=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
@@ -120,7 +120,8 @@ mac.timeline()
 ```
 
 - Conditions: `present(...)`, `gone(...)`, `equals(..., value=, attribute="AXValue")` from `macos_harness.receipts` (preloaded).
-- `do.press(element=state[12], app=)` presses a match directly (~50 ms, works in background windows).
+- `do.press(element=state[12], app=)` presses a match directly (~50 ms, works in background windows); `do.set`, `do.toggle` and `do.fill` take `element=` too.
+- `window_id=` (from `mac.windows`) or `within=` (a match, as a sheet's) searches one window or element: `do.press("Save", app=, window_id=8652)`.
 - `do.window("close"|"minimize"|"zoom")` waits for the effect; a save sheet fails with its buttons in `exc.details["buttons"]`.
 - `do.reveal(match)` scrolls a match into view for `click(element=)`.
 - `do.steps([{"op": "press", "text": "7"}, {"op": "key", "key": "return"}], app=)` runs verbs in order, stops at the first failure, returns a `StepsResult`.

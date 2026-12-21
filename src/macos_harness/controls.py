@@ -256,7 +256,11 @@ class Accessibility:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: ElementRef | None = None,
     ) -> dict[str, Any]:
+        """Wait for exactly one match; ``window_id`` or ``within`` (a
+        match, as a sheet's) searches only that window or element."""
         return self._host.ax_wait(
             app=app,
             all_apps=all_apps,
@@ -274,6 +278,8 @@ class Accessibility:
             max_nodes=max_nodes,
             timeout=timeout,
             interval=interval,
+            window_id=window_id,
+            within=within,
         )
 
     def wait_gone(
@@ -295,6 +301,8 @@ class Accessibility:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: ElementRef | None = None,
     ) -> None:
         self._host.ax_wait_gone(
             app=app,
@@ -312,6 +320,8 @@ class Accessibility:
             max_nodes=max_nodes,
             timeout=timeout,
             interval=interval,
+            window_id=window_id,
+            within=within,
         )
 
     def press(
@@ -333,6 +343,8 @@ class Accessibility:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: ElementRef | None = None,
     ) -> dict[str, Any]:
         return self._host.ax_press(
             app=app,
@@ -350,6 +362,8 @@ class Accessibility:
             max_nodes=max_nodes,
             timeout=timeout,
             interval=interval,
+            window_id=window_id,
+            within=within,
         )
 
     def get(

@@ -171,6 +171,52 @@ def _element_request(element: int | Mapping[str, JSONValue] | list[dict[str, JSO
     return element
 
 
+def _scope_request(
+    window_id: int | None, within: int | Mapping[str, JSONValue] | None
+) -> dict[str, JSONValue]:
+    """The window or element a search was scoped to, as its receipt's
+    request records it; nothing when unscoped, so an unscoped request
+    keeps the fingerprint it always had."""
+    scope: dict[str, JSONValue] = {}
+    if window_id is not None:
+        scope["window_id"] = window_id
+    if within is not None:
+        scope["within"] = _element_request(within)
+    return scope
+
+
+def _validate_held_element(
+    element: int | Mapping[str, JSONValue] | None, *, app: str | int | None, selectors: Sequence[object],
+) -> None:
+    """Refuse ``element=``, the one control of one app a verb acts on as
+    held, beside anything that would search instead, or without ``app``."""
+    if element is not None and (app is None or any(value is not None for value in selectors)):
+        raise MacOSError(
+            "element= acts on one control of one app: pass app= and no text, selector, "
+            "window_id or within",
+            code=ErrorCode.BAD_REQUEST,
+            details={"parameter": "element"},
+        )
+
+
+def _held_index(host: _Host, element: int | Mapping[str, JSONValue], pid: int) -> int:
+    """The index of the control ``element`` names -- a match a search or
+    `mac.state` returned, found again when older, or an index -- which
+    must be process ``pid``'s own; else it raises, having done nothing."""
+    index = element if isinstance(element, int) else host._remember_element(host._element(element))
+    named = element.get("pid") if isinstance(element, Mapping) else None
+    owner = named if isinstance(named, int) else host._element_pid(index)
+    if owner != pid:
+        raise MacOSError(
+            f"The element is in process {owner}, not {pid}; nothing was done"
+            if owner is not None
+            else "Which app the element is in is unknown; nothing was done",
+            code=ErrorCode.BAD_REQUEST,
+            details={"parameter": "element", "pid": owner, "target_pid": pid},
+        )
+    return index
+
+
 def _menu_steps(path: str, *, least: int) -> list[str]:
     """The steps of a menu path, ``"View > Reload Page"`` read as
     ``["View", "Reload Page"]``. An empty step, or fewer than ``least``
@@ -1909,6 +1955,8 @@ class Operations:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: int | Mapping[str, JSONValue] | None = None,
         postcondition: Postcondition | None = None,
         once: str | None = None,
         dry_run: bool = False,
@@ -1916,6 +1964,8 @@ class Operations:
         """Press one unique AX target -- the ``mac.do`` counterpart to
         ``mac.ax.press`` -- with a `Receipt`, a shared deadline, an
         optional postcondition, and (with ``once=``) at-most-once dispatch.
+        ``window_id`` or ``within`` (a match, as a sheet's) searches only
+        that window or element of ``app``, as `MacOS.ax_wait` does.
 
         A single, explicit ``app`` (not ``all_apps``/``apps``) that is not
         a dry run dispatches through `MacOS.ax_press` in one atomic
@@ -1936,15 +1986,10 @@ class Operations:
         """
         self._check_owner()
         host = self._host
-        if element is not None and (
-            app is None
-            or any(v is not None for v in (text, role, search_key, title, identifier, description))
-        ):
-            raise MacOSError(
-                "element= presses one control of one app: pass app= and no text or selector",
-                code=ErrorCode.BAD_REQUEST,
-                details={"parameter": "element"},
-            )
+        _validate_held_element(
+            element, app=app,
+            selectors=(text, role, search_key, title, identifier, description, window_id, within),
+        )
         apps = validate_scope(app=app, all_apps=all_apps, apps=apps, required=True)
         validate_exact_selectors(title=title, identifier=identifier, description=description)
         self._validate_postcondition(host, postcondition)
@@ -1969,7 +2014,7 @@ class Operations:
             "timeout": timeout,
             "interval": interval,
             "postcondition": self._postcondition_payload(postcondition),
-        }
+        } | _scope_request(window_id, within)
         if element is not None:
             request = {
                 key: request[key] for key in ("op", "scope", "timeout", "postcondition")
@@ -2051,6 +2096,8 @@ class Operations:
                         max_nodes=max_nodes,
                         timeout=timeout,
                         interval=interval,
+                        window_id=window_id,
+                        within=within,
                         _deadline=deadline,
                     )
                 except MacOSError as exc:
@@ -2112,6 +2159,8 @@ class Operations:
                     include_actions=True,
                     deadline=deadline,
                     interval=interval,
+                    window_id=window_id,
+                    within=within,
                 )
             except MacOSError as exc:
                 return self._finish(
@@ -2235,29 +2284,14 @@ class Operations:
         """`press` of an element the caller already holds: the app's own,
         found once and pressed through `_perform_guarded`."""
         try:
-            _, app_info = host._resolve_app(app)
-            builder.bind_app(app_info)
+            _, index, app_info, target = self._held_target(host, builder, element, app=app)
             pid = int(app_info["pid"])
-            index = element if isinstance(element, int) else host._remember_element(
-                host._element(element)
-            )
-            named = element.get("pid") if isinstance(element, Mapping) else None
-            owner = named if isinstance(named, int) else host._element_pid(index)
-            if owner != pid:
-                raise MacOSError(
-                    f"The element is in process {owner}, not {app!r}; nothing was pressed"
-                    if owner is not None
-                    else "Which app the element is in is unknown; nothing was pressed",
-                    code=ErrorCode.BAD_REQUEST,
-                    details={"parameter": "element", "pid": owner, "target_pid": pid},
-                )
             builder.executor = self._executor_of(host, index)
         except MacOSError as exc:
             return builder.build(
                 outcome=Outcome.FAILED, acted=Acted.NO, changed=False,
                 verified=False, error=exc.to_json(),
             )
-        target = self._match_target(element if isinstance(element, Mapping) else {}, app_info)
         if dry_run:
             return builder.build(
                 outcome=Outcome.PLANNED, acted=Acted.NO, changed=False,
@@ -2319,6 +2353,7 @@ class Operations:
         value: JSONValue,
         *,
         app: str | int | None = None,
+        element: int | Mapping[str, JSONValue] | None = None,
         all_apps: bool = False,
         apps: str | int | Iterable[str | int] | None = None,
         role: str | None = None,
@@ -2334,12 +2369,17 @@ class Operations:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: int | Mapping[str, JSONValue] | None = None,
         postcondition: Postcondition | None = None,
         dry_run: bool = False,
     ) -> Receipt:
         """Converge one AX attribute to ``value``: read, ``ALREADY`` if it
         already matches, otherwise set once and read back every
         ``interval`` until the value shows or the deadline runs out.
+        ``window_id`` or ``within`` searches only that window or element of
+        ``app``; ``element``, a match or index the caller holds, is set as
+        it is, in ``app`` only, with no search, as `press` takes it.
 
         The mutation is never repeated: a readback that lags behind a
         synchronous set is given the remaining budget to catch up, and a
@@ -2351,6 +2391,10 @@ class Operations:
         self._check_owner()
         host = self._host
         canonical_value = _validate_set_value(value)
+        _validate_held_element(
+            element, app=app,
+            selectors=(text, role, search_key, title, identifier, description, window_id, within),
+        )
         apps = validate_scope(app=app, all_apps=all_apps, apps=apps, required=True)
         validate_exact_selectors(title=title, identifier=identifier, description=description)
         self._validate_postcondition(host, postcondition)
@@ -2376,7 +2420,9 @@ class Operations:
             "timeout": timeout,
             "interval": interval,
             "postcondition": self._postcondition_payload(postcondition),
-        }
+        } | _scope_request(window_id, within)
+        if element is not None:
+            request["element"] = _element_request(element)
         builder = _ReceiptBuilder(
             op="set",
             host=host,
@@ -2411,7 +2457,9 @@ class Operations:
                     include_actions=False,
                     deadline=deadline,
                     interval=interval,
-                )
+                    window_id=window_id,
+                    within=within,
+                ) if element is None else self._held_target(host, builder, element, app=app)
             except MacOSError as exc:
                 return self._finish(
                     builder.build(
@@ -2558,6 +2606,7 @@ class Operations:
         desired: bool,
         *,
         app: str | int | None = None,
+        element: int | Mapping[str, JSONValue] | None = None,
         all_apps: bool = False,
         apps: str | int | Iterable[str | int] | None = None,
         role: str | None = None,
@@ -2573,6 +2622,8 @@ class Operations:
         max_nodes: int | None = None,
         timeout: float = 5.0,
         interval: float = 0.1,
+        window_id: int | None = None,
+        within: int | Mapping[str, JSONValue] | None = None,
         postcondition: Postcondition | None = None,
         dry_run: bool = False,
     ) -> Receipt:
@@ -2584,10 +2635,15 @@ class Operations:
         For controls -- checkboxes, switches, menu items -- that only
         expose a press action, not a freely settable attribute. The press
         is never repeated, whatever the readback shows. Naturally
-        idempotent, like ``set``; takes no ``once``.
+        idempotent, like ``set``; takes no ``once``. ``element``,
+        ``window_id`` and ``within`` name the target as `set` takes them.
         """
         self._check_owner()
         host = self._host
+        _validate_held_element(
+            element, app=app,
+            selectors=(text, role, search_key, title, identifier, description, window_id, within),
+        )
         apps = validate_scope(app=app, all_apps=all_apps, apps=apps, required=True)
         validate_exact_selectors(title=title, identifier=identifier, description=description)
         self._validate_postcondition(host, postcondition)
@@ -2613,7 +2669,9 @@ class Operations:
             "timeout": timeout,
             "interval": interval,
             "postcondition": self._postcondition_payload(postcondition),
-        }
+        } | _scope_request(window_id, within)
+        if element is not None:
+            request["element"] = _element_request(element)
         builder = _ReceiptBuilder(
             op="toggle",
             host=host,
@@ -2648,7 +2706,9 @@ class Operations:
                     include_actions=True,
                     deadline=deadline,
                     interval=interval,
-                )
+                    window_id=window_id,
+                    within=within,
+                ) if element is None else self._held_target(host, builder, element, app=app)
             except MacOSError as exc:
                 return self._finish(
                     builder.build(
@@ -2691,8 +2751,10 @@ class Operations:
                     )
                 )
 
-            actions = match.get("actions") or ()
-            if "AXPress" not in actions:
+            # A held element's actions are unread: the press itself refuses
+            # one without AXPress, having done nothing.
+            actions = match.get("actions")
+            if actions is not None and "AXPress" not in actions:
                 error: ErrorPayload = {
                     "code": ErrorCode.UNSUPPORTED_OP.value,
                     "message": "Resolved AX target does not expose AXPress; "
@@ -2747,7 +2809,7 @@ class Operations:
                     )
                 )
             except MacOSError as exc:
-                unsent = _sent_nothing(exc)
+                unsent = _sent_nothing(exc) or exc.code == ErrorCode.UNSUPPORTED_OP.value
                 return self._finish(
                     builder.build(
                         outcome=Outcome.FAILED, acted=Acted.NO if unsent else Acted.UNKNOWN,
@@ -3215,11 +3277,14 @@ class Operations:
         value: str,
         *,
         app: str | int,
-        role: str = "text field",
+        element: int | Mapping[str, JSONValue] | None = None,
+        role: str | None = None,
         text: str | None = None,
         title: str | None = None,
         identifier: str | None = None,
         description: str | None = None,
+        window_id: int | None = None,
+        within: int | Mapping[str, JSONValue] | None = None,
         timeout: float = 5.0,
         interval: float = 0.05,
         postcondition: Postcondition | None = None,
@@ -3232,23 +3297,36 @@ class Operations:
         already matches: an AXValue assignment can leave an app's model stale.
         It never submits. Secure fields and control characters are refused.
         Supply an app-level postcondition to verify more than the text.
+        The field is the one text field (``role``, by default) the
+        selectors find, in the window ``window_id`` or under ``within``
+        when given; or ``element``, a match or index the caller holds, in
+        ``app`` only, with no search, as `press` takes it.
         """
         self._check_owner()
         _validate_interval(interval)
         _validate_fill_value(value)
+        _validate_held_element(
+            element, app=app, selectors=(role, text, title, identifier, description, window_id, within),
+        )
         validate_exact_selectors(title=title, identifier=identifier, description=description)
-        search_key = self._host.ax._search_key(None, role)
+        search_key = self._host.ax._search_key(None, role or "text field")
         element_index: int | None = None
 
         def prepare(host: _Host, pid: int, deadline: _Deadline) -> dict[str, JSONValue]:
             nonlocal element_index
             host._refuse_secret_input(pid, "fill")
-            match = host.ax_wait(
-                app=pid, search_key=search_key, text=text, title=title,
-                identifier=identifier, description=description,
-                timeout=deadline.remaining(), interval=interval, actionable=True,
-            )
-            element_index = int(match["element_index"])
+            if element is not None:
+                match = element if isinstance(element, Mapping) else {"element_index": element}
+                held = _held_index(host, element, pid)
+            else:
+                match = host.ax_wait(
+                    app=pid, search_key=search_key, text=text, title=title,
+                    identifier=identifier, description=description,
+                    timeout=deadline.remaining(), interval=interval, actionable=True,
+                    window_id=window_id, within=within,
+                )
+                held = int(match["element_index"])
+            element_index = held
             if (
                 host.get(element_index, "AXRole") not in _PLAIN_TEXT_ROLES
                 or host.get(element_index, "AXSubrole", missing_ok=True) not in _PLAIN_TEXT_SUBROLES
@@ -3350,7 +3428,9 @@ class Operations:
                 "value": _value_summary(value), "search_key": search_key, "text": text,
                 "title": title, "identifier": identifier, "description": description,
                 "interval": interval,
-            },
+            } | _scope_request(window_id, within) | (
+                {} if element is None else {"element": _element_request(element)}
+            ),
             timeout=timeout, postcondition=postcondition, once=once, dry_run=dry_run,
             prepare=prepare, dispatch=dispatch, settle=settle,
         )
@@ -4496,6 +4576,8 @@ class Operations:
         include_actions: bool,
         deadline: _Deadline,
         interval: float,
+        window_id: int | None = None,
+        within: int | Mapping[str, JSONValue] | None = None,
     ) -> tuple[dict[str, JSONValue], int, Mapping[str, JSONValue], JSONValue]:
         """Resolve exactly one AX match for a scoped operation.
 
@@ -4524,6 +4606,8 @@ class Operations:
             timeout=deadline.remaining(),
             interval=interval,
             actionable=True,
+            window_id=window_id,
+            within=within,
         )
         element_index = int(match["element_index"])
         owner = match.get("app")
@@ -4535,6 +4619,24 @@ class Operations:
             builder.bind_app(app_info)
         target = self._match_target(match, app_info)
         return match, element_index, app_info, target
+
+    def _held_target(
+        self,
+        host: _Host,
+        builder: _ReceiptBuilder,
+        element: int | Mapping[str, JSONValue],
+        *,
+        app: str | int,
+    ) -> tuple[Mapping[str, JSONValue], int, Mapping[str, JSONValue], JSONValue]:
+        """The control ``element`` names -- a match a search or `mac.state`
+        returned, or an index -- in the shape `_resolve_target` returns a
+        found one, with no search: ``app``'s own, else it raises, having
+        done nothing. An older match is found again first."""
+        _, app_info = host._resolve_app(app)
+        builder.bind_app(app_info)
+        index = _held_index(host, element, int(app_info["pid"]))
+        match = element if isinstance(element, Mapping) else {"element_index": index}
+        return match, index, app_info, self._match_target(match, app_info)
 
     @staticmethod
     def _match_target(

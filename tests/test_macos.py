@@ -1608,16 +1608,24 @@ def test_ax_menu_item_search_marks_the_items_of_a_closed_menu(monkeypatch) -> No
     ]
 
 
-def test_ax_match_twins_in_two_windows_name_the_windows_and_take_a_window_id(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("second_at", "numbered"),
+    [((300, 200), False), ((100, 100), True)],
+    ids=["told-by-frame", "tabs-told-by-ax-number"],
+)
+def test_ax_match_twins_in_two_windows_name_the_windows_and_take_a_window_id(
+    monkeypatch, second_at, numbered
+) -> None:
     """Two identical Open panels each hold a Cancel: finding the match again
     fails naming each panel's window id, and the match with one of those
-    ids added finds the Cancel in that window."""
+    ids added finds the Cancel in that window. Tabs share one frame, so
+    only the AX window's own number names them."""
     mac = MacOS()
     root, first, second, first_cancel, second_cancel = (object() for _ in range(5))
     data = {
         root: {"AXRole": "AXApplication"},
         first: {"AXRole": "AXWindow", "AXTitle": "Open", "AXFrame": _rect(100, 100, 600, 400)},
-        second: {"AXRole": "AXWindow", "AXTitle": "Open", "AXFrame": _rect(300, 200, 600, 400)},
+        second: {"AXRole": "AXWindow", "AXTitle": "Open", "AXFrame": _rect(*second_at, 600, 400)},
         first_cancel: {"AXRole": "AXButton", "AXTitle": "Cancel"},
         second_cancel: {"AXRole": "AXButton", "AXTitle": "Cancel"},
     }
@@ -1634,8 +1642,10 @@ def test_ax_match_twins_in_two_windows_name_the_windows_and_take_a_window_id(mon
         {"kCGWindowNumber": 8652, "kCGWindowOwnerPID": 42,
          "kCGWindowBounds": {"X": 100, "Y": 100, "Width": 600, "Height": 400}},
         {"kCGWindowNumber": 8875, "kCGWindowOwnerPID": 42,
-         "kCGWindowBounds": {"X": 300, "Y": 200, "Width": 600, "Height": 400}},
+         "kCGWindowBounds": {"X": second_at[0], "Y": second_at[1], "Width": 600, "Height": 400}},
     ])
+    numbers = {first: 8652, second: 8875} if numbered else {}
+    monkeypatch.setattr(mac, "_ax_window_id", numbers.get)
     match = {"pid": 42, "role": "AXButton", "title": "Cancel"}
 
     with pytest.raises(MacOSError, match="in windows 8652 'Open', 8875 'Open'.*add the window_id") as caught:
@@ -2072,6 +2082,121 @@ def test_expect_present_that_never_appears_stays_unmet() -> None:
         mac.do.expect(present("Allow", app="Demo", timeout=0))
 
     assert failed.value.receipt.observed["state"] == "unmet"
+
+
+class _TwoSaveWindows(_ScriptedAX):
+    """TextEdit, pid 9, with two document windows, 101 and 102, each
+    holding a Save button, and a sheet in window 102 holding an OK button
+    like the one in the window behind it. Its search looks under the
+    element it is given, else across the whole app; ``closed`` windows are
+    gone, and a search under one fails as AX does for a dead element."""
+
+    def __init__(self) -> None:
+        super().__init__(apps={"TextEdit": 9})
+        first, second, self.sheet = object(), object(), object()
+        self.windows = {101: first, 102: second}
+        self.window_of: dict[object, object] = {}
+        sheet_ok = self._button(second)
+        self.tree: dict[object, list[tuple[object, str]]] = {
+            first: [(self._button(first), "Save"), (self._button(first), "OK")],
+            second: [(self._button(second), "Save"), (self._button(second), "OK"), (sheet_ok, "OK")],
+            self.sheet: [(sheet_ok, "OK")],
+        }
+        self.closed: set[object] = set()
+        self.searched_under: list[object | None] = []
+
+    def _button(self, window: object) -> object:
+        button = object()
+        self.window_of[button] = window
+        return button
+
+    def _state_window(self, pid: int, window_id: int | None) -> object:
+        assert pid == 9
+        return self.windows[window_id]
+
+    def _is_ax_element(self, value) -> bool:
+        return True
+
+    def _element_pid(self, element) -> int:
+        return 9
+
+    def _copy_attribute(self, element, attribute, **kwargs):
+        assert attribute == "AXWindow"
+        return self.window_of[element]
+
+    def _ax_window_id(self, window) -> int:
+        return next(number for number, held in self.windows.items() if held is window)
+
+    def ax_search(self, *, attributes, app=None, element_index=None, text=None, limit=-1, **kwargs) -> SearchMatches:
+        root = None if element_index is None else self._elements[element_index]
+        self.searched_under.append(root)
+        if root in self.closed:
+            raise MacOSError("gone", details={"ax_error": macos_module.AS.kAXErrorInvalidUIElement})
+        scopes = list(self.windows.values()) if root is None else [root]
+        found = [
+            {"element_index": self._remember_element(button), "role": "AXButton", "title": label,
+             "enabled": True, "actions": ["AXPress"]}
+            for scope in scopes if scope not in self.closed
+            for button, label in self.tree[scope] if label == text
+        ]
+        return _found(*{match["element_index"]: match for match in found}.values())
+
+
+def test_ax_press_tie_across_windows_names_each_window_and_window_id_settles_it() -> None:
+    """Two documents' Save buttons were a tie no argument could settle."""
+    mac = _TwoSaveWindows()
+
+    with pytest.raises(MacOSError, match="pass window_id= or within=") as tie:
+        mac.ax.press("Save", role="button", app="TextEdit")
+    mac.ax.press("Save", role="button", app="TextEdit", window_id=102)
+
+    assert [match["window_id"] for match in tie.value.details["matches"]] == [101, 102]
+    assert "in window_id 101" in str(tie.value)
+    (pressed, _), = mac.pressed
+    assert mac.window_of[mac._elements[pressed]] is mac.windows[102]
+
+
+def test_ax_wait_within_a_sheet_finds_its_button_and_not_the_one_behind_it() -> None:
+    mac = _TwoSaveWindows()
+    sheet = mac._remember_element(mac.sheet)
+
+    with pytest.raises(MacOSError, match="AX wait found 2 matches"):
+        mac.ax.wait("OK", app="TextEdit", window_id=102)
+    match = mac.ax.wait("OK", app="TextEdit", within=sheet)
+
+    assert (match["pid"], mac.searched_under[-1]) == (9, mac.sheet)
+    assert mac._elements[match["element_index"]] in dict(mac.tree[mac.sheet])
+
+
+def test_ax_wait_in_a_window_stamps_the_window_so_the_match_is_found_there_again() -> None:
+    mac = _TwoSaveWindows()
+
+    match = mac.ax.wait("Save", app="TextEdit", window_id=101)
+
+    assert (match["pid"], match["window_id"]) == (9, 101)
+
+
+def test_ax_wait_gone_in_a_window_ends_when_that_window_closes() -> None:
+    mac = _TwoSaveWindows()
+    mac.closed.add(mac.windows[101])
+
+    mac.ax.wait_gone("Save", app="TextEdit", window_id=101, timeout=1, interval=0.001)
+
+    assert mac.searched_under == [mac.windows[101]]
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [{"window_id": 101, "within": {"pid": 9, "element_index": 0}}, {"window_id": 101, "all_apps": True}],
+    ids=["both", "cross-app"],
+)
+def test_a_scoped_wait_refuses_a_second_scope_before_searching(scope) -> None:
+    mac = _TwoSaveWindows()
+
+    with pytest.raises(MacOSError) as refused:
+        mac.ax.wait("Save", **({"app": "TextEdit"} if "all_apps" not in scope else {}), **scope)
+
+    assert (refused.value.code, mac.searched_under) == (ErrorCode.BAD_REQUEST.value, [])
 
 
 def test_ax_press_reports_target_activation(monkeypatch) -> None:
