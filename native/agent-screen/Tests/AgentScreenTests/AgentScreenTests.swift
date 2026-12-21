@@ -342,6 +342,7 @@ final class BrowserAgentsTests: XCTestCase {
                    "typed in “Apply to Substance”")
     let failed = try XCTUnwrap(overview.agents[1].last)
     XCTAssertEqual(BrowserWording.phrase(tool: failed.tool, page: nil, failed: failed.failed), "tried: ran a script in the browser")
+    XCTAssertEqual(BrowserWording.phrase(tool: "tab_metadata", page: "Inbox", failed: false), "worked in “Inbox”")
   }
 
   /// At the companion's start, the agents' earlier calls are history; each later call is news once.

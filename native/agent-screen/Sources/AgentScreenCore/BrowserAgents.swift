@@ -116,11 +116,14 @@ public enum BrowserWording {
   /// lists it. Never the call's arguments, which can hold what was typed.
   public static func phrase(tool: String, page: String?, failed: Bool) -> String {
     let verb: String
-    // The harness's tool names (daemon/tools.ts TOOLS); any other shows as its name.
+    // The harness's tool names (daemon/tools.ts TOOLS). A tool's name says nothing to a person,
+    // so one with no words here is work.
     switch tool {
+    case "web_search", "web_research", "web_research_data", "web_answer", "search_page":
+      return (failed ? "tried: " : "") + "searched the web"
     case "open", "goto": verb = "opened a page"
     case "close": verb = "closed a page"
-    case "click": verb = "clicked"
+    case "click", "real_input": verb = "clicked"
     case "hover": verb = "pointed"
     case "type", "refill", "fill_form": verb = "typed"
     case "select": verb = "chose an option"
@@ -131,8 +134,11 @@ public enum BrowserWording {
     case "keep": verb = "kept a page open"
     case "activate": verb = "brought the browser forward"
     case "shot", "shots", "pdf": verb = "took a picture"
-    case "snapshot", "extract", "harvest", "map": verb = "read the page"
-    default: verb = tool.replacingOccurrences(of: "_", with: " ")
+    case "snapshot", "extract", "harvest", "map", "fetch", "web_fetch", "info": verb = "read a page"
+    case "passwords", "keep_secret", "card_form": verb = "used a saved login"
+    case "learn", "memory", "save_source": verb = "made a note about a site"
+    case "wait", "handoff_wait": verb = "waited"
+    default: verb = "worked"
     }
     let place = page.map { title -> String in
       let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
