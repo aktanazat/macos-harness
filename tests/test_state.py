@@ -646,3 +646,27 @@ def test_a_page_that_changes_leaves_the_browsers_own_buttons_usable() -> None:
     agent = _Agent()
     button = agent.see(browser("Storm nears", "Markets fall"))['button "Reload"']
     assert agent.state(browser("Storm passes", "Markets rise", "Sport"))[button]["title"] == "Reload"
+
+
+def _editor(*files: str, wrapped: bool) -> list[dict[str, object]]:
+    """Unnamed panes side by side, told apart only by the text inside each one's scroll area."""
+    at = 3 if wrapped else 2
+    nodes: list[dict[str, object]] = [
+        {"depth": 0, "role": "AXWindow", "title": "Editor"}, {"depth": 1, "role": "AXSplitGroup"},
+        *([{"depth": 2, "role": "AXGroup"}] * wrapped),
+    ]
+    for name in files:
+        nodes += [
+            {"depth": at, "role": "AXGroup"}, {"depth": at + 1, "role": "AXButton", "title": "Close"},
+            {"depth": at + 1, "role": "AXScrollArea"}, {"depth": at + 2, "role": "AXTextArea", "value": name},
+        ]
+    return nodes
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["panes in the split", "panes in a group in it"])
+@pytest.mark.parametrize("now", [("contract",), ("contract", "notes")], ids=["one closed", "one closed, one opened"])
+def test_a_panes_button_is_refused_once_the_neighbouring_pane_took_its_place(now, wrapped: bool) -> None:
+    agent = _Agent()
+    close = agent.see(_editor("draft", "contract", wrapped=wrapped))['button "Close"']
+    with pytest.raises(MacOSError, match="since your last look"):
+        agent.state(_editor(*now, wrapped=wrapped))[close]

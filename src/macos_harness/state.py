@@ -247,6 +247,9 @@ class _Parent(NamedTuple):
     settled: bool
     # The parts of the window's frame passed on the way here from ``block``.
     frames: tuple[int, ...]
+    # Each unnamed holder on the way here, outermost first: its node, and what
+    # `build_lines` counts its like beside it by.
+    unnamed: tuple[tuple[int, tuple[str, str]], ...]
 
 
 class _Control(NamedTuple):
@@ -257,8 +260,9 @@ class _Control(NamedTuple):
     depth: int
     outside: bool
     steady: bool
-    block: int
-    frames: tuple[int, ...] | None
+    holds: bool
+    # The holder it goes by, and the way there.
+    by: _Parent
 
 
 def _role(node: Node) -> str:
@@ -360,7 +364,7 @@ def build_lines(
     ``unread`` are the nodes whose children did not read, and ``cut`` says the
     walk stopped after the last one. What either may have left out could tell
     two controls apart, so a mark it touches is empty and vouches for none."""
-    root = _Parent(window, 0, False, False, "", False, True, 0, False, ())
+    root = _Parent(window, 0, False, False, "", False, True, 0, False, (), ())
     controls: list[_Control] = []
     stack: list[_Parent] = []
     siblings: dict[tuple[str, str], int] = {}
@@ -389,6 +393,7 @@ def build_lines(
             block, settled = parent.block, parent.settled
         else:
             block, settled = at, False
+        unnamed = parent.unnamed if named else (*parent.unnamed, (at, (parent.key, part)))
         frames = () if block == at else (*parent.frames, at) if node.get("role") in _FRAMES else parent.frames
         folded = parent.children_left_out or (
             node.get("role") in _FOLDED_ROLES
@@ -402,15 +407,16 @@ def build_lines(
         if folded:
             stack.append(parent._replace(
                 key=key, outside=outside, in_menu=in_menu, steady=leads, block=block, settled=settled, frames=frames,
+                unnamed=unnamed,
             ))
             continue
         slot = hashlib.blake2b(f"{parent.key}/{kind}@{position}".encode(), digest_size=8).hexdigest()
         controls.append(_Control(
-            node, key, part, slot, parent.depth, outside, parent.steady and named, block if holds else parent.block,
-            None if holds or parent.settled else parent.frames,
+            node, key, part, slot, parent.depth, outside, parent.steady and named, holds,
+            parent._replace(block=block) if holds else parent,
         ))
         stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu,
-                             leads, block, settled, frames))
+                             leads, block, settled, frames, unnamed))
     was = {element_id: part for element_id, part in last.values()}
     claimed: list[int | None] = []
     for control in controls:
@@ -441,12 +447,25 @@ def build_lines(
         full_value = node.get("value") if isinstance(node.get("value"), str) else ""
         alone = control.steady and bearers[node.get("role"), _label(node)] == 1
         mark = (
-            contents.digest(control.block, control.frames) if not alone else
-            _NAMED_ALONE if contents.lists(control.block) else ""
+            contents.digest(*_region(control, siblings)) if not alone else
+            _NAMED_ALONE if contents.lists(control.by.block) else ""
         )
         lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node, mark))
         offscreen.append(control.outside)
     return lines, offscreen, next_id, slots
+
+
+def _region(control: _Control, siblings: Mapping[tuple[str, str], int]) -> tuple[int, tuple[int, ...] | None]:
+    """The holder whose contents tell ``control`` from its like, and the parts
+    of the window's frame on the way to it, or None where every part inside
+    counts: in a row of data, and in an unnamed holder with another beside it,
+    which one of two editor panes is until its text is read."""
+    if control.holds or control.by.settled:
+        return control.by.block, None
+    twin = next((at for at, like in control.by.unnamed if siblings[like] > 1), None)
+    if twin is None:
+        return control.by.block, control.by.frames
+    return min(twin, control.by.block), None
 
 
 class _Contents:
@@ -466,8 +485,8 @@ class _Contents:
         """All that ``holder`` contains, or "" when the walk may have missed
         some. Of a window's other scroll areas, toolbars and web pages, those
         not among ``frames``, only that they are there: a page that changes
-        does not move the toolbar's buttons. ``frames`` is None for a row of
-        data, where everything inside counts."""
+        does not move the toolbar's buttons. All of it counts where
+        ``frames`` is None (`_region`)."""
         found = self._digests.get((holder, frames))
         if found is None:
             found = self._digests[holder, frames] = self._digest(holder, frames)
