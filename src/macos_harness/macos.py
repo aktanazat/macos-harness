@@ -4245,10 +4245,10 @@ class MacOS:
         sits in: the one it names, else the one Accessibility gives for its
         ``AXWindow``; None for an agent's handle or where neither says."""
         named = match.get("window_id")
-        if type(named) is int:
+        if isinstance(named, int) and not isinstance(named, bool):
             return named
         index = match.get("element_index")
-        element = self._elements.get(index) if type(index) is int else None
+        element = self._elements.get(index) if isinstance(index, int) else None
         if element is None or not self._is_ax_element(element):
             return None
         window = self._copy_attribute(element, "AXWindow")
@@ -5269,9 +5269,9 @@ class MacOS:
                 "menu or dialog, so it may have taken effect: look before "
                 "you retry"
             )
-        click: dict[str, JSONValue] = {}
+        details: dict[str, object] = {"element_index": element_index, "action": normalized}
         if normalized == "AXPress" and pid is not None:
-            click = {"element": element_index, "app": pid}
+            details["click"] = {"element": element_index, "app": pid}
             hints.append(
                 "the press may have run, so nothing clicks for it; once a look shows "
                 f"it did nothing, mac.click(element=<this element>, app={pid}) clicks its center"
@@ -5280,9 +5280,7 @@ class MacOS:
             f"Perform {normalized} on element {element_index}",
             error,
             hint="; ".join(hints) or None,
-            element_index=element_index,
-            action=normalized,
-            **({"click": click} if click else {}),
+            **details,
         )
 
     def _action_button(self, element: object, name: str) -> object | None:
@@ -8147,7 +8145,7 @@ class MacOS:
 
     def _pointer_result(
         self, app: str | int | None, pid: int, window_id: int, *, in_front: bool, background: str
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """What a pointer input reports: the virtual pointer, the window it
         went to, whether its app was in front, and, when it was not, what
         ``background`` says may have been lost there and how to tell."""
@@ -8377,7 +8375,7 @@ class MacOS:
         window_id: int | None = None,
         screenshot: str | Path | None = None,
         coordinate_space: str = "screenshot",
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """Post one mouse-moved event to ``app``'s window at ``x``, ``y``,
         or at ``element``'s center, as `click` aims, without moving the
         physical pointer: what a view shows under a resting pointer, a
@@ -8425,7 +8423,7 @@ class MacOS:
         duration: float = 0.25,
         steps: int = 12,
         modifiers: str | Iterable[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """Drag ``button`` from one point to another in ``app``, every
         event routed to the window that took the mouse-down and holding
         ``modifiers`` as `click` does, as an option-drag copies. The

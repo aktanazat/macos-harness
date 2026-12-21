@@ -528,3 +528,34 @@ def test_a_click_covered_by_an_element_in_no_window_posts_nothing(click: Callabl
 
     assert (caught.value.code, mac.posted) == (ErrorCode.UNSUPPORTED_OP, [])
     assert not isinstance(caught.value, OperationError) or caught.value.receipt.acted is Acted.NO
+
+
+class _Hovered(_Covered):
+    """`_Covered` recording each mouse-moved event instead of posting it."""
+
+    def __init__(self, *answers: Callable[[_Node, _Node], _Node | None]) -> None:
+        super().__init__(*answers)
+        self.moved: list[tuple[int, tuple[float, float], int]] = []
+
+    def _hold_before_input(self, pid: int | None, window_id: int | None = None) -> None:
+        return None
+
+    def _post_mouse(self, pid, window, button, event_type, point, *, click_state=None, flags=0) -> None:
+        self.moved.append((pid, point, window.window_id))
+
+
+def test_hover_on_an_element_moves_to_its_center() -> None:
+    mac = _Hovered(lambda row, window: row)
+
+    mac.hover(element=_EARLIER, app="Sona")
+
+    assert mac.moved == [(_SONA, (250.0, 220.0), _WINDOW)]
+
+
+def test_hover_on_a_covered_element_moves_nothing() -> None:
+    mac = _Hovered(lambda row, window: _Node(_Node()))
+
+    with pytest.raises(MacOSError) as refused:
+        mac.hover(element=_EARLIER, app="Sona")
+
+    assert (refused.value.code, mac.moved) == (ErrorCode.UNSUPPORTED_OP, [])

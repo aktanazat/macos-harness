@@ -1230,6 +1230,29 @@ def test_do_verbs_search_only_the_window_they_name(call, searched: str) -> None:
     assert receipt.request["window_id"] == 5
 
 
+_SHEET = {"element_index": 9, "pid": 41, "role": "AXSheet"}
+
+
+@pytest.mark.parametrize(
+    ("call", "searched"),
+    [
+        (lambda do: do.press("Save", app="Demo", within=_SHEET), "press_calls"),
+        (lambda do: do.set(True, app="Demo", text="Wi-Fi", within=_SHEET), "wait_calls"),
+        (lambda do: do.toggle(True, app="Demo", text="Wi-Fi", within=_SHEET), "wait_calls"),
+        (lambda do: do.fill("x", app="Demo", within=_SHEET), "wait_calls"),
+    ],
+    ids=["press", "set", "toggle", "fill"],
+)
+def test_do_verbs_search_only_under_the_element_they_name(call, searched: str) -> None:
+    host, operations = _form_ops()
+    host.toggle_on_press = True
+
+    receipt = call(operations)
+
+    assert [found["within"] for found in getattr(host, searched)] == [_SHEET]
+    assert receipt.request["within"]["role"] == "AXSheet"
+
+
 def test_press_atomic_focus_changed_is_acted_yes() -> None:
     host, operations = _ops()
     host.press_results.append(FocusChangedError("focus moved"))
