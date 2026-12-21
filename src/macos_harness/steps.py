@@ -109,7 +109,8 @@ class StepsResult:
 
 def run_steps(ops: Operations, steps: Sequence[Mapping[str, object]], *, app: str | int) -> StepsResult:
     """Check every step against its verb, then send them in order; see
-    `Operations.steps`."""
+    `Operations.steps`. A step's ``element`` may be a function, called just
+    before the step, that finds it then."""
     if isinstance(app, bool) or not isinstance(app, str | int):
         raise MacOSError(
             "steps needs app=, the app every step acts on",
@@ -195,6 +196,10 @@ def _call(ops: Operations, index: int, step: Mapping[str, object], app: str | in
             code=ErrorCode.BAD_REQUEST,
             details={"step": index},
         ) from None
+    element = arguments.get("element")
+    if callable(element):
+        # Found on this step's turn: the steps before it may have moved it.
+        return lambda: verb(**{**arguments, "element": element()})
     return partial(verb, **arguments)
 
 

@@ -85,3 +85,21 @@ def test_steps_stops_at_a_type_step_refused_under_secure_input() -> None:
     assert (result.status, result.stopped_at) == ("stopped", 0)
     assert result.receipts[0].error["details"]["reason"] == "secure_input_in_app"
     assert (host.type_calls, host.key_calls) == ([], [])
+
+
+def test_a_steps_control_is_found_on_its_turn_after_the_steps_before_it() -> None:
+    """Found before the first step, it could be another row's by the time it was pressed."""
+    host = _StepsHost()
+    pressed_when_found: list[int] = []
+
+    def find() -> dict[str, object]:
+        pressed_when_found.append(len(host.press_calls))
+        raise MacOSError("[4] changed since your last look", code=ErrorCode.ELEMENT_UNKNOWN)
+
+    result = Operations(host, _sleep=lambda _seconds: None).steps(
+        [{"op": "press", "text": "1"}, {"op": "press", "element": find}, {"op": "press", "text": "2"}], app="Demo"
+    )
+    assert isinstance(result.strip, tuple)
+    shutil.rmtree(result.strip[-1].parent)
+
+    assert (pressed_when_found, result.stopped_at, len(host.press_calls)) == ([1], 1, 1)

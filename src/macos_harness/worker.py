@@ -24,6 +24,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 
 from ._ax_changes import AppChanges
@@ -174,17 +175,14 @@ def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None,
         raise MacOSError(exc.args[0], code=ErrorCode.ELEMENT_UNKNOWN) from None
 
 
-def targeted(mac: MacOS, app: str | int, verb: str, values: dict[str, object], states: dict) -> None:
+def targeted(mac: MacOS, app: str | int, values: dict[str, object], states: dict) -> None:
     state_id = values.pop("state_id", None)
     if state_id is not None:
-        values["element"] = held(mac, app, state_id, values.get("window_id"), states)
-        if verb in ("press", "set"):
-            # The control found is the scope already.
-            values.pop("window_id", None)
+        # The control found is the scope, and names its own window.
+        values["element"] = held(mac, app, state_id, values.pop("window_id", None), states)
 
 
 def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
-    states: dict = {}
     calls = []
     for index, step in enumerate(values["steps"]):
         op = step.get("op") if isinstance(step, dict) else None
@@ -199,7 +197,9 @@ def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, ob
             calls.append({"op": "expect", "condition": postcondition(expect)})
             continue
         args = arguments({key: value for key, value in step.items() if key not in ("op", "expect")}, BY_VERB[op].arguments if op in BY_VERB else set())
-        targeted(mac, app, op, args, states)
+        state_id = args.pop("state_id", None)
+        if state_id is not None:
+            args["element"] = partial(held, mac, app, state_id, args.pop("window_id", None))
         if expect is not None:
             args["postcondition"] = postcondition(expect)
         calls.append({"op": "menu_search" if op == "menu" else op, **args})
@@ -423,7 +423,7 @@ def act(
             return {"summary": f"changed after {changed['elapsed_ms'] / 1000:.2f}s", "wait": changed}
         receipt = mac.do.expect(replace(postcondition({**condition}, values.get("timeout")), app=app))
         return {"receipt": receipt.to_json(), "summary": str(receipt)}
-    targeted(mac, app, verb, values, states)
+    targeted(mac, app, values, states)
     do = getattr(mac.do, VERBS.get(verb, verb), None)
     if verb == "set":
         do = {bool: mac.do.toggle, str: mac.do.fill}.get(type(values["value"]), mac.do.set)
@@ -578,7 +578,8 @@ def prompts() -> list[str]:
     try:
         listed = json.loads(Path("~/.agent-display/popups.json").expanduser().read_text())
         os.kill(int(listed["companion_pid"]), 0)
-        found = listed["popups"]
+        # A prompt on his screen that no agent raised is his business alone.
+        found = [each for each in listed["popups"] if each["display"] or each["agent_app_pid"]]
     except (OSError, ValueError, KeyError, TypeError):
         return []
     return [

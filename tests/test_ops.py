@@ -1210,19 +1210,20 @@ def test_a_held_element_beside_a_search_is_refused_before_anything_resolves(call
 
 
 @pytest.mark.parametrize(
-    ("call", "searched"),
+    ("call", "searched", "reads"),
     [
-        (lambda do: do.press("Save", app="Demo", window_id=5), "press_calls"),
-        (lambda do: do.press("Save", app="Demo", window_id=5, dry_run=True), "wait_calls"),
-        (lambda do: do.set(True, app="Demo", text="Wi-Fi", window_id=5), "wait_calls"),
-        (lambda do: do.toggle(True, app="Demo", text="Wi-Fi", window_id=5), "wait_calls"),
-        (lambda do: do.fill("x", app="Demo", window_id=5), "wait_calls"),
+        (lambda do: do.press("Save", app="Demo", window_id=5), "press_calls", "text"),
+        (lambda do: do.press("Save", app="Demo", window_id=5, dry_run=True), "wait_calls", "text"),
+        (lambda do: do.set(True, app="Demo", text="Wi-Fi", window_id=5), "wait_calls", False),
+        (lambda do: do.toggle(True, app="Demo", text="Wi-Fi", window_id=5), "wait_calls", False),
+        (lambda do: do.fill("x", app="Demo", window_id=5), "wait_calls", "text"),
     ],
     ids=["press", "press-dry-run", "set", "toggle", "fill"],
 )
-def test_do_verbs_search_only_the_window_they_name(call, searched: str) -> None:
+def test_do_verbs_search_only_the_window_they_name(call, searched: str, reads: object) -> None:
     host, operations = _form_ops()
     host.toggle_on_press = True
+    host.value = reads
 
     receipt = call(operations)
 
@@ -1234,23 +1235,32 @@ _SHEET = {"element_index": 9, "pid": 41, "role": "AXSheet"}
 
 
 @pytest.mark.parametrize(
-    ("call", "searched"),
+    ("call", "searched", "reads"),
     [
-        (lambda do: do.press("Save", app="Demo", within=_SHEET), "press_calls"),
-        (lambda do: do.set(True, app="Demo", text="Wi-Fi", within=_SHEET), "wait_calls"),
-        (lambda do: do.toggle(True, app="Demo", text="Wi-Fi", within=_SHEET), "wait_calls"),
-        (lambda do: do.fill("x", app="Demo", within=_SHEET), "wait_calls"),
+        (lambda do: do.press("Save", app="Demo", within=_SHEET), "press_calls", "text"),
+        (lambda do: do.set(True, app="Demo", text="Wi-Fi", within=_SHEET), "wait_calls", False),
+        (lambda do: do.toggle(True, app="Demo", text="Wi-Fi", within=_SHEET), "wait_calls", False),
+        (lambda do: do.fill("x", app="Demo", within=_SHEET), "wait_calls", "text"),
     ],
     ids=["press", "set", "toggle", "fill"],
 )
-def test_do_verbs_search_only_under_the_element_they_name(call, searched: str) -> None:
+def test_do_verbs_search_only_under_the_element_they_name(call, searched: str, reads: object) -> None:
     host, operations = _form_ops()
     host.toggle_on_press = True
+    host.value = reads
 
     receipt = call(operations)
 
     assert [found["within"] for found in getattr(host, searched)] == [_SHEET]
     assert receipt.request["within"]["role"] == "AXSheet"
+
+
+def test_toggle_refuses_a_control_that_reads_text_without_pressing_it() -> None:
+    """On a pop up button reading "Large" it pressed, and opened the menu."""
+    host, operations = _ops()
+    host.value = "Large"
+    error = _failed(lambda: operations.toggle(False, app="Demo", text="Size"))
+    assert (error.code, error.receipt.acted, host.action_calls) == (ErrorCode.UNSUPPORTED_OP, Acted.NO, 0)
 
 
 def test_press_atomic_focus_changed_is_acted_yes() -> None:

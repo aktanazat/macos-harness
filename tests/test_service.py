@@ -247,6 +247,29 @@ def test_a_call_running_when_the_service_is_told_to_stop_still_gets_its_reply(ho
     assert running.process.wait(timeout=30) == 0
 
 
+@pytest.mark.parametrize("agent_lives", [True, False], ids=["while its agent runs", "not once its agent is gone"])
+def test_new_code_waits_for_an_open_recording(home: Path, tmp_path: Path, agent_lives: bool) -> None:
+    source = tmp_path / "code/macos_harness"
+    shutil.copytree(Path(macos_harness.__file__).parent, source)
+    held = (source / "worker.py").read_text().replace("if session.holding():", "if True:")
+    (source / "worker.py").write_text(held)
+    running = _start(home, {**os.environ, "PYTHONPATH": str(source.parent)})
+    gone = subprocess.Popen(["/usr/bin/true"])
+    gone.wait()
+    with client.connect() as line:
+        line.ask({"op": "tool", "verb": "data", "app": None, "agent_id": "one", "args": {"action": "shortcuts"},
+                  "host": os.getpid() if agent_lives else gone.pid})
+    (source / "tools.py").write_text((source / "tools.py").read_text() + "\n")
+    if agent_lives:
+        assert running.status()["new_code_waits_on"] == ["one in "]
+        assert running.status()["new_code_waits_on"] == ["one in "]
+    else:
+        client.status()
+        running.wait_for(lambda: running.process.poll() is not None, "exit for the new code")
+    running.process.stdin.close()
+    assert running.process.wait(timeout=30) == 0
+
+
 def test_a_second_service_leaves_the_first_one_answering(service: Running) -> None:
     second = subprocess.run(
         [sys.executable, "-m", "macos_harness.cli", "serve"], env=service.env, capture_output=True, timeout=30,
@@ -336,6 +359,21 @@ def test_an_actions_reply_quotes_what_changed_in_a_long_text_not_the_text(
     text = worker.brief("~" + line(after), state)
     assert shown in text
     assert len(text) < 400
+
+
+def test_only_prompts_that_agents_raised_or_hid_are_told_to_agents(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """His own keychain prompt names a bank; agents have no business reading it."""
+    monkeypatch.setenv("HOME", str(home))
+    folder = home / ".agent-display"
+    folder.mkdir()
+    his = {"window_id": 9, "owner": "SecurityAgent", "title": "chase.com", "display": None, "agent_app_pid": None}
+    hidden = {**his, "window_id": 10, "title": "", "display": "Agents"}
+    raised = {**his, "window_id": 11, "title": "Allow?", "agent_app_pid": 5}
+    (folder / "popups.json").write_text(json.dumps({"companion_pid": os.getpid(), "popups": [his, hidden, raised]}))
+    told = "\n".join(worker.prompts())
+    assert ("chase.com" in told, "window_id 10" in told, "window_id 11" in told) == (False, True, True)
 
 
 def _children(pid: int) -> list[str]:

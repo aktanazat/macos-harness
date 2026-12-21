@@ -3163,6 +3163,7 @@ class MacOS:
             "\n".join([header, *body, *notes]), matches, complete=complete, lines=read,
             seen=seen, shows=shows, on_show=remember, owner=owner,
             latest=self._state_reads.latest((pid, window_key), read, complete=complete), window_id=number,
+            steady={line.id for line in lines if line.steady}, whole=previous is not None,
         )
 
     def _state_window(self, pid: int, window_id: int | None) -> object:
@@ -8096,11 +8097,18 @@ class MacOS:
         point = self._screen_point(x, y, coordinate_space, pid=pid)
         return pid, point, self._pictured_window(window_id, coordinate_space)
 
-    def _own_window(self, element: ElementRef) -> int | None:
-        """The window ``element`` lies in, where its click goes: one in a
-        panel or popover must not reach the document window behind it. None
-        for a line of text, which names no control."""
-        return None if names_text_line(element) else self._element_window_id(self._element(element))
+    def _own_window(self, element: ElementRef, window_id: int | None) -> int | None:
+        """The window a click on ``element`` goes to: the one it lies in,
+        which may be a panel, popover or sheet over the app's ordinary
+        window. ``window_id`` counts where Accessibility names none, and
+        naming another is refused."""
+        own = None if names_text_line(element) else self._element_window_id(self._element(element))
+        if own is not None and window_id is not None and own != window_id:
+            raise MacOSError(
+                f"The element lies in window {own}, not window {window_id}; leave window_id out",
+                code=ErrorCode.BAD_REQUEST, details={"window_id": window_id, "element_window_id": own},
+            )
+        return own or window_id
 
     def _aimed_window(
         self, pid: int, point: tuple[float, float] | None, element: ElementRef | None, window_id: int | None
@@ -8110,7 +8118,7 @@ class MacOS:
         holds still, refused where another element covers it."""
         if element is not None:
             point = self._element_point(element, pid)
-            window_id = window_id or self._own_window(element)
+            window_id = self._own_window(element, window_id)
         assert point is not None
         window = self._target_window(pid, point, window_id)
         if element is not None:

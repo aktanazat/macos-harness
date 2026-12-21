@@ -587,3 +587,10 @@ def test_a_click_on_a_control_in_a_floating_panel_goes_to_the_panel(click: Calla
     mac = _Panel()
     click(mac, mac.row_index)
     assert [window for _pid, _point, window in mac.posted] == [77]
+
+
+def test_a_click_that_names_another_window_than_the_controls_own_posts_nothing() -> None:
+    mac = _Panel()
+    with pytest.raises(MacOSError, match="lies in window 77, not window 31"):
+        mac.click(element=mac.row_index, app="Sona", window_id=31)
+    assert mac.posted == []
