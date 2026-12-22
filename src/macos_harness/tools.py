@@ -27,6 +27,7 @@ _CONDITION: Schema = {
     "properties": {
         "state": {"enum": ["present", "gone", "equals"]},
         **_SELECTORS,
+        "title": {"type": "string", "description": "Exact AXTitle. A label mac_state shows may be a description instead, so prefer text."},
         "value": {"type": ["string", "number", "boolean"], "description": "Required for equals."},
         "attribute": {"type": "string", "description": "Attribute equals compares; default AXValue."},
         "loose": {"type": "boolean", "description": "Routes only: numbers and dates in the label may change."},

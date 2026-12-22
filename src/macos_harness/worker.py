@@ -90,9 +90,11 @@ class Watching:
 @dataclass
 class Session:
     macs: dict[str, MacOS] = field(default_factory=dict)
-    scriptable: dict[str | int, bool] = field(default_factory=dict)
+    scriptable: dict[tuple[MacOS, str | int], bool] = field(default_factory=dict)
     recordings: dict[str, Recording] = field(default_factory=dict)
     watches: dict[str, Watching] = field(default_factory=dict)
+    # Each agent's own MacOS, with the bundle id of an app whose saved flows it was told of.
+    told: set[tuple[MacOS, str]] = field(default_factory=set)
 
     def holding(self) -> bool:
         # A recording lives in this process until mac_route save or cancel,
@@ -207,9 +209,10 @@ def labelled(mac: MacOS, app: str | int, values: dict[str, object]) -> object:
         state = mac.state(app, window_id=window_id)
         found = state.labelled(label, role)
         if len(found) > 1:
-            listed = "; ".join(state.lines[element_id].strip() for element_id in found)
+            # Printed, so that the id the agent picks from it is one it has seen.
+            shown = mac.state(app, window_id=window_id, query=label).text
             raise MacOSError(
-                f"{len(found)} controls are labelled {label!r}: {listed}. Print mac_state and use a state_id",
+                f"{len(found)} controls are labelled {label!r}; press the state_id of the one you mean.\n{shown}",
                 code=ErrorCode.BAD_REQUEST,
             )
         if found and state.complete:
@@ -436,7 +439,12 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
         mac = session.macs[agent_id] = MacOS(agent_id=agent_id)
         mac.before_input_store = ServicePictures()
     if verb == "route":
-        return shown_route(route(session, mac, agent_id, app, values))
+        reply = shown_route(route(session, mac, agent_id, app, values))
+        if "run" in reply and not reply["failed"]:
+            # Where the replay ended is what the agent came for.
+            state = look(mac, app, None)
+            reply["text"] += f"\n{state if isinstance(state, MacOSError) else state.text}"
+        return reply
     sends = tool.acts or verb in ("steps", "script", "shortcut")
     if sends and agent_id in session.watches:
         raise MacOSError(
@@ -687,16 +695,18 @@ def read_window(session: Session, mac: MacOS, app: str | int | None, values: dic
 
 
 def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
-    if app not in session.scriptable:
-        session.scriptable[app] = scriptable(mac.status(app)["app"]["path"])
+    about = mac.status(app)["app"]
+    # Both are said once: an agent that read them does not need them on every look.
+    if (first := (mac, app) not in session.scriptable):
+        session.scriptable[mac, app] = scriptable(about["path"])
     try:
         state = mac.state(app, **values)
     except MacOSError as exc:
-        if not session.scriptable[app]:
+        if not session.scriptable[mac, app]:
             raise
         raise annotated(exc, SCRIPTABLE) from exc
-    text = f"{state.text}\n{SCRIPTABLE}." if session.scriptable[app] else state.text
-    return {"text": text, "complete": state.complete}
+    hint = [f"{SCRIPTABLE}."] if first and session.scriptable[mac, app] else []
+    return {"text": "\n".join([state.text, *hint, *flows(session, mac, about["bundle_id"])]), "complete": state.complete}
 
 
 def find(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
@@ -714,9 +724,23 @@ def launch(session: Session, mac: MacOS, app: str, values: dict[str, object]) ->
         {key: window[key] for key in ("window_id", "title") if key in window}
         for window in started.get("windows") or ()
     ]
-    return {"launch": plain(started), "text": json.dumps(
+    text = json.dumps(
         {"app": started["app"], "launched": started["launched"], "windows": windows}, ensure_ascii=False, default=str
-    )}
+    )
+    return {"launch": plain(started), "text": "\n".join([text, *flows(session, mac, started["app"].get("bundle_id"))])}
+
+
+def flows(session: Session, mac: MacOS, bundle: object) -> list[str]:
+    """A line naming the app's saved flows, once to each agent: one nobody
+    names is one no agent looks for."""
+    if not isinstance(bundle, str) or (mac, bundle) in session.told:
+        return []
+    session.told.add((mac, bundle))
+    saved = [
+        flow["name"] + (f" ({', '.join(flow['inputs'])})" if flow["inputs"] else "")
+        for flow in mac.route.list(app=bundle) if "error" not in flow
+    ]
+    return [f"Saved flows, each done whole by mac_route run --name NAME: {', '.join(saved)}"] if saved else []
 
 
 def ask(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:

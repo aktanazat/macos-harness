@@ -1102,7 +1102,7 @@ def _one_line(value: str) -> str:
 # What the AXError codes agents meet mean, so an error says what happened
 # instead of only a number. Apple's `AXError.h`, in words.
 _AX_ERROR_MEANINGS = {
-    -25202: "the element is gone; query it again",
+    -25202: "the element is gone, or scrolled out of a list that keeps only what it shows; scroll, then query it again",
     -25204: "the app did not answer in time",
     -25205: "the element has no such attribute",
     -25206: "the element does not support that action",

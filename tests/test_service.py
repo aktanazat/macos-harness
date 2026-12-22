@@ -19,6 +19,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import Quartz
@@ -438,7 +439,7 @@ class _Window:
     def __init__(self, *controls: dict[str, object], complete: bool = True) -> None:
         self.controls, self.complete = controls, complete
 
-    def state(self, app: str, window_id: int | None = None) -> AppState:
+    def state(self, app: str, window_id: int | None = None, query: str | None = None) -> AppState:
         nodes = [{"depth": 0, "role": "AXWindow", "title": "Mail"}, *({"depth": 1, **node} for node in self.controls)]
         lines, _outside, _next, _slots = build_lines(nodes, {}, 1, None, {}, "1")
         read, marks = {line.id: line.text for line in lines}, {line.id: line.mark for line in lines}
@@ -471,6 +472,18 @@ def test_any_label_the_state_shows_names_its_control(control: dict[str, object],
 def test_a_label_is_refused_unless_one_control_is_known_to_have_it(window: _Window, refusal: str) -> None:
     with pytest.raises(MacOSError, match=refusal):
         worker.labelled(window, "Mail", {"title": "Delete", "timeout": 0.01})
+
+
+def test_an_apps_saved_flows_are_named_to_each_agent_once() -> None:
+    """Agents did a saved flow by hand in every timed run: nothing said it existed."""
+    saved = [{"name": "open-project", "inputs": ["project"]}, {"name": "tasks-today", "inputs": []},
+             {"name": "torn", "error": {"code": "bad_request"}}]
+    session = worker.Session()
+    first, second = (type("Agent", (), {"route": SimpleNamespace(list=lambda app: saved)})() for _ in range(2))
+    told = worker.flows(session, first, "com.example.app")
+    assert len(told) == 1 and "open-project (project), tasks-today" in told[0] and "torn" not in told[0]
+    assert worker.flows(session, first, "com.example.app") == []
+    assert worker.flows(session, second, "com.example.app") == told
 
 
 def _children(pid: int) -> list[str]:
