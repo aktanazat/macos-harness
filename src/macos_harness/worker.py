@@ -394,7 +394,8 @@ def route(
         steps = next((flow.get("steps", ()) for flow in mac.route.list(app=bundle) if flow["name"] == name), ())
         reply: dict[str, object] = {
             "run": result.to_json(),
-            "steps": [f"{step}: {receipt}" for step, receipt in zip(steps, result.steps_run, strict=False)],
+            "path": list(steps),
+            "steps": [str(receipt) for receipt in result.steps_run],
         }
         if result.handoff is not None:
             reply["prompt"] = result.handoff.to_prompt()
@@ -559,22 +560,31 @@ def observed(
             raise
         settle(changes)
     text, picture = ("", see(mac, app)) if after == "see" else report(mac, app, window_id, before)
-    dropped = _DROPPED if "No change" in text and _behind(reply) else ""
-    reply["text"] = "\n".join(part for part in (reply["summary"], text, dropped) if part)
+    reply["text"] = "\n".join(part for part in (reply["summary"], text, _ignored(mac, reply) if "No change" in text else "") if part)
     if picture is not None:
         reply["image"] = picture
     return reply
 
 
 _DROPPED = "This app is behind others, and macOS drops most clicks and drags there: use mac_press, mac_set or mac_key."
+_NO_COMMANDS = (
+    "An app behind others disables most document commands, and ignores their shortcuts too; "
+    "one that saves by itself, as TextEdit does, saves a file it opened when that window is closed"
+)
 
 
-def _behind(reply: Mapping[str, object]) -> bool:
-    """Whether this was mouse input to an app that is not in front."""
+def _ignored(mac: MacOS, reply: Mapping[str, object]) -> str:
+    """Why an input to an app that is not in front may have done nothing."""
     receipt, result = reply.get("receipt"), reply.get("result")
-    if isinstance(receipt, dict):
-        return receipt["op"] == "click" and bool((receipt.get("target") or {}).get("background"))
-    return isinstance(result, dict) and "scrolled" not in result and result.get("target_is_frontmost") is False
+    if isinstance(result, dict):
+        return _DROPPED if "scrolled" not in result and result.get("target_is_frontmost") is False else ""
+    if not isinstance(receipt, dict) or receipt["op"] not in ("click", "key"):
+        return ""
+    if receipt["op"] == "key" and "cmd" not in str(receipt["request"].get("key")).lower():
+        return ""
+    if (receipt["target"]["app"] or {}).get("pid") == (mac.frontmost() or {}).get("pid"):
+        return ""
+    return _DROPPED if receipt["op"] == "click" else f"{_NO_COMMANDS}."
 
 
 def look(mac: MacOS, app: str | int, window_id: int | None) -> AppState | MacOSError:
@@ -806,9 +816,11 @@ def shown_route(reply: dict[str, object]) -> dict[str, object]:
     run = reply.get("run")
     if run is not None:
         failed = run["status"] not in ("done", "already")
+        # One step can leave several receipts, so what was done is told by the route's own steps.
+        path = f": {', '.join(reply['path'])}" if run["status"] == "done" else ""
         text = reply.get("prompt") or "\n".join(
-            [f"Replay {run['status']}." + (" Read the app with mac_state before acting, and replay only from the route's start." if failed else ""),
-             *(reply.get("steps") or ()), *([json.dumps(run, ensure_ascii=False)] if failed else ())]
+            [f"Replay {run['status']}{path}." + (" Read the app with mac_state before acting, and replay only from the route's start." if failed else ""),
+             *([*(reply.get("steps") or ()), json.dumps(run, ensure_ascii=False)] if failed else ())]
         )
         return {**reply, "failed": failed, "text": text}
     watch = reply.get("watch")
@@ -840,10 +852,7 @@ def _next(exc: MacOSError) -> str:
     if exc.code == ErrorCode.APP_NOT_FOUND.value:
         return ". mac_launch starts an app that is not running"
     if exc.details.get("disabled"):
-        return (
-            ". An app behind others disables most document commands, and ignores their shortcuts too; "
-            "one that saves by itself, as TextEdit does, saves a file it opened when that window is closed"
-        )
+        return f". {_NO_COMMANDS}"
     return ""
 
 

@@ -3923,10 +3923,18 @@ class Operations:
             index, window = pressed
             if postcondition is not None:
                 return None
-            effect = self._await_effect(
-                deadline, lambda: host._window_done(window, action), {"window": action}
-            )
-            sheet = host._window_sheet(index) if effect is None and action == "close" else None
+            sheet: dict[str, JSONValue] | None = None
+
+            def answered() -> bool:
+                # Done, or stopped by a prompt: no wait gets past one.
+                nonlocal sheet
+                if host._window_done(window, action):
+                    sheet = None
+                    return True
+                sheet = host._window_sheet(index) if action == "close" else None
+                return sheet is not None and bool(sheet["buttons"])
+
+            effect = self._await_effect(deadline, answered, {"window": action})
             if sheet is not None:
                 kind = f"{sheet['description']} " if sheet["description"] else ""
                 raise _BlockedEffect(

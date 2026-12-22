@@ -474,6 +474,20 @@ def test_a_label_is_refused_unless_one_control_is_known_to_have_it(window: _Wind
         worker.labelled(window, "Mail", {"title": "Delete", "timeout": 0.01})
 
 
+@pytest.mark.parametrize(("op", "key", "front", "hint"), [
+    pytest.param("key", "cmd+s", 2, "saves a file it opened when that window is closed", id="shortcut behind"),
+    pytest.param("key", "cmd+s", 1, None, id="shortcut in front"),
+    pytest.param("key", "down", 2, None, id="plain key"),
+    pytest.param("click", None, 2, "drops most clicks", id="click behind"),
+    pytest.param("press", None, 2, None, id="press works behind"),
+])
+def test_an_input_macos_ignores_behind_other_apps_says_so(op: str, key: str | None, front: int, hint: str | None) -> None:
+    """Agents tried ten ways to save after cmd+s silently did nothing."""
+    mac = SimpleNamespace(frontmost=lambda: {"pid": front})
+    said = worker._ignored(mac, {"receipt": {"op": op, "request": {"key": key}, "target": {"app": {"pid": 1}}}})
+    assert (hint in said) if hint else said == ""
+
+
 def test_an_apps_saved_flows_are_named_to_each_agent_once() -> None:
     """Agents did a saved flow by hand in every timed run: nothing said it existed."""
     saved = [{"name": "open-project", "steps": ['press "Projects"', "press <project>"]},

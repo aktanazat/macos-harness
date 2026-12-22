@@ -153,6 +153,20 @@ class _Watched(_Sona):
         return super()._window_description(window_id)
 
 
+def test_a_close_stops_waiting_at_the_first_look_that_finds_a_prompt(app_input_free) -> None:
+    """A prompt already on screen was reported only once the whole wait had passed."""
+    mac = _Watched(app_input_free, stays=True)
+    mac.attributes["window"]["AXChildren"] = ["sheet"]
+    mac.attributes |= {
+        "sheet": {"AXRole": "AXSheet", "AXChildren": ["save"]}, "save": {"AXRole": "AXButton", "AXTitle": "Save"},
+    }
+
+    with pytest.raises(OperationError, match="prompt is open"):
+        mac.do.window("close", app="Sona", timeout=1.0)
+
+    assert len(mac.input_free) == 1
+
+
 def test_other_runs_send_sona_input_while_a_close_waits_for_its_window(app_input_free) -> None:
     """A window asking to save stays for the whole wait, which kept every
     other run's input from Sona, an answer to that prompt among it."""
