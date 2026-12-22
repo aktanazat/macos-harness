@@ -635,15 +635,25 @@ def _bound(part: _Bindable, inputs: Mapping[str, str]) -> _Bindable:
 
 
 def _told(step: Mapping[str, JSONValue]) -> str:
-    """One saved step in words: press "Projects", fill "Title" <project>."""
+    """One saved step in words: press "Projects", fill "Title" <project>.
+    Text to type is told by its length: a person may have typed it, and
+    every agent reads this."""
     def said(value: JSONValue) -> str:
         return f"<{value['input']}>" if isinstance(value, Mapping) else json.dumps(value, ensure_ascii=False)
+
+    def given(value: JSONValue) -> str:
+        return f"({len(value)} characters)" if isinstance(value, str) else said(value)
 
     target = step.get("target")
     parts = [str(step["verb"]).replace("_", " "), step.get("action")]
     if isinstance(target, Mapping):
         parts.append(said(target["value"]))
-    parts += [step.get("key"), *(said(step[key]) for key in ("path", "text", "value") if step.get(key) is not None)]
+    parts += [step.get("key"), said(step["path"]) if step.get("path") else None]
+    # A menu search names its item in the field a typed step keeps its text in.
+    parts += [
+        (said if step["verb"] == "menu_search" else given)(step[key])
+        for key in ("text", "value") if step.get(key) is not None
+    ]
     if step.get("parameter"):
         parts.append(f"<{step['parameter']}>")
     return " ".join(str(part) for part in parts if part)

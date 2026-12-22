@@ -1282,8 +1282,13 @@ def test_a_label_an_input_names_cannot_be_loose() -> None:
     ({"verb": "toggle", "target": {"role": "check box", "field": "title", "value": "Sync"}, "value": False},
      'toggle "Sync" false'),
     ({"verb": "key", "key": "cmd+k"}, "key cmd+k"),
+    ({"verb": "type", "text": "8F3K-29QX"}, "type (9 characters)"),
+    ({"verb": "set", "target": {"role": "text area", "field": "title", "value": "Note"}, "value": "Dear Dr. Lee"},
+     'set "Note" (12 characters)'),
+    ({"verb": "menu_search", "text": "Export"}, 'menu search "Export"'),
     ({"verb": "menu", "path": "File > Export"}, 'menu "File > Export"'),
 ])
 def test_a_saved_step_is_told_in_words(step: dict[str, object], said: str) -> None:
-    """Agents did saved flows by hand because a name alone did not say what one did."""
+    """Agents did saved flows by hand because a name alone did not say what
+    one did; text a person typed while it was recorded stays out of it."""
     assert _told(step) == said
