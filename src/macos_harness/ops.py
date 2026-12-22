@@ -3790,7 +3790,7 @@ class Operations:
                 raise MacOSError(
                     "That menu item is disabled, so choosing it would do nothing",
                     code=ErrorCode.UNSUPPORTED_OP,
-                    details={"parameter": "text"},
+                    details={"parameter": "text", "disabled": True},
                 )
             quits = _is_quit_item(match)
             steps = item["steps"]
@@ -4006,7 +4006,7 @@ class Operations:
                 raise MacOSError(
                     "That menu item is disabled, so pressing it would do nothing",
                     code=ErrorCode.UNSUPPORTED_OP,
-                    details={"parameter": "path"},
+                    details={"parameter": "path", "disabled": True},
                 )
             element_index = int(match["element_index"])
             quits = _is_quit_item(match)

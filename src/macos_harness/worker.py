@@ -198,32 +198,28 @@ def still(
 
 
 def labelled(mac: MacOS, app: str | int, values: dict[str, object]) -> object:
-    """The one control whose label, as `mac_state` shows it, is ``title``.
-    Apps keep it as a title or as a description, and the text does not say
-    which, so both are searched and two controls sharing it are refused."""
-    label, role, window_id = values.pop("title"), values.pop("role", None), values.pop("window_id", None)
-    scope = None if window_id is None else mac._state_window(int(mac.status(app)["app"]["pid"]), int(window_id))
+    """The one control whose label is ``title``, found in the text `mac_state`
+    prints, so any label an agent reads there is one it can give. Two that
+    share it, or a window that did not read whole, are refused."""
+    label, role, window_id = str(values.pop("title")), values.pop("role", None), values.pop("window_id", None)
     end = time.monotonic() + float(values.get("timeout") or 5.0)
     while True:
-        found: dict[object, dict[str, object]] = {}
-        whole = True
-        for name in ("title", "description"):
-            matches = mac.ax.query(app=app, role=role, **{name: label})
-            whole = whole and matches.complete
-            for match in matches:
-                element = mac._element(match)
-                if scope is None or mac._copy_attribute(element, "AXWindow") == scope:
-                    found.setdefault(element, match)
+        state = mac.state(app, window_id=window_id)
+        found = state.labelled(label, role)
         if len(found) > 1:
-            listed = "; ".join(mac._match_summary(match) for match in found.values())
+            listed = "; ".join(state.lines[element_id].strip() for element_id in found)
             raise MacOSError(
-                f"{len(found)} controls are labelled {label!r}: {listed}. Use a state_id, or window_id for one window",
+                f"{len(found)} controls are labelled {label!r}: {listed}. Print mac_state and use a state_id",
                 code=ErrorCode.BAD_REQUEST,
             )
-        if found and whole:
-            return next(iter(found.values()))
+        if found and state.complete:
+            return state._matches[found[0]]
         if time.monotonic() >= end:
-            return mac.ax.wait(app=app, role=role, window_id=window_id, timeout=0.0, title=label)
+            raise MacOSError(
+                f"Part of the window did not read, so {label!r} may not be the only one" if found else
+                f"No control in this window is labelled exactly {label!r}; text finds one by a part of its label",
+                code=ErrorCode.TIMEOUT,
+            )
         time.sleep(0.1)
 
 
@@ -293,7 +289,7 @@ def lasting(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, 
         element = held(mac, app, state_id, window_id)
     elif element is None:
         chosen = {key: values.pop(key) for key in SELECTORS & values.keys()}
-        element = mac.ax.wait(app=app, window_id=window_id, timeout=0.0, **chosen)
+        element = labelled(mac, app, {**chosen, "window_id": window_id, "timeout": 0.001}) if by_label(chosen) else mac.ax.wait(app=app, window_id=window_id, timeout=0.0, **chosen)
     pid = int(mac.status(app)["app"]["pid"])
     found = locate(mac, pid, mac._element(element))
     if found is None:
@@ -432,6 +428,8 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
     if isinstance(app, str) and app.isascii() and app.isdecimal():
         app = int(app)
     values = arguments(request.get("args") or {}, tool.arguments)
+    if verb == "steps":
+        values["after"] = request.get("after")
     agent_id = request["agent_id"]
     mac = session.macs.get(agent_id)
     if mac is None:
@@ -494,6 +492,9 @@ def act(
     do = getattr(mac.do, VERBS.get(verb, verb), None)
     if verb == "set":
         do = {bool: mac.do.toggle, str: mac.do.fill}.get(type(values["value"]), mac.do.set)
+        if isinstance(values["value"], str) and "\n" in values["value"] and _is_text_area(values.get("element")):
+            # Lines go in as the area's value: typed, each would press Return, which sends in a chat.
+            do = mac.do.set
         value = values.pop("value")
         if expect is not None:
             values["postcondition"] = postcondition(expect)
@@ -513,6 +514,10 @@ def received(receipt: Receipt, *, checked: bool) -> dict[str, object]:
     was sent; what it did follows from the look after it."""
     summary = str(receipt) if checked else f"{receipt.op} sent in {receipt.duration_s:.2f}s"
     return {"receipt": receipt.to_json(), "summary": summary}
+
+
+def _is_text_area(element: object) -> bool:
+    return isinstance(element, dict) and element.get("role") == "AXTextArea"
 
 
 VERBS = {"menu": "menu_search"}
@@ -733,6 +738,7 @@ def shortcut(session: Session, mac: MacOS, app: str | int | None, values: dict[s
 
 
 def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    after = values.pop("after", None)
     before = look(mac, app, None)
     result = steps(mac, app, values)
     state = look(mac, app, None)
@@ -742,8 +748,14 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     else:
         glance(mac, app, state, result["steps"]["changes"])
     failed = result["steps"]["status"] != "done"
-    text = "\n".join([brief(result["summary"], before), *(prompts() if failed else ())])
-    return {**result, "failed": failed, "text": text}
+    summary = brief(result["summary"], before)
+    if after == "none" and not failed:
+        summary = summary.partition("\n")[0]
+    text = "\n".join([summary, *(prompts() if failed else ())])
+    reply = {**result, "failed": failed, "text": text}
+    if after == "see" and not failed:
+        reply["image"] = see(mac, app)
+    return reply
 
 
 READS = {
@@ -797,7 +809,15 @@ def interrupt(_signal: int, _frame: object) -> None:
 
 
 def _next(exc: MacOSError) -> str:
-    return ". mac_launch starts an app that is not running" if exc.code == ErrorCode.APP_NOT_FOUND.value else ""
+    """What the error leaves an agent to find out for itself."""
+    if exc.code == ErrorCode.APP_NOT_FOUND.value:
+        return ". mac_launch starts an app that is not running"
+    if exc.details.get("disabled"):
+        return (
+            ". An app behind others disables most document commands, and ignores their shortcuts too; "
+            "one that saves by itself, as TextEdit does, saves a file it opened when that window is closed"
+        )
+    return ""
 
 
 def answer(session: Session, line: str) -> dict[str, object]:

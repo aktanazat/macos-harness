@@ -57,6 +57,8 @@ _FOLDED_ROLES = frozenset({
 _FRAMES = frozenset({"AXWindow", "AXSheet", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTabGroup", "AXWebArea"})
 # Holders of data, each telling its controls from the next one's by what is in it.
 DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
+# What only holds or captions a control that reads the same: a "Save" button's text.
+_AROUND_CONTROLS = _FOLDED_ROLES | _FRAMES | DATA_ROLES | {"AXImage", "AXHeading"}
 # What moves by itself, or by scrolling, and tells no holder from another.
 _RESTLESS = frozenset({"AXScrollBar", "AXValueIndicator", "AXProgressIndicator", "AXBusyIndicator"})
 # The mark of a control that names alone lead to.
@@ -190,6 +192,19 @@ class AppState:
                 details={"id": element_id, "was": was, "now": now},
             )
         return match
+
+    def labelled(self, label: str, role: str | None = None) -> list[int]:
+        """The ids whose lines show ``label`` as their whole label, leaving out
+        what holds or captions a control that shows it too."""
+        found = []
+        for element_id, line in self._lines.items():
+            _id, _, shown = line.strip().partition(" ")
+            kind, _, rest = shown.partition(" ")
+            if f"{rest} ".startswith(f"{_quote(label)} ") and role in (None, kind, f"AX{kind[:1].upper()}{kind[1:]}"):
+                found.append(element_id)
+        return [
+            element_id for element_id in found if self._matches[element_id].get("role") not in _AROUND_CONTROLS
+        ] or found
 
     def stands(self, element_id: int, earlier: AppState) -> Node | None:
         """The match for ``element_id`` when its line reads as in ``earlier``

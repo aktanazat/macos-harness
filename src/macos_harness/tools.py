@@ -233,7 +233,7 @@ TOOLS: tuple[Tool, ...] = (
         "files": _FILES, "timeout": _TIMEOUT,
     }, "files"),
     Tool("steps", "Run steps", "Run an ordered batch of mac_* actions; stop on failure.", {
-        "steps": {"type": "array", "items": _STEP, "minItems": 1},
+        "steps": {"type": "array", "items": _STEP, "minItems": 1}, "after": _AFTER,
     }, ("steps",), approval="write"),
     Tool("script", "Run script", "Run AppleScript or JXA in a Mac app and return stdout.", {
         "source": {"type": "string", "minLength": 1},

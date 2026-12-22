@@ -25,8 +25,7 @@ import Quartz
 
 import macos_harness
 from macos_harness import capture, client, worker
-from macos_harness.errors import ErrorCode, MacOSError
-from macos_harness.macos import SearchMatches
+from macos_harness.errors import MacOSError
 from macos_harness.state import AppState, Read, build_lines
 
 
@@ -433,41 +432,45 @@ def test_a_batchs_id_holds_through_its_own_changes_only_for_the_same_control(
             worker.still(app, "Keypad", seven, None, start, held)
 
 
-class _Labels:
-    """An app whose controls each keep their label as a title or a description."""
+class _Window:
+    """An app whose window holds ``controls``, and reads whole or not."""
 
-    def __init__(self, *controls: tuple[str, str], complete: bool = True) -> None:
-        self.controls, self.complete, self.ax = controls, complete, self
+    def __init__(self, *controls: dict[str, object], complete: bool = True) -> None:
+        self.controls, self.complete = controls, complete
 
-    def query(self, *, app: str, role: str | None, **label: str) -> SearchMatches:
-        found = [{"element_index": at, name: text} for at, (name, text) in enumerate(self.controls)
-                 if label.get(name) == text]
-        return SearchMatches(found, complete=self.complete, visited=len(self.controls))
-
-    def wait(self, **query: object) -> dict[str, object]:
-        raise MacOSError("AX wait timed out", code=ErrorCode.TIMEOUT)
-
-    def _element(self, match: dict[str, object]) -> int:
-        return match["element_index"]
-
-    @staticmethod
-    def _match_summary(match: dict[str, object]) -> str:
-        return f"control {match['element_index']}"
+    def state(self, app: str, window_id: int | None = None) -> AppState:
+        nodes = [{"depth": 0, "role": "AXWindow", "title": "Mail"}, *({"depth": 1, **node} for node in self.controls)]
+        lines, _outside, _next, _slots = build_lines(nodes, {}, 1, None, {}, "1")
+        read, marks = {line.id: line.text for line in lines}, {line.id: line.mark for line in lines}
+        # As the real reader's, the matches lack the subrole a line may be labelled by.
+        matches = {line.id: {key: value for key, value in line.node.items() if key != "subrole"} for line in lines}
+        return AppState("", matches, complete=self.complete, lines=read, seen={},
+                        shows=(), on_show=None, owner=lambda _id: None, latest=lambda: Read(read, marks, True),
+                        marks=marks, known={})
 
 
-@pytest.mark.parametrize("name", ["title", "description"])
-def test_a_label_finds_its_one_control_however_the_app_keeps_it(name: str) -> None:
-    found = worker.labelled(_Labels((name, "7"), ("title", "8")), "App", {"title": "7", "timeout": 0.01})
-    assert found["element_index"] == 0
+_DELETE = {"role": "AXButton", "title": "Delete"}
 
 
-@pytest.mark.parametrize(("app", "refusal"), [
-    pytest.param(_Labels(("title", "Delete"), ("description", "Delete")), "2 controls are labelled", id="two share it"),
-    pytest.param(_Labels(("title", "Delete"), complete=False), "timed out", id="part of the app did not answer"),
+@pytest.mark.parametrize(("control", "label"), [
+    pytest.param(_DELETE, "Delete", id="title"),
+    pytest.param({"role": "AXButton", "description": "Delete"}, "Delete", id="description"),
+    pytest.param({"role": "AXButton", "subrole": "AXCloseButton"}, "CloseButton", id="kind of button"),
 ])
-def test_a_label_is_refused_unless_one_control_is_known_to_have_it(app: _Labels, refusal: str) -> None:
+def test_any_label_the_state_shows_names_its_control(control: dict[str, object], label: str) -> None:
+    window = _Window(control, {"role": "AXButton", "title": "Other"}, {"role": "AXStaticText", "value": label})
+    found = worker.labelled(window, "Mail", {"title": label, "timeout": 0.01})
+    assert found["role"] == "AXButton" and found.get("title") != "Other"
+
+
+@pytest.mark.parametrize(("window", "refusal"), [
+    pytest.param(_Window(_DELETE, {"role": "AXButton", "description": "Delete"}), "2 controls", id="two share it"),
+    pytest.param(_Window(_DELETE, complete=False), "did not read", id="part of the window did not read"),
+    pytest.param(_Window({"role": "AXButton", "title": "Delete All"}), "labelled exactly", id="only part of a label"),
+])
+def test_a_label_is_refused_unless_one_control_is_known_to_have_it(window: _Window, refusal: str) -> None:
     with pytest.raises(MacOSError, match=refusal):
-        worker.labelled(app, "Mail", {"title": "Delete", "timeout": 0.01})
+        worker.labelled(window, "Mail", {"title": "Delete", "timeout": 0.01})
 
 
 def _children(pid: int) -> list[str]:
