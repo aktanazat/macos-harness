@@ -198,18 +198,30 @@ def still(
 
 
 def labelled(mac: MacOS, app: str | int, values: dict[str, object]) -> object:
-    """The one control whose label, as `mac_state` shows it, is ``title``:
-    apps keep it as a title or as a description, and the text does not say."""
+    """The one control whose label, as `mac_state` shows it, is ``title``.
+    Apps keep it as a title or as a description, and the text does not say
+    which, so both are searched and two controls sharing it are refused."""
     label, role, window_id = values.pop("title"), values.pop("role", None), values.pop("window_id", None)
+    scope = None if window_id is None else mac._state_window(int(mac.status(app)["app"]["pid"]), int(window_id))
     end = time.monotonic() + float(values.get("timeout") or 5.0)
     while True:
+        found: dict[object, dict[str, object]] = {}
+        whole = True
         for name in ("title", "description"):
-            found = mac.ax.query(app=app, role=role, limit=2, **{name: label})
-            if len(found) == 1 and window_id is None:
-                return found[0]
-            if found:
-                # Several, or a window to look in: the wait settles it or says what they are.
-                return mac.ax.wait(app=app, role=role, window_id=window_id, timeout=0.0, **{name: label})
+            matches = mac.ax.query(app=app, role=role, **{name: label})
+            whole = whole and matches.complete
+            for match in matches:
+                element = mac._element(match)
+                if scope is None or mac._copy_attribute(element, "AXWindow") == scope:
+                    found.setdefault(element, match)
+        if len(found) > 1:
+            listed = "; ".join(mac._match_summary(match) for match in found.values())
+            raise MacOSError(
+                f"{len(found)} controls are labelled {label!r}: {listed}. Use a state_id, or window_id for one window",
+                code=ErrorCode.BAD_REQUEST,
+            )
+        if found and whole:
+            return next(iter(found.values()))
         if time.monotonic() >= end:
             return mac.ax.wait(app=app, role=role, window_id=window_id, timeout=0.0, title=label)
         time.sleep(0.1)

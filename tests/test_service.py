@@ -25,7 +25,8 @@ import Quartz
 
 import macos_harness
 from macos_harness import capture, client, worker
-from macos_harness.errors import MacOSError
+from macos_harness.errors import ErrorCode, MacOSError
+from macos_harness.macos import SearchMatches
 from macos_harness.state import AppState, Read, build_lines
 
 
@@ -430,6 +431,43 @@ def test_a_batchs_id_holds_through_its_own_changes_only_for_the_same_control(
     else:
         with pytest.raises(MacOSError, match="since your last look"):
             worker.still(app, "Keypad", seven, None, start, held)
+
+
+class _Labels:
+    """An app whose controls each keep their label as a title or a description."""
+
+    def __init__(self, *controls: tuple[str, str], complete: bool = True) -> None:
+        self.controls, self.complete, self.ax = controls, complete, self
+
+    def query(self, *, app: str, role: str | None, **label: str) -> SearchMatches:
+        found = [{"element_index": at, name: text} for at, (name, text) in enumerate(self.controls)
+                 if label.get(name) == text]
+        return SearchMatches(found, complete=self.complete, visited=len(self.controls))
+
+    def wait(self, **query: object) -> dict[str, object]:
+        raise MacOSError("AX wait timed out", code=ErrorCode.TIMEOUT)
+
+    def _element(self, match: dict[str, object]) -> int:
+        return match["element_index"]
+
+    @staticmethod
+    def _match_summary(match: dict[str, object]) -> str:
+        return f"control {match['element_index']}"
+
+
+@pytest.mark.parametrize("name", ["title", "description"])
+def test_a_label_finds_its_one_control_however_the_app_keeps_it(name: str) -> None:
+    found = worker.labelled(_Labels((name, "7"), ("title", "8")), "App", {"title": "7", "timeout": 0.01})
+    assert found["element_index"] == 0
+
+
+@pytest.mark.parametrize(("app", "refusal"), [
+    pytest.param(_Labels(("title", "Delete"), ("description", "Delete")), "2 controls are labelled", id="two share it"),
+    pytest.param(_Labels(("title", "Delete"), complete=False), "timed out", id="part of the app did not answer"),
+])
+def test_a_label_is_refused_unless_one_control_is_known_to_have_it(app: _Labels, refusal: str) -> None:
+    with pytest.raises(MacOSError, match=refusal):
+        worker.labelled(app, "Mail", {"title": "Delete", "timeout": 0.01})
 
 
 def _children(pid: int) -> list[str]:
