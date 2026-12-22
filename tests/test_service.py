@@ -26,7 +26,7 @@ import Quartz
 
 import macos_harness
 from macos_harness import capture, client, worker
-from macos_harness.errors import MacOSError
+from macos_harness.errors import ErrorCode, MacOSError
 from macos_harness.state import AppState, Read, build_lines
 
 
@@ -499,6 +499,22 @@ def test_an_apps_saved_flows_are_named_to_each_agent_once() -> None:
     assert told[1:] == ['- open-project: press "Projects", press <project>', '- tasks-today: press "Tasks"']
     assert worker.flows(session, first, "com.example.app") == []
     assert worker.flows(session, second, "com.example.app") == told
+
+
+@pytest.mark.parametrize("on_screen", [False, True])
+def test_an_app_with_no_window_open_still_names_its_saved_flows(on_screen: bool) -> None:
+    """The flow that opens an app's window was never used: only a read window named the flows."""
+    agent = type("Agent", (), {
+        "route": SimpleNamespace(list=lambda app: [{"name": "open-main-window", "steps": ['status item "Open"']}]),
+        "status": lambda self, app: {"app": {"bundle_id": "com.example.app", "path": None}},
+        "windows": lambda self, app: [{"window_id": 1, "title": "Main", "on_screen": on_screen}],
+        "state": lambda self, app: (_ for _ in ()).throw(MacOSError("no window", code=ErrorCode.UNSUPPORTED_OP)),
+    })()
+    listed = worker.windows(worker.Session(), agent, "App", {})["text"]
+    assert ("open-main-window" in listed) is not on_screen
+
+    with pytest.raises(MacOSError, match="(?s)no window.*open-main-window"):
+        worker.read_controls(worker.Session(), agent, "App", {})
 
 
 def _children(pid: int) -> list[str]:

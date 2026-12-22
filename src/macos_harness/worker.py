@@ -719,9 +719,10 @@ def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str
     try:
         state = mac.state(app, **values)
     except MacOSError as exc:
-        if not session.scriptable[mac, app]:
-            raise
-        raise annotated(exc, SCRIPTABLE) from exc
+        hint = [f"{SCRIPTABLE}."] if session.scriptable[mac, app] else []
+        if notes := [*hint, *flows(session, mac, about["bundle_id"])]:
+            raise annotated(exc, "\n".join(notes)) from exc
+        raise
     said = []
     if not session.single or state.first:
         said = [f"{SCRIPTABLE}."] if first and session.scriptable[mac, app] else []
@@ -760,6 +761,14 @@ def flows(session: Session, mac: MacOS, bundle: object) -> list[str]:
         f"- {flow['name']}: {', '.join(flow['steps'])}" for flow in mac.route.list(app=bundle) if "error" not in flow
     ]
     return ["Saved flows. mac_route run --name NAME does one whole and checks every step:", *saved] if saved else []
+
+
+def windows(session: Session, mac: MacOS, app: str | int | None, values: dict[str, object]) -> dict[str, object]:
+    reply = listed({"windows": plain(mac.windows(app, **values))})
+    if app is not None and not any(window["on_screen"] for window in reply["windows"]):
+        # With no window to read, `mac_state` has none to name them under.
+        reply["text"] = "\n".join([reply["text"], *flows(session, mac, mac.status(app)["app"]["bundle_id"])])
+    return reply
 
 
 def ask(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
@@ -805,7 +814,7 @@ READS = {
     "see": read_window,
     "state": read_controls,
     "query": find,
-    "windows": lambda session, mac, app, values: listed({"windows": plain(mac.windows(app, **values))}),
+    "windows": windows,
     "launch": launch,
     "handoff": ask,
     "script": script,

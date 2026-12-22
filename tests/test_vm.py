@@ -907,6 +907,14 @@ def test_a_typed_tool_runs_in_the_guest_as_its_agents_program(monkeypatch):
     ]
 
 
+def test_the_guide_is_shown_without_asking_the_guest(monkeypatch, capsys):
+    """Agents read it with --vm before their first call and got a traceback: a checkout is sent without it."""
+    monkeypatch.setattr(vm, "run", lambda *_args, **_options: pytest.fail("asked the guest"))
+
+    assert cli.main(["--vm", "t1", "skill", "vm"]) == 0
+    assert capsys.readouterr().out.startswith("# Disposable VMs")
+
+
 def test_timeout_without_a_vm_is_refused(capsys):
     with pytest.raises(SystemExit) as exited:
         cli.main(["--timeout", "5", "-c", "pass"])

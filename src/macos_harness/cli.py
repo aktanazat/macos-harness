@@ -646,7 +646,8 @@ def main(argv: list[str] | None = None) -> int:
     started = time.monotonic()
     result: int | None = None
     try:
-        if args.vm is not None:
+        # The guide is one text on both Macs, and a guest is sent the code without it.
+        if args.vm is not None and args.command != "skill":
             result = _forward_to_vm(parser, args, raw_argv, saved[0] if saved else None)
             return result
         if args.command == "vm":

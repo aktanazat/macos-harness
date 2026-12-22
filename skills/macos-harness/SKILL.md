@@ -23,7 +23,7 @@ mac_route App run --name saved-flow   # when launch or state names a saved flow 
 
 Send every step you already know as one `mac_steps`, with ids from one `mac_state`. Every action takes `--after see` for a picture, and `expect`. Other shells: `macos-harness call press App '{"text":"Save"}'`; in a virtual Mac `macos-harness --vm NAME call press App '{"text":"Save"}'`, the same tools and arguments as JSON. Never put secrets in tool arguments unless the owner explicitly allows it for that task: `credentials`.
 
-Python only for what these lack (`macos-harness skill signatures`): `macos-harness -c 'print(mac.windows(all_layers=True))'`, `run flow.py`, or a heredoc; `mac` is preloaded.
+Python only for what these lack (`macos-harness skill signatures`): `macos-harness -c 'print(mac.do.status_item("Open App", app="App"))'` chooses from an app's menu bar icon, `run flow.py`, or a heredoc; `mac` is preloaded.
 
 ## Receipts
 
