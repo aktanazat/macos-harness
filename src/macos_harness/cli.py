@@ -233,7 +233,7 @@ def _forward_to_vm(
 ) -> int:
     """Run this invocation inside VM ``args.vm`` instead of on this Mac;
     ``program`` is `run`'s file, read here because the guest cannot."""
-    from . import vm
+    from . import client, vm
 
     forwarded = _for_guest(argv, args.command)
     stdin = program
@@ -248,6 +248,12 @@ def _forward_to_vm(
             parser.print_help()
             return 2
         stdin = sys.stdin.read()
+    elif args.command == "call":
+        # A guest runs no service. Sent as a program, the call takes the guest's warm process.
+        agent, arguments = _tool_call(args)
+        request = client.request(args.tool.removeprefix("mac_"), args.app, agent, arguments)
+        forwarded = [*(["--json-errors"] if args.json_errors else []), "--agent-id", agent]
+        stdin = f"from macos_harness import worker\nraise SystemExit(worker.once({json.dumps(json.dumps(request))}))\n"
     elif args.command == "see" and args.path is not None:
         return vm.see(args.vm, forwarded, args.path, timeout=args.vm_timeout)
     return vm.run(args.vm, forwarded, stdin, timeout=args.vm_timeout)
@@ -288,12 +294,10 @@ def _run_vm(args: argparse.Namespace) -> int:
     return 0
 
 
-def _call_tool(args: argparse.Namespace) -> int:
-    """Run one typed tool in the shared service and print what it says. A
-    shell without ``--agent-id`` is one agent for as long as it lives."""
+def _tool_call(args: argparse.Namespace) -> tuple[str, dict[str, object]]:
+    """The agent that makes a `call`, and its tool's arguments. A shell
+    without ``--agent-id`` is one agent for as long as it lives."""
     import os
-
-    from . import client
 
     text = sys.stdin.read() if args.args == "-" else args.args
     try:
@@ -302,10 +306,18 @@ def _call_tool(args: argparse.Namespace) -> int:
         raise MacOSError(f"args must be JSON: {exc}", code=ErrorCode.BAD_REQUEST) from None
     if not isinstance(arguments, dict):
         raise MacOSError("args must be a JSON object", code=ErrorCode.BAD_REQUEST)
-    agent = args.agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID") or f"shell:{os.getppid()}"
+    return args.agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID") or f"shell:{os.getppid()}", arguments
+
+
+def _call_tool(args: argparse.Namespace) -> int:
+    """Run one typed tool in the shared service and print what it says."""
+    import os
+
+    from . import client
+
+    agent, arguments = _tool_call(args)
     reply = client.call(args.tool.removeprefix("mac_"), args.app, agent, arguments, host=os.getppid())
-    shown, picture = client.shown(reply)
-    print(shown if picture is None or picture in shown else f"{shown}\nPicture: {picture}")
+    print(client.printed(reply))
     return 1 if client.failed(reply) else 0
 
 
@@ -596,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.code is not None and args.command is not None:
         parser.error(f"-c runs CODE in place of a command; drop -c or {args.command}")
     if args.vm is not None and args.command in (
-        "repl", "spare", "telemetry", "vm", "allow-secret-input", "call", "mcp", "serve", "tools",
+        "repl", "spare", "telemetry", "vm", "allow-secret-input", "mcp", "serve", "tools",
     ):
         parser.error(f"{args.command} runs only on this Mac; drop --vm")
     if args.vm_timeout is not None and args.vm is None:

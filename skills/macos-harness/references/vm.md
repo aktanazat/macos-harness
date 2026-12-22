@@ -6,6 +6,8 @@ A throwaway macOS guest with its own screen, focus and clipboard; no window on t
 macos-harness vm create t1                 # clone the base, about a second
 macos-harness vm start t1                  # boot; returns when the guest answers
 macos-harness vm snapshot t1 clean         # right after the first start: memory included
+macos-harness --vm t1 call launch Calculator           # every typed tool, its arguments as JSON
+macos-harness --vm t1 call press Calculator '{"title":"7"}'
 macos-harness --vm t1 -c 'print(mac.launch("Calculator"))'
 macos-harness --vm t1 see Calculator --path ~/shots/calc.png   # saved on this Mac
 macos-harness vm reset t1 --to clean       # back to the snapshot in seconds
@@ -17,7 +19,7 @@ macos-harness vm put t1 ~/notes/sample.txt --to ~/Documents
 macos-harness vm start t1 --source ~/Developer/macos-harness   # run this checkout in the guest
 ```
 
-- `--vm NAME` works with `-c`, stdin and every command but `repl`, `spare`, `telemetry`, `vm` and `allow-secret-input`. Files a program writes to its temp dir come back under `~/Library/Application Support/macos-harness/vms/NAME/files/` and stay until `vm delete`; only paths there reach the guest. `see --path FILE` saves the picture and its capture record at FILE on this Mac.
+- `--vm NAME` works with `-c`, stdin, `call` and every command but `repl`, `spare`, `telemetry`, `vm`, `mcp`, `serve`, `tools` and `allow-secret-input`. A route is recorded in a guest by one program with `mac.route.record`; `call route` there runs and lists the guest's own routes. Files a program writes to its temp dir come back under `~/Library/Application Support/macos-harness/vms/NAME/files/` and stay until `vm delete`; only paths there reach the guest. `see --path FILE` saves the picture and its capture record at FILE on this Mac.
 - Reset with `--to`: take a `clean` snapshot after the first start and `reset --to clean` between tasks, which restores its memory in seconds. A bare `reset` clones the base again and, if the VM ran, boots it from scratch, and takes a new network address.
 - `mac.activate(app)` is safe in the guest.
 - `vm put` of a dev build re-signs it ad hoc and lists `dropped_entitlements`. Quit the app in the guest before putting a new build.
@@ -42,5 +44,5 @@ A guest whose harness predates streamed runs answers `--vm` with "too old to str
 
 - tart on `PATH` or `MACOS_HARNESS_TART`; calls run with `TART_NO_AUTO_PRUNE=1`. The guest's address is read from `/etc/bootptab` and `/var/db/dhcpd_leases`, as `tart ip` reads it, so VMs on tart's default shared network only.
 - The guest listens on port 47821 to this Mac only, without a password; treat it as untrusted.
-- `repl`, `spare`, `telemetry`, `vm`, `allow-secret-input` refuse `--vm`.
+- `repl`, `spare`, `telemetry`, `vm`, `mcp`, `serve`, `tools`, `allow-secret-input` refuse `--vm`.
 - Each create and base reset takes a new network address held a day; a few hundred a day exhaust the pool, and `start` then waits, saying no address is leased, until its `--timeout`. `reset --to` keeps the VM's address.

@@ -135,6 +135,15 @@ def reach() -> Connection:
     )
 
 
+def request(verb: str, app: str | None, agent_id: str, args: dict[str, object]) -> dict[str, object]:
+    """One tool call as `worker.run` takes it."""
+    args = dict(args)
+    return {
+        "verb": verb, "app": app, "agent_id": agent_id,
+        "expect": args.pop("expect", None), "after": args.pop("after", None), "args": args,
+    }
+
+
 def call(
     verb: str, app: str | None, agent_id: str, args: dict[str, object],
     opened: Callable[[Connection], None] = lambda connection: None, host: int | None = None,
@@ -142,11 +151,7 @@ def call(
     """Run one tool and return its reply; `worker.answer` shapes it. ``host``
     is the process that lives as long as the agent does, this one unless given.
     ``opened`` is handed the connection, whose `interrupt` cancels the call."""
-    args = dict(args)
-    message = {
-        "op": "tool", "verb": verb, "app": app, "agent_id": agent_id, "host": host or os.getpid(),
-        "expect": args.pop("expect", None), "after": args.pop("after", None), "args": args,
-    }
+    message = {"op": "tool", "host": host or os.getpid(), **request(verb, app, agent_id, args)}
     while True:
         with reach() as connection:
             opened(connection)
@@ -172,6 +177,12 @@ def shown(reply: dict[str, object]) -> tuple[str, str | None]:
         return str(reply.get("text") or reply.get("error")), None
     result = reply["result"]
     return str(result["text"]), result.get("image")
+
+
+def printed(reply: dict[str, object]) -> str:
+    """A reply as a shell prints it."""
+    text, picture = shown(reply)
+    return text if picture is None or picture in text else f"{text}\nPicture: {picture}"
 
 
 def status() -> dict[str, object]:

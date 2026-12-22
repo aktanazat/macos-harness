@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
+from . import client
 from ._ax_changes import AppChanges
 from .errors import ErrorCode, MacOSError
 from .macos import MacOS, ServicePictures
@@ -95,6 +96,8 @@ class Session:
     watches: dict[str, Watching] = field(default_factory=dict)
     # Each agent's own MacOS, with the bundle id of an app whose saved flows it was told of.
     told: set[tuple[MacOS, str]] = field(default_factory=set)
+    # Whether each call is a session of its own, which only an agent's saved last look outlives.
+    single: bool = False
 
     def holding(self) -> bool:
         # A recording lives in this process until mac_route save or cancel,
@@ -719,8 +722,11 @@ def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str
         if not session.scriptable[mac, app]:
             raise
         raise annotated(exc, SCRIPTABLE) from exc
-    hint = [f"{SCRIPTABLE}."] if first and session.scriptable[mac, app] else []
-    return {"text": "\n".join([state.text, *hint, *flows(session, mac, about["bundle_id"])]), "complete": state.complete}
+    said = []
+    if not session.single or state.first:
+        said = [f"{SCRIPTABLE}."] if first and session.scriptable[mac, app] else []
+        said += flows(session, mac, about["bundle_id"])
+    return {"text": "\n".join([state.text, *said]), "complete": state.complete}
 
 
 def find(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
@@ -872,6 +878,24 @@ def answer(session: Session, line: str) -> dict[str, object]:
     if session.holding():
         reply["hold"] = True
     return reply
+
+
+def once(line: str) -> int:
+    """Answer one request in this process and print it, for a guest, which
+    runs no service; the exit status says whether it worked."""
+    request = json.loads(line)
+    session = Session(single=True)
+    if request["verb"] == "route" and request["args"].get("action") not in ("run", "list"):
+        print("A route is recorded or watched on this Mac, or with mac.route.record in one --vm program: "
+              "here each call is a process of its own")
+        return 1
+    try:
+        reply = answer(session, line)
+    finally:
+        for mac in session.macs.values():
+            mac.close()
+    print(client.printed(reply))
+    return 1 if client.failed(reply) else 0
 
 
 def main() -> int:

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from macos_harness import cli, vm
+from macos_harness import cli, vm, worker
 from macos_harness.errors import ErrorCode, MacOSError
 
 _CLONE = '  clone) mkdir -p "$TART_HOME/vms/$3" && cp "$TART_HOME/vms/$2/config.json" "$TART_HOME/vms/$3/" ;;\n'
@@ -886,6 +886,25 @@ def test_a_vm_run_sends_the_guest_its_command_without_the_hosts_options(argv, gu
         _vm_error(argv, capsys)
 
     assert sent == [["--json-errors", *guest_argv]]
+
+
+def test_a_typed_tool_runs_in_the_guest_as_its_agents_program(monkeypatch):
+    """`call` refused --vm, so agents testing an app in a guest had none of the typed tools."""
+    ran: list[tuple[list[str], str]] = []
+    monkeypatch.setattr(vm, "run", lambda name, argv, stdin, timeout: ran.append((argv, stdin)) or 0)
+    asked: list[dict[str, object]] = []
+    monkeypatch.setattr(worker, "once", lambda line: asked.append(json.loads(line)) or 0)
+
+    text = "it's \"quoted\"\nand two lines"
+    cli.main(["--vm", "t1", "--agent-id", "a1", "call", "mac_type", "Notes", json.dumps({"text": text, "after": "see"})])
+
+    (argv, program), = ran
+    with pytest.raises(SystemExit, match="0"):
+        exec(program, {})  # noqa: S102 - the program is what a guest would run
+    assert argv == ["--agent-id", "a1"]
+    assert asked == [
+        {"verb": "type", "app": "Notes", "agent_id": "a1", "expect": None, "after": "see", "args": {"text": text}}
+    ]
 
 
 def test_timeout_without_a_vm_is_refused(capsys):

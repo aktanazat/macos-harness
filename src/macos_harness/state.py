@@ -141,6 +141,11 @@ class AppState:
         return self._lines
 
     @property
+    def first(self) -> bool:
+        """Whether the agent had not looked at this window before."""
+        return not self._seen
+
+    @property
     def text(self) -> str:
         if not self._shown:
             self._shown = True
