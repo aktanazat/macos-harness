@@ -476,12 +476,13 @@ def test_a_label_is_refused_unless_one_control_is_known_to_have_it(window: _Wind
 
 def test_an_apps_saved_flows_are_named_to_each_agent_once() -> None:
     """Agents did a saved flow by hand in every timed run: nothing said it existed."""
-    saved = [{"name": "open-project", "inputs": ["project"]}, {"name": "tasks-today", "inputs": []},
+    saved = [{"name": "open-project", "steps": ['press "Projects"', "press <project>"]},
+             {"name": "tasks-today", "steps": ['press "Tasks"']},
              {"name": "torn", "error": {"code": "bad_request"}}]
     session = worker.Session()
     first, second = (type("Agent", (), {"route": SimpleNamespace(list=lambda app: saved)})() for _ in range(2))
     told = worker.flows(session, first, "com.example.app")
-    assert len(told) == 1 and "open-project (project), tasks-today" in told[0] and "torn" not in told[0]
+    assert told[1:] == ['- open-project: press "Projects", press <project>', '- tasks-today: press "Tasks"']
     assert worker.flows(session, first, "com.example.app") == []
     assert worker.flows(session, second, "com.example.app") == told
 

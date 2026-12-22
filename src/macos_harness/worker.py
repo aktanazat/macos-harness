@@ -391,7 +391,11 @@ def route(
         return {"routes": mac.route.list(app=bundle)}
     if action == "run":
         result = mac.route.run(name, app=bundle, timeout=values.get("timeout"), inputs=values.get("inputs"))
-        reply: dict[str, object] = {"run": result.to_json(), "steps": [str(receipt) for receipt in result.steps_run]}
+        steps = next((flow.get("steps", ()) for flow in mac.route.list(app=bundle) if flow["name"] == name), ())
+        reply: dict[str, object] = {
+            "run": result.to_json(),
+            "steps": [f"{step}: {receipt}" for step, receipt in zip(steps, result.steps_run, strict=False)],
+        }
         if result.handoff is not None:
             reply["prompt"] = result.handoff.to_prompt()
         return reply
@@ -737,10 +741,9 @@ def flows(session: Session, mac: MacOS, bundle: object) -> list[str]:
         return []
     session.told.add((mac, bundle))
     saved = [
-        flow["name"] + (f" ({', '.join(flow['inputs'])})" if flow["inputs"] else "")
-        for flow in mac.route.list(app=bundle) if "error" not in flow
+        f"- {flow['name']}: {', '.join(flow['steps'])}" for flow in mac.route.list(app=bundle) if "error" not in flow
     ]
-    return [f"Saved flows, each done whole by mac_route run --name NAME: {', '.join(saved)}"] if saved else []
+    return ["Saved flows. mac_route run --name NAME does one whole and checks every step:", *saved] if saved else []
 
 
 def ask(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:

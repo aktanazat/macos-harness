@@ -634,6 +634,21 @@ def _bound(part: _Bindable, inputs: Mapping[str, str]) -> _Bindable:
     return replace(part, **changes) if changes else part
 
 
+def _told(step: Mapping[str, JSONValue]) -> str:
+    """One saved step in words: press "Projects", fill "Title" <project>."""
+    def said(value: JSONValue) -> str:
+        return f"<{value['input']}>" if isinstance(value, Mapping) else json.dumps(value, ensure_ascii=False)
+
+    target = step.get("target")
+    parts = [str(step["verb"]).replace("_", " "), step.get("action")]
+    if isinstance(target, Mapping):
+        parts.append(said(target["value"]))
+    parts += [step.get("key"), *(said(step[key]) for key in ("path", "text", "value") if step.get(key) is not None)]
+    if step.get("parameter"):
+        parts.append(f"<{step['parameter']}>")
+    return " ".join(str(part) for part in parts if part)
+
+
 @dataclass(frozen=True, slots=True)
 class _Route:
     name: str
@@ -930,8 +945,9 @@ class Routes:
                 error = exc if isinstance(exc, MacOSError) else _invalid("file", str(exc))
                 result.append({"name": path.stem, "app": app, "error": error.to_json()})
                 continue
-            result.append({"name": route.name, "app": route.app, "steps": len(route.steps),
-                           "inputs": list(route.parameters), "recorded": route.to_json()["recorded"]})
+            saved = route.to_json()
+            result.append({"name": route.name, "app": route.app, "steps": [_told(step) for step in saved["steps"]],
+                           "inputs": list(route.parameters), "recorded": saved["recorded"]})
         return result
 
     # --- the app ----------------------------------------------------------

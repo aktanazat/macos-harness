@@ -26,7 +26,7 @@ from macos_harness import (
 from macos_harness.controls import Accessibility
 from macos_harness.macos import _AX_SEARCH_ROLES, MacOS, _AppIdentity
 from macos_harness.ops import Operations
-from macos_harness.routes import Routes, _bound, _Input, _Locator, _Tree
+from macos_harness.routes import Routes, _bound, _Input, _Locator, _told, _Tree
 
 _APP = "com.example.demo"
 
@@ -1272,3 +1272,18 @@ def test_an_input_that_names_a_control_must_say_something(text: str) -> None:
 def test_a_label_an_input_names_cannot_be_loose() -> None:
     with pytest.raises(MacOSError, match="cannot free the numbers"):
         _Locator("AXButton", "title", _Input("project"), loose=True)
+
+
+@pytest.mark.parametrize(("step", "said"), [
+    ({"verb": "press", "target": {"role": "button", "field": "title", "value": "Create"}}, 'press "Create"'),
+    ({"verb": "press", "target": {"role": "button", "field": "title", "value": {"input": "project"}}}, "press <project>"),
+    ({"verb": "fill", "target": {"role": "text field", "field": "title", "value": "Title"}, "parameter": "project"},
+     'fill "Title" <project>'),
+    ({"verb": "toggle", "target": {"role": "check box", "field": "title", "value": "Sync"}, "value": False},
+     'toggle "Sync" false'),
+    ({"verb": "key", "key": "cmd+k"}, "key cmd+k"),
+    ({"verb": "menu", "path": "File > Export"}, 'menu "File > Export"'),
+])
+def test_a_saved_step_is_told_in_words(step: dict[str, object], said: str) -> None:
+    """Agents did saved flows by hand because a name alone did not say what one did."""
+    assert _told(step) == said
