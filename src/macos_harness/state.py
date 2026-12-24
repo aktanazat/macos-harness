@@ -97,11 +97,11 @@ class AppState:
     which may have found an id's line changed since this one. ``window_id``
     is the window's id, None where Accessibility gives it none. ``marks``
     are the lines' marks (`Line.mark`), and ``known`` the mark each id had
-    when this agent last saw it."""
+    when this agent last saw it. ``nodes`` is the walk it was made from."""
 
     __slots__ = (
         "_known", "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_text",
-        "complete", "marks", "window_id",
+        "complete", "marks", "nodes", "window_id",
     )
 
     def __init__(
@@ -119,8 +119,10 @@ class AppState:
         window_id: int | None = None,
         marks: Mapping[int, str],
         known: Mapping[int, str],
+        nodes: Sequence[Node] = (),
     ) -> None:
         self.marks = marks
+        self.nodes = nodes
         self._known = known
         self._text = text
         self.complete = complete

@@ -2098,6 +2098,11 @@ class MacOS:
         cls._take_in_workspace_changes()
         return NSWorkspace.sharedWorkspace().runningApplications()
 
+    @classmethod
+    def _still_listed(cls, pid: int) -> bool:
+        """Whether macOS still lists ``pid`` as an app, its process ended or not."""
+        return any(int(app.processIdentifier()) == pid for app in cls._running_applications())
+
     @staticmethod
     def _app_info(app: Any) -> dict[str, Any]:
         name = app.localizedName()
@@ -3160,18 +3165,22 @@ class MacOS:
         matches: dict[int, Mapping[str, JSONValue]] = {}
         for line in lines:
             node = line.node
-            match = {"element_index": node["element_index"], "role": node["role"], "pid": pid}
-            match.update({key: node[key] for key in ("title", "identifier", "description", "frame") if key in node})
-            if number is not None:
-                match["window_id"] = number
-            matches[line.id] = _OwnedMatch(match, self)
+            matches[line.id] = self._match(node, pid, number)
         read = {line.id: line.text for line in lines}
         return AppState(
             "\n".join([header, *body, *notes]), matches, complete=complete, lines=read,
             seen=seen, shows=shows, on_show=remember, owner=owner,
             latest=self._state_reads.latest((pid, window_key), Read(read, marks, complete)), window_id=number,
-            marks=marks, known=known,
+            marks=marks, known=known, nodes=snapshot.nodes,
         )
+
+    def _match(self, node: Mapping[str, JSONValue], pid: int, window_id: int | None) -> _OwnedMatch:
+        """One node of a window's walk as the match a verb takes for ``element``."""
+        match = {"element_index": node["element_index"], "role": node["role"], "pid": pid}
+        match.update({key: node[key] for key in ("title", "identifier", "description", "frame") if key in node})
+        if window_id is not None:
+            match["window_id"] = window_id
+        return _OwnedMatch(match, self)
 
     def _state_window(self, pid: int, window_id: int | None) -> object:
         """The AX window `state` reads: ``window_id``'s, or else the
@@ -7675,7 +7684,8 @@ class MacOS:
         return app
 
     def launch(
-        self, app: str, *, timeout: float = _LAUNCH_SECONDS, window: bool = True
+        self, app: str, *, timeout: float = _LAUNCH_SECONDS, window: bool = True,
+        arguments: Sequence[str] = (),
     ) -> dict[str, JSONValue]:
         """Start ``app`` without bringing it forward; return once it shows a window.
 
@@ -7684,6 +7694,7 @@ class MacOS:
         ``window=False`` returns once the process runs, for an app that
         never shows a window; a menu bar app with none fails pointing at
         `do.status_item`. Only `activate` brings an app forward.
+        ``arguments`` go to a copy this starts, never to one already running.
         """
         started = self._now()
         deadline = started + max(0.0, timeout)
@@ -7691,7 +7702,7 @@ class MacOS:
         running = self._running_copy(url)
         launched = running is None
         if running is None:
-            running = self._open_application(url, timeout=timeout, window=window)
+            running = self._open_application(url, timeout=timeout, window=window, arguments=arguments)
         info = self._app_info(running)
         while info["pid"] == -1:
             # macOS can list an app before it has a process (Device Hub).
@@ -7766,7 +7777,8 @@ class MacOS:
         }
 
     def relaunch(
-        self, app: str | int, *, timeout: float = _LAUNCH_SECONDS, window: bool = True
+        self, app: str | int, *, timeout: float = _LAUNCH_SECONDS, window: bool = True,
+        arguments: Sequence[str] = (),
     ) -> dict[str, JSONValue]:
         """Quit ``app`` and start the same bundle again, or start it if closed.
 
@@ -7778,7 +7790,7 @@ class MacOS:
         except ApplicationNotFoundError:
             if not isinstance(app, str):
                 raise
-            return {**self.launch(app, timeout=timeout, window=window), "previous_pid": None}
+            return {**self.launch(app, timeout=timeout, window=window, arguments=arguments), "previous_pid": None}
         if not info["path"]:
             raise MacOSError(
                 f"{info['name']} has no app bundle to start again",
@@ -7786,7 +7798,12 @@ class MacOS:
                 details={"app": info},
             )
         self.quit(int(info["pid"]), timeout=timeout)
-        result = self.launch(info["path"], timeout=timeout, window=window)
+        # Launch Services refuses to start the app ("a miscellaneous error
+        # occurred") until it too has let go of the copy that ended.
+        deadline = self._now() + timeout
+        while self._still_listed(int(info["pid"])) and self._now() < deadline:
+            self._pause(0.02)
+        result = self.launch(info["path"], timeout=timeout, window=window, arguments=arguments)
         return {**result, "previous_pid": info["pid"]}
 
     def _resolve_exact(
@@ -7833,7 +7850,9 @@ class MacOS:
 
     @classmethod
     def _running_copy(cls, url: NSURL) -> NSRunningApplication | None:
-        """The running process started from the bundle at ``url``, if any."""
+        """The running process started from the bundle at ``url``, if any.
+        AppKit goes on listing an app for a moment after its process ended,
+        and it is no copy then; one listed before it has a process (pid -1) is."""
         bundle = str(url.path())
         copies = [
             running
@@ -7841,6 +7860,7 @@ class MacOS:
             if not running.isTerminated()
             and running.bundleURL() is not None
             and str(running.bundleURL().path()) == bundle
+            and ((pid := int(running.processIdentifier())) <= 0 or not cls._exited(pid))
         ]
         if len(copies) > 1:
             pids = [int(running.processIdentifier()) for running in copies]
@@ -7867,7 +7887,7 @@ class MacOS:
             )
 
     def _open_application(
-        self, url: NSURL, *, timeout: float, window: bool = True
+        self, url: NSURL, *, timeout: float, window: bool = True, arguments: Sequence[str] = (),
     ) -> NSRunningApplication:
         """Start the bundle at ``url`` without bringing it forward and return
         its running process. On a Mac that keeps the agents' screen
@@ -7876,13 +7896,20 @@ class MacOS:
         and claims it for the agent session above this process; elsewhere
         (a VM guest, a Mac without agent-display) Launch Services starts it."""
         if not _door():
-            return self._launch_services(url, timeout=timeout)
+            return self._launch_services(url, timeout=timeout, arguments=arguments)
         bundle = str(url.path())
         executable = shutil.which("agent-display") or str(_HOME / ".local" / "bin" / "agent-display")
         command = [
             executable, "launch", "--app", bundle, "--display", "Agents",
             "--timeout", f"{timeout if window else 0:g}",
         ]
+        if arguments:
+            if any(" " in each for each in arguments):
+                raise MacOSError(
+                    "agent-display starts apps only with arguments that hold no space",
+                    code=ErrorCode.UNSUPPORTED_OP, details={"arguments": list(arguments)},
+                )
+            command += ["--args", " ".join(arguments)]
         try:
             done = subprocess.run(command, capture_output=True, text=True, check=False)
         except OSError as exc:
@@ -7907,12 +7934,12 @@ class MacOS:
 
     @staticmethod
     def _launch_services(
-        url: NSURL, *, timeout: float, documents: Sequence[Path] = ()
+        url: NSURL, *, timeout: float, documents: Sequence[NSURL] = (), arguments: Sequence[str] = ()
     ) -> NSRunningApplication:
         """Ask Launch Services to start the bundle at ``url``, or hand
-        the copy running ``documents`` to open, without bringing it
-        forward, and return its running process. Launch Services answers
-        on its own queue, so no run loop turn is needed."""
+        the copy running ``documents``, files or links, to open, without
+        bringing it forward, and return its running process. Launch
+        Services answers on its own queue, so no run loop turn is needed."""
         opened = threading.Event()
         outcome: list[tuple[NSRunningApplication | None, object]] = []
 
@@ -7922,11 +7949,12 @@ class MacOS:
 
         configuration = NSWorkspaceOpenConfiguration.configuration()
         configuration.setActivates_(False)
+        if arguments:
+            configuration.setArguments_(list(arguments))
         workspace = NSWorkspace.sharedWorkspace()
         if documents:
             workspace.openURLs_withApplicationAtURL_configuration_completionHandler_(
-                [NSURL.fileURLWithPath_(str(path)) for path in documents],
-                url, configuration, finished,
+                list(documents), url, configuration, finished,
             )
         else:
             workspace.openApplicationAtURL_configuration_completionHandler_(
@@ -7950,9 +7978,9 @@ class MacOS:
             )
         return running
 
-    def _open_documents(self, pid: int, documents: Sequence[Path], *, timeout: float) -> int:
-        """Hand ``documents`` to the running app ``pid`` to open, as a drop
-        on its Dock icon does, leaving it where it is; the pid Launch
+    def _open_documents(self, pid: int, documents: Sequence[Path | str], *, timeout: float) -> int:
+        """Hand ``documents``, files or links, to the running app ``pid`` to
+        open, as a drop on its Dock icon does, leaving it where it is; the pid Launch
         Services gave them to, which with two copies of the app running
         can be the other one."""
         running, info = self._resolve_app(pid)
@@ -7963,7 +7991,11 @@ class MacOS:
                 code=ErrorCode.UNSUPPORTED_OP,
                 details={"app": info},
             )
-        return int(self._launch_services(bundle, timeout=timeout, documents=documents).processIdentifier())
+        urls = [
+            NSURL.fileURLWithPath_(str(each)) if isinstance(each, Path) else NSURL.URLWithString_(each)
+            for each in documents
+        ]
+        return int(self._launch_services(bundle, timeout=timeout, documents=urls).processIdentifier())
 
     def _script_through_door(self, source: str, *, timeout: float | None) -> None:
         """Before ``source`` runs on a Mac that keeps the agents' screen,

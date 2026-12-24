@@ -8,9 +8,11 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import macos_harness.macos as macos_module
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import ApplicationNotFoundError, MacOS, MacOSError
 
@@ -125,7 +127,9 @@ class _ScriptedOS(MacOS):
             return self.running
         return None
 
-    def _open_application(self, url: _Url, *, timeout: float, window: bool = True) -> _Process:
+    def _open_application(
+        self, url: _Url, *, timeout: float, window: bool = True, arguments: tuple[str, ...] = (),
+    ) -> _Process:
         self.opened.append(str(url.path()))
         self.running = _Process(
             4242, name="TextEdit", path=str(url.path()), exits_after=self.exits_after
@@ -247,6 +251,18 @@ def test_quit_returns_once_the_process_has_exited(force: bool, sent: str) -> Non
 
     assert running.requests == [sent]
     assert (result["forced"], mac.pauses) == (force, [0.05, 0.05])
+
+
+def test_an_app_whose_process_has_ended_is_not_taken_for_a_running_copy(monkeypatch) -> None:
+    """AppKit went on listing a quit app, so starting it again at once returned
+    the dead copy and started nothing."""
+    ended = subprocess.Popen(["/usr/bin/true"])
+    ended.wait()
+    listed = [_Process(pid, name="TextEdit", path=_TEXTEDIT, exits_after=None) for pid in (ended.pid, os.getpid())]
+    workspace = SimpleNamespace(sharedWorkspace=lambda: SimpleNamespace(runningApplications=lambda: listed))
+    monkeypatch.setattr(macos_module, "NSWorkspace", workspace)
+
+    assert MacOS._running_copy(_Url(_TEXTEDIT)).processIdentifier() == os.getpid()
 
 
 def test_quit_that_times_out_never_forces() -> None:
@@ -480,6 +496,27 @@ def test_launch_on_a_mac_with_an_agents_display_starts_the_app_through_agent_dis
         "launch", "--app", _TEXTEDIT, "--display", "Agents", "--timeout", "15",
     ]
     assert (result["launched"], result["app"]["pid"]) == (True, 4242)
+
+    mac = _DoorOS(resolved=_Process(4242, name="TextEdit", path=_TEXTEDIT, exits_after=None))
+    mac.launch("TextEdit", arguments=["-Look", "dark"])
+    assert door.read_text().split("\n")[-3:-1] == ["--args", "-Look dark"]
+    with pytest.raises(MacOSError, match="no space"):
+        mac.launch("TextEdit", arguments=["-Look", "very dark"])
+
+
+def test_relaunch_starts_the_app_with_its_arguments_once_macos_let_go_of_the_last_copy() -> None:
+    """macOS refuses to start an app it still lists, for a moment after it ended."""
+    mac = _ScriptedOS(running=_Process(11, name="TextEdit", path=_TEXTEDIT, exits_after=0))
+    listed = [True, True, False]
+    mac._still_listed = lambda pid: listed.pop(0)
+    started: list[tuple[int, tuple[str, ...]]] = []
+    start = mac._open_application
+    mac._open_application = lambda url, **how: (started.append((len(listed), how["arguments"])), start(url, **how))[1]
+
+    result = mac.relaunch("TextEdit", arguments=("-Look", "dark"))
+
+    assert started == [(0, ("-Look", "dark"))]
+    assert (result["previous_pid"], result["app"]["pid"]) == (11, 4242)
 
 
 def test_activate_refuses_an_app_agent_display_did_not_claim(door: Path) -> None:
