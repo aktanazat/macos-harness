@@ -18,7 +18,7 @@ import shutil
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -197,6 +197,8 @@ class Change:
     added: list[Path] = field(default_factory=list)
     # Where a count or a time is all that differs.
     counts: list[str] = field(default_factory=list)
+    # What moved, was resized or changed color, in points.
+    measured: list[str] = field(default_factory=list)
 
 
 def compared(old: Shot, new: Shot, before: Path, after: Path) -> Change | None:
@@ -225,7 +227,58 @@ def compared(old: Shot, new: Shot, before: Path, after: Path) -> Change | None:
                 places.append((box, now_said or was_said))
         if places:
             change.pages.append((before / was, after / now, places))
+            change.measured += [each for each in measured(old, new, index, one, other, [box for box, _ in places]) if each not in change.measured]
     return change if change.pages or change.reworded or change.notes or change.counts else None
+
+
+def measured(old: Shot, new: Shot, page: int, one: Picture, other: Picture, places: Sequence[Box]) -> list[str]:
+    """What the controls and texts of one page say of its changes: which moved
+    or were resized, by their frames, and which are drawn in other colors."""
+    was: dict[str, list[Sequence[int]]] = {}
+    now: dict[str, list[Sequence[int]]] = {}
+    for held, says in ((was, old.says[page]), (now, new.says[page])):
+        for *box, line in says:
+            held.setdefault(freed(str(line)), []).append(box)
+    shifts: dict[str, list[str]] = {}
+    colors = []
+    for line, [new_box, *others] in now.items():
+        [old_box, *also] = was.get(line, [()])
+        if others or also or not old_box:
+            # Two of one name cannot be told apart.
+            continue
+        moved = [round((b - a) / new.scale, 1) for a, b in zip(old_box, new_box, strict=True)]
+        said_of = []
+        if moved[0] or moved[1]:
+            said_of.append("moved " + " and ".join(
+                f"{abs(by):g} {far if by > 0 else near}" for by, far, near in ((moved[0], "right", "left"), (moved[1], "down", "up")) if by
+            ))
+        for grown, larger, smaller in ((moved[2] - moved[0], "wider", "narrower"), (moved[3] - moved[1], "taller", "shorter")):
+            if round(grown, 1):
+                said_of.append(f"{abs(grown):g} {larger if grown > 0 else smaller}")
+        if said_of:
+            shifts.setdefault(", ".join(said_of), []).append(line)
+        if any(box[0] < new_box[2] and new_box[0] < box[2] and box[1] < new_box[3] and new_box[1] < box[3] for box in places):
+            drawn = [
+                f"{part} {a} to {b}" for part, a, b in zip(("background", "text"), _colors(one, old_box), _colors(other, new_box), strict=True) if a != b
+            ]
+            if drawn:
+                colors.append(f"{line}: {', '.join(drawn)}")
+    return [f"{shift}: {', '.join(lines)}" for shift, lines in shifts.items()] + colors
+
+
+def _colors(picture: Picture, box: Sequence[int]) -> tuple[str, str]:
+    """The color most of ``box`` has, and the one in it farthest from that."""
+    left, top, right, bottom = max(0, box[0]), max(0, box[1]), min(picture.width, box[2]), min(picture.height, box[3])
+    seen: Counter[bytes] = Counter()
+    for y in range(top, bottom):
+        row = picture.pixels[(y * picture.width + left) * 4:(y * picture.width + right) * 4]
+        seen.update(row[at:at + 4] for at in range(0, len(row), 4))
+    if not seen:
+        return "", ""
+    ground = seen.most_common(1)[0][0]
+    ink = max(seen, key=lambda pixel: sum(abs(a - b) for a, b in zip(pixel[:3], ground[:3], strict=True)))
+    # Stored blue first.
+    return tuple(f"#{pixel[2]:02X}{pixel[1]:02X}{pixel[0]:02X}" for pixel in (ground, ink))
 
 
 def _covers(outer: Sequence[int], box: Sequence[int]) -> bool:
@@ -556,7 +609,10 @@ class Tour:
             # A long list may only make the rows that show, so each page adds its own.
             nonlocal said_here
             said_here |= Counter(line for _, line in heard)
-            return state, heard, scrolling(state)
+            return state, heard, scrolling(state, stands)
+
+        def stands(area: Mapping[str, JSONValue]) -> float | None:
+            return (mac._scroll_position(mac._elements[area["element_index"]]) or {}).get("vertical")
 
         state, heard, part = read()
         last, above, down = part, 0, 0
@@ -672,9 +728,11 @@ class Part:
     rows: bool = False
 
 
-def scrolling(state: AppState) -> Part | None:
+def scrolling(state: AppState, bar: Callable[[Mapping[str, JSONValue]], float | None] = lambda _area: None) -> Part | None:
     """What of the window's largest scroll area lies out of view. A sidebar or
-    a list beside it is not followed: it is much the same on every screen."""
+    a list beside it is not followed: it is much the same on every screen.
+    ``bar`` reads how far down a scroll area's bar stands, 0 to 1: a page can
+    end in space with no control in it."""
     nodes = state.nodes
     best: tuple[float, Part | None] | None = None
     for at, node in enumerate(nodes):
@@ -713,6 +771,9 @@ def scrolling(state: AppState) -> Part | None:
         above, below = round(top - min(tops, default=top)), round(max(bottoms, default=top) - top - shown)
         # A list often reaches a point or two past what shows without scrolling.
         above, below = above if above > 4 else 0, below if below > 4 else 0
+        page = int(shown * (1 - _OVERLAP))
+        if not below and (stands := bar(node)) is not None and stands < 0.995:
+            below = page
         if not above and not below:
             best = size, None
             continue
@@ -720,7 +781,6 @@ def scrolling(state: AppState) -> Part | None:
         spots = [(float(frame["x"]) + float(frame["width"]) - inset, middle) for inset in (8, 24, float(frame["width"]) / 2)]
         spot = next((spot for spot in spots if not any(_holds(held, spot) for held in inner)), spots[0])
         edge = {"x": float(frame["x"]) + float(frame["width"]) - _BAR, "y": top, "width": _BAR, "height": shown}
-        page = int(shown * (1 - _OVERLAP))
         rows = below > page and design <= top + shown
         best = size, Part(spot, edge, above, below, 0 if not below else below if rows else page, rows)
     return None if best is None else best[1]
@@ -845,20 +905,20 @@ def told(
     shown: Sequence[Path], seconds: float,
 ) -> str:
     pages = sum(len(shot.pages) for shot in tour.shots)
-    lines = [f"{len(tour.shots)} screens in {pages} pictures, {seconds:.0f}s, kept in {tour.folder}."]
+    lines = [f"{len(tour.shots)} screens, each to the end of its scrolling, in {pages} pictures, {seconds:.0f}s, kept in {tour.folder}."]
     if not earlier:
         lines.append("There is no tour of another build to compare with; the next build is compared with this one.")
         lines.append(f"Pictures, four on each: {', '.join(map(str, shown))}.")
     else:
         about = earlier[0].about
         version = " ".join(str(about["build"][key]) for key in ("version", "build") if about["build"].get(key))
-        lines.append(f"Compared with {version or 'the build'} toured {about['at']} ({earlier[0].folder.name}):")
+        lines.append(f"Compared pixel by pixel with {version or 'the build'} toured {about['at']} ({earlier[0].folder.name}):")
         for change, _was, _now, box, says, names in shared:
             lines.append(f"- The same place on {len(names)} screens changed: {_place(box, says, change.shot.scale)}. On {', '.join(names)}.")
         for change in changes:
             if change.pages or change.reworded or change.notes:
                 lines.append(f"- {change.shot.called()} changed. {_where(change)}".rstrip())
-                lines += [f"    {line}" for line in change.reworded]
+                lines += [f"    {line}" for line in [*change.reworded, *change.measured]]
         same = len(tour.shots) - len(new) - len(altered)
         lines.append(f"{same} look the same." if altered or new else f"All {same} look the same.")
         counts = [f"{change.shot.called()}: {'; '.join(dict.fromkeys(change.counts))}" for change in changes if change.counts]

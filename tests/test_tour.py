@@ -151,6 +151,22 @@ def test_a_longer_page_and_another_size_are_both_said_and_shown(tmp_path: Path) 
     assert {page.name for page in change.added} == {"1.png", "2.png"}
 
 
+def test_a_change_is_told_as_what_moved_was_resized_or_changed_color(tmp_path: Path) -> None:
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    # At two pixels a point: a button drawn 1 point lower and 2 wider, and a text drawn lighter where it stood.
+    _picture(before / "1.png", (20, 20, 8, 8, 60), (120, 60, 8, 8, 20))
+    _picture(after / "1.png", (20, 22, 8, 8, 60), (120, 60, 8, 8, 90))
+    rest = {"moving": [[]], "bars": [[]], "scale": 2.0}
+    old = Shot("Home", "", ["1.png"], says=[[[10, 10, 50, 40, "button Go"], [110, 50, 140, 80, "staticText Hi"]]], **rest)
+    new = Shot("Home", "", ["1.png"], says=[[[10, 12, 54, 42, "button Go"], [110, 50, 140, 80, "staticText Hi"]]], **rest)
+
+    change = tour.compared(old, new, before, after)
+
+    assert change.measured == ["moved 1 down, 2 wider: button Go", "staticText Hi: text #141414 to #5A5A5A"]
+
+
 def test_one_change_of_a_sidebar_is_told_once_with_its_screens(tmp_path: Path) -> None:
     changes = []
     for name, left in (("Home", 8), ("Tasks", 8), ("People", 8), ("Notes", 40), ("Shared", 40)):
@@ -183,6 +199,8 @@ class _Drawn(_House):
         self.paint: dict[tuple[str, str], tuple[int, ...]] = {}
         self.long: dict[str, float] = {}
         self.bar = True
+        # Points at the end of a long page that hold nothing.
+        self.empty = 0.0
         # How far above the view rows are made, and what a long page is made of.
         self.near, self.role = 1e9, "AXButton"
         self.arguments: tuple[str, ...] = ()
@@ -229,11 +247,15 @@ class _Drawn(_House):
             return {"scrolled": None}
         return {"scrolled": self.offset != was, "scroll_position": {"vertical": self.offset / reach if reach else 0.0}}
 
+    def _scroll_position(self, area: object) -> dict[str, float] | None:
+        reach = max(0.0, self.long.get(self.now, 0.0) - 100.0)
+        return {"vertical": self.offset / reach} if self.bar and reach else None
+
     def _snapshot_tree(self, root: int, **_: object) -> _TreeSnapshot:
         nodes = [dict(node) for node in _HOUSE[self.now]]
         tall = self.long.get(self.now, 0.0)
         if tall:
-            made = tall if self.role != "AXButton" else min(tall, self.offset + 150.0)
+            made = tall if self.role != "AXButton" else min(tall - self.empty - 20.0 if self.empty else tall, self.offset + 150.0)
             first = max(0.0, self.offset - self.near)
             nodes += [
                 {"depth": 1, "role": "AXScrollArea", "frame": {"x": 0.0, "y": 20.0, "width": 200.0, "height": 100.0}},
@@ -312,6 +334,13 @@ def test_a_long_page_is_pictured_to_its_end_and_put_back(drawn: _Drawn) -> None:
     # 100 points show, 90 a page, 300 hidden.
     assert reply["pages"] == 5
     assert drawn.offset == 50.0
+
+
+def test_a_page_ending_in_empty_space_is_pictured_to_where_its_bar_ends(drawn: _Drawn) -> None:
+    """Its last points held no control, so a page looked at its end 40 points early."""
+    drawn.long["home"], drawn.empty = 140.0, 40.0
+
+    assert _tour(drawn, screens=["Home"])["pages"] == 2
 
 
 @pytest.mark.parametrize("bar", [True, False])

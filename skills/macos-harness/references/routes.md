@@ -21,7 +21,7 @@ A link must open its page without bringing the app forward and change no data. `
 
 ## Tours
 
-`mac_tour App -j '{"screens":["Home","Settings > Vocabulary"],"looks":["light","dark"]}'` goes to each screen, pictures it to the end of its scrolling, and compares it with the newest tour of another build: pixel by pixel, and word by word. It prints what changed and where, and attaches those places, old beside new.
+`mac_tour App -j '{"screens":["Home","Settings > Vocabulary"],"looks":["light","dark"]}'` goes to each screen, pictures it to the end of its scrolling, and compares it with the newest tour of another build: pixel by pixel, and word by word. It prints what changed on each screen, with what moved or was resized in points and the colors before and after, and attaches those places, old beside new. That is the measuring done: read the sheets, no pixel work of your own.
 
 - Tour the running build before you build over it: that is what the next one is compared with. Use the same data for both, or the data shows as changes.
 - Unset `screens` is every known one. `looks` takes the names the app's `screens.json` lists, and starts the app again for each, so only an app agents own.
