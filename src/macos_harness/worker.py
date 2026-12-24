@@ -835,7 +835,11 @@ def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) 
             continue
         state = look(mac, app, arrival.window_id)
         arrivals.append(vars(arrival))
-        texts.append(f"{arrived(arrival)}\n{state if isinstance(state, MacOSError) else state.text}")
+        front = next((each["window_id"] for each in mac.windows(way.pid) if each["on_screen"] and each["layer"] == 0), None)
+        behind = f" Another window of the app is in front of it: look at this one with window_id {arrival.window_id}." if (
+            arrival.ok and arrival.window_id != front and values.get("after") != "see"
+        ) else ""
+        texts.append(f"{arrived(arrival)}{behind}\n{state if isinstance(state, MacOSError) else state.text}")
         if values.get("after") == "see" and arrival.window_id is not None:
             try:
                 taken.append((arrival.name, Path(mac.see(app, window_id=arrival.window_id)["path"])))

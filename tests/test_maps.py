@@ -212,6 +212,20 @@ def test_a_screen_reached_by_hand_once_is_one_call_away_for_every_agent(house) -
     assert (arrival.ok, mac.now, mac.pressed) == (True, "tasks", ["Tasks"])
 
 
+def test_a_screen_behind_another_window_of_the_app_is_told_with_how_to_look_at_it(house) -> None:
+    """A plain look at the app is of the window in front, and agents took it for the page they went to."""
+    mac, _ = house
+    mac.windows = lambda app, **_: [{"window_id": each, "on_screen": True, "layer": 0} for each in (9, 1)]
+    mac._state_window = lambda pid, window_id: window_id or 1
+
+    behind = worker.go(worker.Session(), mac, 7, {"screen": "Tasks"})["text"]
+    del mac.windows
+    front = worker.go(worker.Session(), mac, 7, {"screen": "People"})["text"]
+
+    assert "in front of it: look at this one with window_id 1" in behind
+    assert "in front of it" not in front
+
+
 def test_going_where_the_app_already_is_sends_nothing(house) -> None:
     mac, guide = house
 
