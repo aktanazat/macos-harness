@@ -66,12 +66,19 @@ def _error(message: str, code: str) -> dict[str, object]:
     return {"ok": False, "error": {"code": code, "message": message}, "receipt": None, "text": message}
 
 
+# Seconds a cancelled worker gets to put things back; a tour cut short starts
+# the app again as it was, which takes a quit and a launch.
+_CLOSING = 2.0
+_CLOSING_TOUR = 20.0
+
+
 class Worker:
     """One `worker` process and the pipe to it."""
 
     def __init__(self, process: asyncio.subprocess.Process) -> None:
         self.process = process
         self.held = False
+        self.closing = _CLOSING
 
     @classmethod
     async def start(cls) -> Worker:
@@ -85,6 +92,7 @@ class Worker:
         return worker
 
     async def ask(self, request: dict[str, object]) -> dict[str, object]:
+        self.closing = _CLOSING_TOUR if request.get("verb") == "tour" else _CLOSING
         self.process.stdin.write(json.dumps(request, separators=(",", ":")).encode() + b"\n")
         await self.process.stdin.drain()
         line = await self.process.stdout.readline()
@@ -100,7 +108,7 @@ class Worker:
         with contextlib.suppress(ProcessLookupError):
             self.process.terminate()
         try:
-            await asyncio.wait_for(self.process.wait(), 2)
+            await asyncio.wait_for(self.process.wait(), self.closing)
         except TimeoutError:
             with contextlib.suppress(ProcessLookupError):
                 self.process.kill()

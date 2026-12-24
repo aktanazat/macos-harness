@@ -7,6 +7,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `mac_goto` shows any known screen of an app in one call and checks that it
+  got there. Agents' own presses teach it the ways, kept only when the next
+  screen shows that going there is all the press did; an app can also list its
+  screens and their links in `Contents/Resources/screens.json`.
+- `mac_tour` pictures many screens of an app to the end of their scrolling, in
+  each look the app lists, such as light and dark, and shows only what changed
+  since the last build.
+- `mac.launch` and `mac.relaunch` take `arguments=`.
 - One shared service for every agent on the Mac: `macos-harness serve`, which
   `agent-screen serve` runs under launchd on the permissions it already holds.
   It keeps a warm process per agent and app, takes every screenshot, so a
@@ -415,6 +423,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `mac.relaunch` right after an app quit returned the copy that had ended, or
+  failed with "a miscellaneous error occurred"; it now waits until macOS lets go
+  of it.
 - A plain click, hover, drag or scroll after a shift- or command-click no
   longer arrives with that key still held.
 - A route run that looks whether its goal already holds no longer stops

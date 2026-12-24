@@ -592,3 +592,27 @@ def test_a_script_that_starts_an_app_with_shell_open_never_runs(door: Path, monk
         _ScriptedOS().script(source)
 
     assert ran == []
+
+
+def test_a_link_and_a_start_reach_macos_as_a_link_and_with_the_arguments(monkeypatch) -> None:
+    asked: list[tuple[str, list[str], list[str]]] = []
+    app = _Process(11, name="TextEdit", path=_TEXTEDIT, exits_after=None)
+
+    class _Workspace:
+        def openURLs_withApplicationAtURL_configuration_completionHandler_(self, urls, bundle, how, done) -> None:
+            asked.append(("open", [str(url.absoluteString()) for url in urls], list(how.arguments() or ())))
+            done(app, None)
+
+        def openApplicationAtURL_configuration_completionHandler_(self, bundle, how, done) -> None:
+            asked.append(("start", [], list(how.arguments() or ())))
+            done(app, None)
+
+    monkeypatch.setattr(macos_module, "NSWorkspace", SimpleNamespace(sharedWorkspace=_Workspace))
+    mac = _ScriptedOS(running=app)
+    url = macos_module.NSURL.fileURLWithPath_(_TEXTEDIT)
+    mac._resolve_app = lambda pid: (SimpleNamespace(bundleURL=lambda: url), {})
+
+    mac._open_documents(11, ["app://settings/privacy", Path("/tmp/a b.txt")], timeout=1.0)
+    MacOS._open_application(mac, url, timeout=1.0, arguments=["-Look", "dark"])
+
+    assert asked == [("open", ["app://settings/privacy", "file:///tmp/a%20b.txt"], []), ("start", [], ["-Look", "dark"])]

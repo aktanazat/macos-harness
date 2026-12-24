@@ -1,5 +1,35 @@
 # Saved navigation
 
+## Screens
+
+`mac_goto App "Name" --then "Other"` shows each screen by the fewest known steps and prints it. A name it does not know lists the ones it does. Each step is checked; one that leads elsewhere stops there, prints what shows instead and exits 1. Go on from there by hand; with `--then` it goes on to the next screen itself.
+
+- The screens come from the app's own list, and from what agents press: a press, menu item, tab or sidebar row is kept only when the next screen shows that going there is all it did. What may change something is not kept, so `mac_goto` never sends it.
+- With a menu, sheet or dialog open it sends nothing: answer that first.
+- A way that leads elsewhere is kept as leading there; one whose control is gone twice is dropped. Taking the new way once keeps that one.
+- One map serves all of an app's builds and test copies. Password managers and browsers get none.
+- `after: see` adds pictures, four screens to a sheet.
+
+An app you build lists its screens in `Contents/Resources/screens.json`; every one is then known from the first run, with its window closed too:
+
+```json
+{"screens": [{"name": "Vocabulary", "in": "Settings", "link": "app://settings/vocabulary"}],
+ "looks": {"dark": ["-AppAppearance", "dark"]}}
+```
+
+A link must open its page without bringing the app forward and change no data. `looks` are the launch arguments that start one process in that look. Links are used only in an app agents own, with one copy running.
+
+## Tours
+
+`mac_tour App -j '{"screens":["Home","Settings > Vocabulary"],"looks":["light","dark"]}'` goes to each screen, pictures it to the end of its scrolling, and compares it with the newest tour of another build: pixel by pixel, and word by word. It prints what changed and where, and attaches those places, old beside new.
+
+- Tour the running build before you build over it: that is what the next one is compared with. Use the same data for both, or the data shows as changes.
+- Unset `screens` is every known one. `looks` takes the names the app's `screens.json` lists, and starts the app again for each, so only an app agents own.
+- What moves by itself, such as a spinner, is left out and its screen named. A place where only a count or a time differs is listed apart. A tall thin change on the right edge of a scrolled page is taken for its scroll bar.
+- A long list is pictured at its start and its end, and named.
+- The tours of an app's newest two builds are kept.
+- `against` takes an earlier tour's folder; `none` only takes pictures, whose paths it prints.
+
 ## Replay
 
 `mac.route.run(name, app=exact_bundle_id, timeout=30)`: read `status`, `at`, `error`, `check`, `steps_run`. No retry, resume or rollback, and each run may repeat input: inspect state before running again. `dry_run=True` validates without input.

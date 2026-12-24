@@ -236,6 +236,31 @@ TOOLS: tuple[Tool, ...] = (
     Tool("steps", "Run steps", "Run an ordered batch of mac_* actions; stop on failure.", {
         "steps": {"type": "array", "items": _STEP, "minItems": 1}, "after": _AFTER,
     }, ("steps",), approval="write"),
+    Tool("goto", "Go to screen", "Show a screen of a Mac app by its name, in one call.", {
+        "screen": {
+            "type": "string", "minLength": 1,
+            "description": "Its name, or a part of it, such as Settings > Vocabulary. One it does not know lists all.",
+        },
+        "then": {
+            "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
+            "description": "More screens, each shown in turn and printed.",
+        },
+        "timeout": {**_TIMEOUT, "description": "Seconds each screen may take."}, "after": _AFTER,
+    }, ("screen",), approval="write"),
+    Tool("tour", "Tour screens", "Picture many screens of a Mac app and say what changed since the last build.", {
+        "screens": {
+            "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
+            "description": "Names as mac_goto takes them; unset, every known screen.",
+        },
+        "looks": {
+            "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
+            "description": "Such as light and dark, when the app lists them. Starts the app again for each.",
+        },
+        "against": {
+            "type": "string", "minLength": 1,
+            "description": "An earlier tour's folder; unset, the newest of another build; none compares with nothing.",
+        },
+    }, approval="write"),
     Tool("script", "Run script", "Run AppleScript or JXA in a Mac app and return stdout.", {
         "source": {"type": "string", "minLength": 1},
         "language": {"enum": ["AppleScript", "JavaScript"], "description": "Default AppleScript."},

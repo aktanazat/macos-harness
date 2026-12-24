@@ -20,6 +20,7 @@ import plistlib
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -31,6 +32,7 @@ from . import client
 from ._ax_changes import AppChanges
 from .errors import ErrorCode, MacOSError
 from .macos import MacOS, ServicePictures
+from .maps import Arrival, Guide
 from .receipts import (
     OperationError,
     Receipt,
@@ -96,6 +98,7 @@ class Session:
     watches: dict[str, Watching] = field(default_factory=dict)
     # Each agent's own MacOS, with the bundle id of an app whose saved flows it was told of.
     told: set[tuple[MacOS, str]] = field(default_factory=set)
+    guides: dict[tuple[MacOS, int], Guide] = field(default_factory=dict)
     # Whether each call is a session of its own, which only an agent's saved last look outlives.
     single: bool = False
 
@@ -109,7 +112,8 @@ def arguments(values: dict[str, object], allowed: set[str]) -> dict[str, object]
     unknown = values.keys() - allowed
     if unknown:
         raise MacOSError(
-            f"Unknown arguments: {', '.join(sorted(unknown))}", code=ErrorCode.BAD_REQUEST
+            f"Unknown arguments: {', '.join(sorted(unknown))}. It takes {', '.join(sorted(allowed))}",
+            code=ErrorCode.BAD_REQUEST,
         )
     return {key: value for key, value in values.items() if value is not None}
 
@@ -186,11 +190,13 @@ def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None,
 
 def still(
     mac: MacOS, app: str | int, state_id: int, window_id: object, start: AppState, element: object,
+    seen: Callable[[AppState], None] = lambda _state: None,
 ) -> object:
     """The control a batch's step names, on that step's turn: by the rule for
     any id, or as the very ``element`` it named when the batch began. A keypad's
     display changes with each key, which leaves its other keys what they were."""
     now = mac.state(app, window_id=window_id)
+    seen(now)
     try:
         return now[state_id]
     except (KeyError, MacOSError) as exc:
@@ -202,7 +208,9 @@ def still(
         raise
 
 
-def labelled(mac: MacOS, app: str | int, values: dict[str, object]) -> object:
+def labelled(
+    mac: MacOS, app: str | int, values: dict[str, object], seen: Callable[[AppState], None] = lambda _state: None,
+) -> object:
     """The one control whose label is ``title``, found in the text `mac_state`
     prints, so any label an agent reads there is one it can give. Two that
     share it, or a window that did not read whole, are refused."""
@@ -219,6 +227,7 @@ def labelled(mac: MacOS, app: str | int, values: dict[str, object]) -> object:
                 code=ErrorCode.BAD_REQUEST,
             )
         if found and state.complete:
+            seen(state)
             return state._matches[found[0]]
         if time.monotonic() >= end:
             raise MacOSError(
@@ -242,7 +251,11 @@ def targeted(mac: MacOS, app: str | int, values: dict[str, object], states: dict
         values["element"] = labelled(mac, app, values)
 
 
-def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+def steps(
+    mac: MacOS, app: str | int, values: dict[str, object], looks: dict[int, AppState],
+) -> dict[str, object]:
+    """Send a batch; ``looks`` gets the window as each step that names a
+    control found it."""
     calls = []
     states: dict = {}
     for index, step in enumerate(values["steps"]):
@@ -262,9 +275,12 @@ def steps(mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, ob
         if state_id is not None:
             window_id = args.pop("window_id", None)
             match = held(mac, app, state_id, window_id, states)
-            args["element"] = partial(still, mac, app, state_id, window_id, states[window_id], mac._element(match))
+            args["element"] = partial(
+                still, mac, app, state_id, window_id, states[window_id], mac._element(match),
+                partial(looks.__setitem__, index),
+            )
         elif by_label(args):
-            args["element"] = partial(labelled, mac, app, args.copy())
+            args["element"] = partial(labelled, mac, app, args.copy(), partial(looks.__setitem__, index))
             for name in ("title", "role", "window_id"):
                 args.pop(name, None)
         if expect is not None:
@@ -439,7 +455,9 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
     if isinstance(app, str) and app.isascii() and app.isdecimal():
         app = int(app)
     values = arguments(request.get("args") or {}, tool.arguments)
-    if verb == "steps":
+    if missing := [name for name in tool.required if name not in values]:
+        raise MacOSError(f"{verb} needs {', '.join(missing)}", code=ErrorCode.BAD_REQUEST)
+    if verb in ("steps", "goto"):
         values["after"] = request.get("after")
     agent_id = request["agent_id"]
     mac = session.macs.get(agent_id)
@@ -453,7 +471,7 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
             state = look(mac, app, None)
             reply["text"] += f"\n{state if isinstance(state, MacOSError) else state.text}"
         return reply
-    sends = tool.acts or verb in ("steps", "script", "shortcut")
+    sends = tool.acts or verb in ("steps", "script", "shortcut", "goto", "tour")
     if sends and agent_id in session.watches:
         raise MacOSError(
             f"The person is doing {session.watches[agent_id].name} by hand in this app; "
@@ -489,6 +507,7 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
         return observed(
             mac, app, values.get("window_id"), after,
             lambda states: act(mac, app, verb, values, request.get("expect"), states),
+            partial(learned, session, mac, app),
         )
     return READS[verb](session, mac, app, values)
 
@@ -542,9 +561,11 @@ VERBS = {"menu": "menu_search"}
 def observed(
     mac: MacOS, app: str | int, window_id: int | None, after: str,
     call: Callable[[dict], dict[str, object]],
+    learn: Callable[[object, dict[str, object], object], None] = lambda _before, _reply, _after: None,
 ) -> dict[str, object]:
     """Run ``call`` and add what changed in the app to its reply, or to the
-    error it raises: a failed input may still have moved something."""
+    error it raises: a failed input may still have moved something. ``learn``
+    is told of a finished one with the window before and after it."""
     if after == "none":
         reply = call({})
         return {**reply, "text": reply["summary"]}
@@ -562,7 +583,11 @@ def observed(
             exc.changes = report(mac, app, window_id, before, pixels=False)[0]
             raise
         settle(changes)
-    text, picture = ("", see(mac, app)) if after == "see" else report(mac, app, window_id, before)
+    if after == "see":
+        text, picture, now = "", see(mac, app), look(mac, app, None)
+    else:
+        text, picture, now = report(mac, app, window_id, before)
+    learn(before, reply, now)
     reply["text"] = "\n".join(part for part in (reply["summary"], text, _ignored(mac, reply) if "No change" in text else "") if part)
     if picture is not None:
         reply["image"] = picture
@@ -607,9 +632,9 @@ def settle(changes: AppChanges) -> None:
 
 def report(
     mac: MacOS, app: str | int, window_id: int | None, before: AppState | MacOSError, *, pixels: bool = True,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, AppState | MacOSError]:
     """What changed in the app since ``before``, as this agent's newest look
-    at it, and a picture when only the pixels say so. ``pixels`` is False
+    at it, a picture when only the pixels say so, and that look. ``pixels`` is False
     after a call that failed: no input of its own marks where to measure from."""
     after = look(mac, app, window_id)
     if window_id is not None and isinstance(after, MacOSError):
@@ -623,14 +648,34 @@ def report(
         glance(mac, app, after, text)
     text = brief(text, before)
     if not same:
-        return text, None
+        return text, None, after
     picture = None
     showing = after.window_id if isinstance(after, AppState) else None
     with contextlib.suppress(MacOSError):
         if pixels and mac.wait_change(app, window_id=showing, timeout=_FIRST_CHANGE, settle=_QUIET)["changed"]:
             picture = see(mac, app)
             text = "No control changed, but the picture did; it is attached."
-    return "\n".join([text, *prompts()]), picture
+    return "\n".join([text, *prompts()]), picture, after
+
+
+def guide(session: Session, mac: MacOS, app: str | int) -> Guide:
+    about = mac.status(app)["app"]
+    held = session.guides.get((mac, about["pid"]))
+    # macOS gives an ended app's pid to a later one.
+    if held is None or held.bundle != str(about["bundle_id"]):
+        held = session.guides[mac, about["pid"]] = Guide(mac, about["pid"])
+    return held
+
+
+def learned(
+    session: Session, mac: MacOS, app: str | int, before: object, reply: dict[str, object], after: object, *, sure: bool = True,
+) -> None:
+    """Keep where a finished action led in the app's map. The action was sent,
+    so nothing that fails here may make its reply look like a failure."""
+    receipt = reply.get("receipt")
+    if isinstance(before, AppState) and isinstance(after, AppState) and isinstance(receipt, dict):
+        with contextlib.suppress(MacOSError, OSError):
+            guide(session, mac, app).learn(before, receipt, after, sure=sure)
 
 
 def brief(text: str, before: AppState | MacOSError) -> str:
@@ -720,13 +765,13 @@ def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str
         state = mac.state(app, **values)
     except MacOSError as exc:
         hint = [f"{SCRIPTABLE}."] if session.scriptable[mac, app] else []
-        if notes := [*hint, *flows(session, mac, about["bundle_id"])]:
+        if notes := [*hint, *flows(session, mac, about)]:
             raise annotated(exc, "\n".join(notes)) from exc
         raise
     said = []
     if not session.single or state.first:
         said = [f"{SCRIPTABLE}."] if first and session.scriptable[mac, app] else []
-        said += flows(session, mac, about["bundle_id"])
+        said += flows(session, mac, about)
     return {"text": "\n".join([state.text, *said]), "complete": state.complete}
 
 
@@ -748,26 +793,91 @@ def launch(session: Session, mac: MacOS, app: str, values: dict[str, object]) ->
     text = json.dumps(
         {"app": started["app"], "launched": started["launched"], "windows": windows}, ensure_ascii=False, default=str
     )
-    return {"launch": plain(started), "text": "\n".join([text, *flows(session, mac, started["app"].get("bundle_id"))])}
+    return {"launch": plain(started), "text": "\n".join([text, *flows(session, mac, started["app"])])}
 
 
-def flows(session: Session, mac: MacOS, bundle: object) -> list[str]:
-    """A line naming the app's saved flows, once to each agent: one nobody
-    names is one no agent looks for."""
+def flows(session: Session, mac: MacOS, about: Mapping[str, object]) -> list[str]:
+    """Lines naming the known screens and saved flows of the app ``about``
+    tells of, once to each agent: one nobody names is one no agent looks for."""
+    bundle = about.get("bundle_id")
     if not isinstance(bundle, str) or (mac, bundle) in session.told:
         return []
     session.told.add((mac, bundle))
     saved = [
         f"- {flow['name']}: {', '.join(flow['steps'])}" for flow in mac.route.list(app=bundle) if "error" not in flow
     ]
-    return ["Saved flows. mac_route run --name NAME does one whole and checks every step:", *saved] if saved else []
+    try:
+        # By pid: two copies may share the bundle id.
+        screens = ", ".join(guide(session, mac, about["pid"]).names())
+    except MacOSError as exc:
+        said = [str(exc)]
+    else:
+        said = [f'mac_goto shows any of these screens in one call, by its "screen": {screens}.'] if screens else []
+    return [
+        *said,
+        *(["Saved flows. mac_route run --name NAME does one whole and checks every step:", *saved] if saved else []),
+    ]
+
+
+def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    """Show known screens, one after another, and print each, with pictures when asked."""
+    way = guide(session, mac, app)
+    limit = {key: values[key] for key in ("timeout",) if key in values}
+    arrivals, texts, taken = [], [], []
+    for name in [values["screen"], *values.get("then", ())]:
+        try:
+            arrival = way.go(str(name), **limit)
+        except MacOSError as exc:
+            if "then" not in values:
+                raise
+            arrivals.append({"name": name, "ok": False, "why": str(exc)})
+            texts.append(str(exc))
+            continue
+        state = look(mac, app, arrival.window_id)
+        arrivals.append(vars(arrival))
+        texts.append(f"{arrived(arrival)}\n{state if isinstance(state, MacOSError) else state.text}")
+        if values.get("after") == "see" and arrival.window_id is not None:
+            try:
+                taken.append((arrival.name, Path(mac.see(app, window_id=arrival.window_id)["path"])))
+            except MacOSError as exc:
+                texts.append(f"No picture: {exc}")
+    if "then" in values and values.get("after") != "see":
+        texts.append('This call takes "after": "see" to picture each screen too, in its own window.')
+    result: dict[str, object] = {"arrivals": arrivals, "failed": not all(each["ok"] for each in arrivals)}
+    if len(taken) == 1:
+        result["image"] = str(taken[0][1])
+    elif taken:
+        from .tour import overview
+
+        sheets = [str(each) for each in overview(taken, Path(tempfile.mkdtemp(prefix="macos-harness-screens-")))]
+        result["image"] = sheets[0]
+        texts.append(f"Pictures, four screens on each: {', '.join(sheets)}.")
+    return {**result, "text": "\n\n".join(texts)}
+
+
+def visit(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    """Picture many screens in one call, and what changed since the last build."""
+    from . import tour
+
+    result = tour.run(guide(session, mac, app), **values)
+    result["failed"] = bool(result["missed"])
+    if result["sheets"]:
+        result["image"] = result["sheets"][0]
+    return result
+
+
+def arrived(arrival: Arrival) -> str:
+    if arrival.ok:
+        note = f" But {arrival.why}." if arrival.why else ""
+        return f"{arrival.name} in {arrival.seconds:.1f}s: {', '.join(arrival.steps) or 'it was already there'}.{note}"
+    return f"Not at {arrival.name} ({', '.join(arrival.steps) or 'nothing was sent'}): {arrival.why.rstrip('.')}. The app now shows:"
 
 
 def windows(session: Session, mac: MacOS, app: str | int | None, values: dict[str, object]) -> dict[str, object]:
     reply = listed({"windows": plain(mac.windows(app, **values))})
     if app is not None and not any(window["on_screen"] for window in reply["windows"]):
         # With no window to read, `mac_state` has none to name them under.
-        reply["text"] = "\n".join([reply["text"], *flows(session, mac, mac.status(app)["app"]["bundle_id"])])
+        reply["text"] = "\n".join([reply["text"], *flows(session, mac, mac.status(app)["app"])])
     return reply
 
 
@@ -792,8 +902,15 @@ def shortcut(session: Session, mac: MacOS, app: str | int | None, values: dict[s
 def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
     after = values.pop("after", None)
     before = look(mac, app, None)
-    result = steps(mac, app, values)
+    looks: dict[int, AppState] = {}
+    result = steps(mac, app, values, looks)
     state = look(mac, app, None)
+    receipts = result["steps"]["receipts"]
+    if isinstance(state, AppState):
+        looks[len(receipts)] = state
+    for index, receipt in enumerate(receipts):
+        if index in looks and index + 1 in looks:
+            learned(session, mac, app, looks[index], {"receipt": receipt}, looks[index + 1], sure=False)
     if isinstance(state, AppState) and state.window_id is not None and looked(mac, app, state.window_id):
         # The changes it prints are the ones since that look, so this is the newest look now.
         str(state)
@@ -821,6 +938,8 @@ READS = {
     "sdef": lambda session, mac, app, values: listed(mac.sdef(app)),
     "menus": lambda session, mac, app, values: listed({"matches": mac.menu_search(app=app, **values)}),
     "steps": batch,
+    "goto": go,
+    "tour": visit,
     "data": lambda session, mac, app, values: listed(data(mac, values)),
     "shortcut": shortcut,
 }

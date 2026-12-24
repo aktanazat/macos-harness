@@ -319,7 +319,8 @@ def test_a_tool_error_reaches_the_shell_as_text_and_a_failing_exit(service: Runn
         env=service.env, capture_output=True, text=True, timeout=30, check=False,
     )
     assert ran.returncode == 1
-    assert "Unknown arguments: nonsense" in ran.stdout
+    assert "Unknown arguments: nonsense. It takes " in ran.stdout
+    assert "state_id" in ran.stdout
 
 
 def test_a_picture_crosses_to_another_process_with_the_same_pixels() -> None:
@@ -494,11 +495,16 @@ def test_an_apps_saved_flows_are_named_to_each_agent_once() -> None:
              {"name": "tasks-today", "steps": ['press "Tasks"']},
              {"name": "torn", "error": {"code": "bad_request"}}]
     session = worker.Session()
-    first, second = (type("Agent", (), {"route": SimpleNamespace(list=lambda app: saved)})() for _ in range(2))
-    told = worker.flows(session, first, "com.example.app")
+    first, second = (type("Agent", (), {
+        "route": SimpleNamespace(list=lambda app: saved),
+        "status": lambda self, app: {"app": {"pid": 7, "bundle_id": app, "path": None, "name": "App"}},
+        "_bundle_info": lambda self, path: {},
+    })() for _ in range(2))
+    app = {"pid": 7, "bundle_id": "com.example.app"}
+    told = worker.flows(session, first, app)
     assert told[1:] == ['- open-project: press "Projects", press <project>', '- tasks-today: press "Tasks"']
-    assert worker.flows(session, first, "com.example.app") == []
-    assert worker.flows(session, second, "com.example.app") == told
+    assert worker.flows(session, first, app) == []
+    assert worker.flows(session, second, app) == told
 
 
 @pytest.mark.parametrize("on_screen", [False, True])
@@ -506,7 +512,8 @@ def test_an_app_with_no_window_open_still_names_its_saved_flows(on_screen: bool)
     """The flow that opens an app's window was never used: only a read window named the flows."""
     agent = type("Agent", (), {
         "route": SimpleNamespace(list=lambda app: [{"name": "open-main-window", "steps": ['status item "Open"']}]),
-        "status": lambda self, app: {"app": {"bundle_id": "com.example.app", "path": None}},
+        "status": lambda self, app: {"app": {"pid": 7, "bundle_id": "com.example.app", "path": None, "name": "App"}},
+        "_bundle_info": lambda self, path: {},
         "windows": lambda self, app: [{"window_id": 1, "title": "Main", "on_screen": on_screen}],
         "state": lambda self, app: (_ for _ in ()).throw(MacOSError("no window", code=ErrorCode.UNSUPPORTED_OP)),
     })()
