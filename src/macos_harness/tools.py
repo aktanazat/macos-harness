@@ -159,6 +159,7 @@ TOOLS: tuple[Tool, ...] = (
         "zoom": {"type": "number", "exclusiveMinimum": 0, "description": "Pixels per window point."},
         "max_width": {"type": "integer", "exclusiveMinimum": 0},
         "after_change": {"type": "boolean", "description": "Wait until the window changed and held still."},
+        "path": {"type": "string", "minLength": 1, "description": "Write the PNG here instead of a temporary file."},
         "timeout": _TIMEOUT,
     }, app="screen"),
     Tool("state", "Read app", "Read Mac app window controls as compact text.", {

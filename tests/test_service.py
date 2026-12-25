@@ -581,3 +581,24 @@ def test_a_field_that_takes_neither_focus_nor_a_set_value_says_both() -> None:
     mac = _Field({"stage": "field focus", "reason": "nothing_typed"}, settable=False)
     with pytest.raises(MacOSError, match="AXValue did not converge.*took no keyboard focus.*did not take either"):
         worker.act(mac, "Safari", "set", {"value": "C-17", "element": {"role": "AXTextField"}}, None, {})
+
+
+def test_a_picture_goes_where_the_agent_asks() -> None:
+    """Agents passed a path to mac_see, were refused, and copied the picture in another call."""
+    taken: dict[str, object] = {}
+
+    def see(app: str, **how: object) -> dict[str, object]:
+        taken.update(how)
+        return {"path": how["path"], "window_id": 3}
+
+    values = worker.arguments({"path": "/private/var/tmp/shot.png"}, set(worker.BY_VERB["see"].arguments))
+    reply = worker.read_window(worker.Session(), SimpleNamespace(see=see), "Mail", values)
+
+    assert taken["path"] == reply["image"] == "/private/var/tmp/shot.png"
+
+
+def test_a_picture_is_never_written_to_a_path_that_is_not_absolute() -> None:
+    """The worker's folder is /: shot.png became /shot.png, shots/shot.png an internal error."""
+    mac = SimpleNamespace(see=lambda app, **how: pytest.fail("pictured"))
+    with pytest.raises(MacOSError, match="absolute path"):
+        worker.read_window(worker.Session(), mac, "Mail", {"path": "shots/shot.png"})

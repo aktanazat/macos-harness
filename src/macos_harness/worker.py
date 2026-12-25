@@ -790,10 +790,20 @@ def prompts() -> list[str]:
     ]
 
 
+def absolute(value: object, name: str) -> Path:
+    """``value`` as a path, refused unless absolute: the worker's own folder is /."""
+    path = Path(str(value))
+    if not path.is_absolute():
+        raise MacOSError(f"{name} takes an absolute path, not {value!r}; nothing was written", code=ErrorCode.BAD_REQUEST)
+    return path
+
+
 def read_window(session: Session, mac: MacOS, app: str | int | None, values: dict[str, object]) -> dict[str, object]:
     crop = values.get("crop")
     if crop is not None:
         values["crop"] = tuple(crop[name] for name in ("x", "y", "width", "height"))
+    if "path" in values:
+        absolute(values["path"], "path")
     seen = mac.see(app, **values)
     about = {key: seen[key] for key in ("path", "window_id", "title", "width", "height", "on_screen", "warning", "note", "changed") if key in seen}
     return {"see": seen, "image": seen["path"], "text": f"Pass this path as screenshot for x/y clicks.\n{json.dumps(about, ensure_ascii=False)}"}

@@ -28,6 +28,7 @@ follows [Semantic Versioning](https://semver.org/).
   back with the window as the agent has not yet seen it, to pick again from.
 - `mac_set` of text into a field that takes no keyboard focus, as fields of an
   app behind others often do, sets its value through Accessibility and says so.
+- `mac_see` takes `path`, an absolute one, where it writes the picture.
 - `mac.scroll`, `mac.drag`, `mac.ax.set` and `mac.ax.perform` return what
   they did instead of nothing: the window and whether the app was in
   front; `scroll` also whether the scroll bars under the point moved
