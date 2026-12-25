@@ -28,6 +28,11 @@ _APPS = {
 _ROW = {"x": 100.0, "y": 200.0, "width": 300.0, "height": 40.0}
 _LOWER = {"x": 100.0, "y": 400.0, "width": 300.0, "height": 40.0}
 _COLLAPSED = {"x": 100.0, "y": 200.0, "width": 0.0, "height": 0.0}
+_TALL = {"x": 100.0, "y": 190.0, "width": 300.0, "height": 260.0}
+_WHOLE = {"x": 0.0, "y": 0.0, "width": 1000.0, "height": 800.0}
+# The row scrolled all but out of the window, as Chromium reports one: a
+# point of it shows at the window's bottom edge, 800 points down.
+_SLIVER = {"x": 100.0, "y": 799.0, "width": 300.0, "height": 1.0}
 # The row as an earlier run's search printed it.
 _EARLIER = {
     "element_index": 176, "pid": _SONA, "role": "AXRow", "title": "Settings", "frame": _ROW,
@@ -127,13 +132,17 @@ class _Sona(MacOS):
 
 
 class _Node:
-    """An element accessibility answers for: its frame, its parent, and
-    the number of the window it lies in."""
+    """An element accessibility answers for: its role, its frame, its
+    parent, and the number of the window it lies in."""
 
-    def __init__(self, parent: _Node | None = None, window: int | None = _WINDOW) -> None:
+    def __init__(
+        self, parent: _Node | None = None, window: int | None = _WINDOW, *,
+        role: str = "AXGroup", frame: dict[str, float] = _ROW,
+    ) -> None:
         self.parent = parent
         self.window = window
-        self.frame = _ROW
+        self.role = role
+        self.frame = frame
 
 
 class _Covered(_Sona):
@@ -144,8 +153,8 @@ class _Covered(_Sona):
 
     def __init__(self, *answers: Callable[[_Node, _Node], _Node | None]) -> None:
         super().__init__()
-        window = _Node()
-        self.row = _Node(window)
+        window = _Node(role="AXWindow", frame=_WHOLE)
+        self.row = _Node(window, role="AXRow")
         self.row_index = self._remember_element(self.row)
         self.answers = deque(answer(self.row, window) for answer in answers)
 
@@ -160,7 +169,9 @@ class _Covered(_Sona):
     def _copy_attribute(element: object, attribute: str, *, checked: bool = False) -> object:
         if not isinstance(element, _Node):
             return None
-        return {"AXParent": element.parent, "AXWindow": element.window}.get(attribute)
+        return {
+            "AXParent": element.parent, "AXWindow": element.window, "AXRole": element.role, "AXFrame": element.frame,
+        }.get(attribute)
 
     @staticmethod
     def _ax_window_id(window: object) -> int | None:
@@ -346,13 +357,25 @@ def test_a_click_on_an_element_it_cannot_land_on_posts_nothing(
         (lambda: _Covered(lambda row, window: _Node(_Node())), ErrorCode.UNSUPPORTED_OP),
         (lambda: _Covered(lambda row, window: row, lambda row, window: _Node(_Node())), ErrorCode.UNSUPPORTED_OP),
         (lambda: _Covered(lambda row, window: _Node(window=None)), ErrorCode.UNSUPPORTED_OP),
+        (lambda: _Covered(lambda row, window: _Node(_Node(window, role="AXRow", frame=_LOWER))), ErrorCode.UNSUPPORTED_OP),
+        (lambda: _Covered(lambda row, window: _Node(_Node(window, role="AXButton", frame=_TALL))), ErrorCode.UNSUPPORTED_OP),
+        (lambda: _Covered(lambda row, window: _Node(_Node(window, role="AXRow", frame=_TALL))), ErrorCode.UNSUPPORTED_OP),
+        (lambda: _Covered(lambda row, window: _Node(role="AXWindow", frame=_TALL)), ErrorCode.UNSUPPORTED_OP),
+        (lambda: _Covered(lambda row, window: _Node(role="AXWindow", frame=_WHOLE)), ErrorCode.UNSUPPORTED_OP),
         (lambda: _Sliding(_SLIDING), ErrorCode.TIMEOUT),
     ],
-    ids=["another-element-over-it", "cached-match-now-covered", "unreadable-hit-window", "still-moving"],
+    ids=[
+        "another-element-over-it", "cached-match-now-covered", "unreadable-hit-window",
+        "another-row-of-its-role", "a-control-of-another-role-over-it", "a-dialog-of-its-role-holding-it",
+        "a-holder-of-another-frame", "a-backdrop-like-what-holds-it", "still-moving",
+    ],
 )
 def test_a_click_that_would_land_on_something_else_posts_nothing(
     click: Callable[[_Sona], object], make: Callable[[], _Sona], code: ErrorCode,
 ) -> None:
+    """A page's dialog and a full-page backdrop over the element took clicks
+    meant for it when an element of its role holding its frame, or one like
+    what holds it, counted as its stand-in."""
     mac = make()
 
     with pytest.raises(MacOSError) as caught:
@@ -378,11 +401,13 @@ def test_a_click_that_would_land_on_something_else_posts_nothing(
         (lambda: _Covered(lambda row, window: None), (250.0, 220.0)),
         (lambda: _Covered(lambda row, window: _Node(window=_WINDOW + 1)), (250.0, 220.0)),
         (lambda: _Covered(lambda row, window: _Node(_Node()), lambda row, window: row), (250.0, 220.0)),
+        (lambda: _Covered(lambda row, window: _Node(window, role="AXRow")), (250.0, 220.0)),
+        (lambda: _Covered(lambda row, window: _Node(_Node(window, role="AXRow"))), (250.0, 220.0)),
         (lambda: _Sliding(_SETTLING), (250.0, 223.0)),
     ],
     ids=[
         "a-part-of-it", "what-holds-it", "nothing-named", "another-window-over-it",
-        "found-on-asking-again", "held-still-after-sliding",
+        "found-on-asking-again", "its-stand-in", "a-part-of-its-stand-in", "held-still-after-sliding",
     ],
 )
 def test_a_click_lands_where_accessibility_finds_the_element_once_still(
@@ -391,12 +416,44 @@ def test_a_click_lands_where_accessibility_finds_the_element_once_still(
     """Another of the app's windows over the element, as a floating panel,
     takes no click routed to the element's window; and an app may name
     the element only on a second ask, as Chromium answers a first hit
-    test from bounding boxes."""
+    test from bounding boxes. Chromium answers a hit test with element
+    objects of its own: an Electron button came back as another of its
+    role and very frame, around the text found."""
     mac = make()
 
     click(mac)
 
     assert mac.posted == [(_SONA, center, _WINDOW)]
+
+
+class _Sliver(_Covered):
+    """Sona's row scrolled all but out of view; ``AXScrollToVisible``
+    brings it into the window where the hit test finds it whole."""
+
+    def __init__(self) -> None:
+        super().__init__(lambda row, window: row)
+        self.row.frame = _SLIVER
+
+    def _actions(self, element: object) -> list[str]:
+        return ["AXPress", "AXScrollToVisible"]
+
+
+@pytest.mark.parametrize("verb", ["click", "do.click"])
+def test_a_click_on_a_sliver_of_an_element_scrolls_it_into_view_first(verb: str, monkeypatch) -> None:
+    """The center of Rillwatch's Save button, a point of it showing at the
+    window's edge, lay on the field above it."""
+    mac = _Sliver()
+
+    def perform(element: _Node, action: str) -> int:
+        assert action == "AXScrollToVisible"
+        element.frame = _ROW
+        return 0
+
+    monkeypatch.setattr(macos_module.AS, "AXUIElementPerformAction", perform)
+
+    (mac.click if verb == "click" else mac.do.click)(element=_EARLIER, app="Sona")
+
+    assert mac.posted == [(_SONA, (250.0, 220.0), _WINDOW)]
 
 
 @pytest.mark.parametrize("verb", ["click", "do.click"])

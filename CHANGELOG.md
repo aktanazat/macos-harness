@@ -440,6 +440,11 @@ follows [Semantic Versioning](https://semver.org/).
   text.
 - `mac_set` and `mac.do.set` with a number on a text field set its text;
   they failed with AXError -25201.
+- A click aimed at an element of an Electron app is no longer refused as
+  covered because the app answered the check with its own copy of the
+  element. An element scrolled all but out of view, as a Save button at
+  the bottom of a long form, is scrolled into view first; it was refused
+  as covered by the field above it.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

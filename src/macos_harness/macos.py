@@ -881,6 +881,10 @@ _SCROLL_WATCH_SECONDS = 0.1
 # How long a window given an app's key window waits to show it, with a
 # focused control, before the records go again: LibreOffice took 0.36s.
 _KEY_WINDOW_SECONDS = 0.4
+# An element frame narrower or shorter than this shows only a sliver of a
+# control scrolled almost out of view (1 point in Chromium), whose center
+# may lie on its neighbour: a click scrolls it into view first.
+_SLIVER_POINTS = 4.0
 # How long a click waits before asking accessibility again what lies at an
 # element's center when the first answer named something else.
 _HIT_AGAIN_SECONDS = 0.1
@@ -7320,6 +7324,23 @@ class MacOS:
             node = self._copy_attribute(node, "AXParent")
         return False
 
+    def _stands_in(self, found: object, aimed: object) -> bool:
+        """Whether a hit test's ``found``, or the element that directly holds
+        it, stands in for ``aimed``: of its role and its very frame.
+        Chromium answers a hit test with element objects of its own, equal to
+        none the tree walk gave: an Electron button came back as another
+        ``AXButton`` of its frame and no title, around the text found.
+        Nothing looser counts: an element that merely holds the aimed frame,
+        or one like a holder of the aimed element, can be a dialog or a
+        backdrop over it."""
+        role = self._copy_attribute(aimed, "AXRole")
+        frame = self._jsonable(self._copy_attribute(aimed, "AXFrame"))
+        return isinstance(frame, dict) and any(
+            node is not None and self._copy_attribute(node, "AXRole") == role
+            and self._jsonable(self._copy_attribute(node, "AXFrame")) == frame
+            for node in (found, self._copy_attribute(found, "AXParent"))
+        )
+
     @staticmethod
     def _post(event: Any, pid: int | None) -> None:
         if pid is None:
@@ -8341,8 +8362,11 @@ class MacOS:
         The frame is read again a display frame later, and again until
         two readings agree, for at most `_STILL_SECONDS` and never past
         ``within`` seconds. An element still moving then is refused, and
-        nothing is clicked. A line `text` read aims at the center of its
-        box, which `_require_uncovered` reads again."""
+        nothing is clicked. One that shows only a sliver, as Chromium
+        reports a control scrolled all but out of view, is scrolled into
+        view first (``AXScrollToVisible``): the center of the sliver lay on
+        the field above Rillwatch's Save button. A line `text` read aims at
+        the center of its box, which `_require_uncovered` reads again."""
         owner = self._element_pid(element)
         if owner not in (None, pid):
             raise MacOSError(
@@ -8356,20 +8380,30 @@ class MacOS:
         if not isinstance(element, int):
             element = self._remember_element(self._element(element))
         bound = min(_STILL_SECONDS, within)
-        settled = self._now() + bound
-        frame = self.get(element, "AXFrame")
-        while True:
-            self._pause(max(0.0, min(_FRAME_SECONDS, settled - self._now())))
-            again = self.get(element, "AXFrame")
-            if again == frame:
-                break
-            if self._now() >= settled:
-                raise MacOSError(
-                    f"The element was still moving after {bound:.2f}s; nothing was clicked",
-                    code=ErrorCode.TIMEOUT,
-                    details={"reason": "still_moving", "frame": again},
-                )
-            frame = again
+
+        def still(settled: float) -> dict[str, float] | None:
+            frame = self.get(element, "AXFrame")
+            while True:
+                self._pause(max(0.0, min(_FRAME_SECONDS, settled - self._now())))
+                again = self.get(element, "AXFrame")
+                if again == frame:
+                    return frame
+                if self._now() >= settled:
+                    raise MacOSError(
+                        f"The element was still moving after {bound:.2f}s; nothing was clicked",
+                        code=ErrorCode.TIMEOUT,
+                        details={"reason": "still_moving", "frame": again},
+                    )
+                frame = again
+
+        frame = still(self._now() + bound)
+        resolved = self._element(element)
+        if (
+            frame and 0 < min(frame["width"], frame["height"]) < _SLIVER_POINTS
+            and self._is_ax_element(resolved) and "AXScrollToVisible" in self._actions(resolved)
+        ):
+            AS.AXUIElementPerformAction(resolved, "AXScrollToVisible")
+            frame = still(self._now() + bound)
         if not frame or frame["width"] <= 0 or frame["height"] <= 0:
             raise MacOSError(
                 f"The element has no area on screen to click: its frame is {frame}",
@@ -8401,7 +8435,7 @@ class MacOS:
         self._hit(pid, point)
         self._pause(_HIT_AGAIN_SECONDS)
         found, hit = self._hit(pid, point)
-        if hit is None or self._within(found, aimed) or self._within(aimed, found):
+        if hit is None or self._within(found, aimed) or self._within(aimed, found) or self._stands_in(found, aimed):
             return
         found_window = self._ax_window_id(self._copy_attribute(found, "AXWindow"))
         if found_window is not None and found_window != window_id:
