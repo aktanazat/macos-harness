@@ -1061,6 +1061,54 @@ def windows(session: Session, mac: MacOS, app: str | int | None, values: dict[st
     return reply
 
 
+# Newest moves to the front `who` tells of.
+_FRONT_MOVES = 10
+
+
+def session_label(agent_id: str) -> str:
+    """An agent id as omp writes it, its name then its session, shortened so
+    that two sessions of one agent still read apart."""
+    name, _, session = agent_id.rpartition(":")
+    return f"{name}, session {session[-8:]}" if name else agent_id
+
+
+def who(session: Session, mac: MacOS, app: None, values: dict[str, object]) -> dict[str, object]:
+    """Which agent session uses which app, which apps agent-display claimed
+    for agents, and the newest apps that came forward and why, from the
+    service's workers, agent-display's claims and the front guard's ledger;
+    a file that is not there says nothing."""
+    from .macos import _AGENT_DISPLAY
+
+    lines = ["Agents with a warm worker on an app (agent, session: app):"]
+    lines += sorted({f"- {session_label(str(each['agent']))}: {each['app']}" for each in client.agents()}) or ["- none"]
+    lines.append("Apps claimed for agents (app, pid, owner processes):")
+    claimed = []
+    with contextlib.suppress(OSError):
+        for row in (_AGENT_DISPLAY / "claims").read_text(encoding="utf-8").splitlines():
+            fields = row.split()
+            if len(fields) != 6 or not fields[0].isdecimal():
+                continue
+            try:
+                name = mac.status(int(fields[0]))["app"]["name"]
+            except MacOSError:
+                continue  # it ended
+            claimed.append(f"- {name}, pid {fields[0]}, {'quitting' if fields[2] == 'quitting' else 'owners ' + fields[2]}")
+    lines += claimed or ["- none"]
+    moves = []
+    with contextlib.suppress(OSError):
+        for row in (_AGENT_DISPLAY / "focus.jsonl").read_text(encoding="utf-8").splitlines()[-_FRONT_MOVES:]:
+            with contextlib.suppress(ValueError, KeyError, TypeError):
+                event = json.loads(row)
+                ago = time.time() - float(event["time"])
+                by = f" by {event['session']}" if event.get("session") else ""
+                # Only the program: a command line can carry a sign-in link or a script's text.
+                command = f" ({Path(str(event['command']).split()[0]).name})" if str(event.get("command") or "").split() else ""
+                moves.append(f"- {ago:.0f}s ago: {event['app']} {event['kind'].replace('_', ' ')}{by}{command}")
+    lines.append("Newest apps that came forward, newest last:")
+    lines += moves or ["- none recorded"]
+    return {"text": "\n".join(lines)}
+
+
 def ask(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
     handoff = mac.handoff(app=app, **values)
     return {"handoff": handoff.to_json(), "prompt": handoff.to_prompt(), "text": handoff.to_prompt()}
@@ -1128,6 +1176,7 @@ READS = {
     "windows": windows,
     "launch": launch,
     "handoff": ask,
+    "who": who,
     "script": script,
     "sdef": lambda session, mac, app, values: listed(mac.sdef(app)),
     "menus": lambda session, mac, app, values: listed({"matches": mac.menu_search(app=app, **values)}),

@@ -200,6 +200,16 @@ def status() -> dict[str, object]:
     }
 
 
+def agents() -> list[dict[str, object]]:
+    """Each agent's warm worker in the service, with its app; none without a service."""
+    connection = connect()
+    if connection is None:
+        return []
+    with connection:
+        answer = connection.ask({"op": "status"})[0]
+    return list(answer.get("workers") or ()) if answer.get("ok") is True else []
+
+
 def capture(request: dict[str, object]) -> tuple[dict[str, object], bytes] | None:
     """A picture the service renders, as its reply and raw BGRA rows, or None
     when there is no service to ask. A refusal raises as a local capture would."""

@@ -602,3 +602,44 @@ def test_a_picture_is_never_written_to_a_path_that_is_not_absolute() -> None:
     mac = SimpleNamespace(see=lambda app, **how: pytest.fail("pictured"))
     with pytest.raises(MacOSError, match="absolute path"):
         worker.read_window(worker.Session(), mac, "Mail", {"path": "shots/shot.png"})
+
+
+def test_who_says_which_session_uses_which_app_and_what_came_forward(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agents asked by hand which session took the front; the guard, the claims and the service each knew a part."""
+    import macos_harness.macos as macos_module
+
+    monkeypatch.setattr(macos_module, "_AGENT_DISPLAY", tmp_path)
+    monkeypatch.setattr(client, "agents", lambda: [
+        {"agent": "Main:019b5d2a-aaaa", "app": "safari", "pid": 9}, {"agent": "Main:019b5d2a-bbbb", "app": "safari", "pid": 8},
+    ])
+    (tmp_path / "claims").write_text("41 1797815560147408 900 1 1 222\n42 1797815560147409 quitting 1 1 -\n")
+    now = time.time()
+    (tmp_path / "focus.jsonl").write_text(
+        json.dumps({"time": now - 99, "kind": "his", "app": "Notes", "pid": 40}) + "\n"
+        + "".join(json.dumps({"time": now - 50 + n, "kind": "kept_behind", "app": "Mail", "pid": 39}) + "\n" for n in range(9))
+        + json.dumps({"time": now - 5, "kind": "gave_back", "app": "Safari", "pid": 41, "session": "omp · tmp",
+                      "command": "/usr/bin/open https://accounts.example.com/magic?token=sk_live_SECRET"})
+        + "\n{torn\n"
+    )
+    names = {41: "Safari"}
+
+    def status(app: int) -> dict[str, object]:
+        if app not in names:
+            raise MacOSError("gone")
+        return {"app": {"name": names[app]}}
+
+    text = worker.who(worker.Session(), SimpleNamespace(status=status), None, {})["text"]
+
+    assert "- Main, session d2a-aaaa: safari" in text and "- Main, session d2a-bbbb: safari" in text
+    assert "- Safari, pid 41, owners 900" in text and "pid 42" not in text
+    assert "Safari gave back by omp · tmp (open)" in text and "SECRET" not in text
+    assert "Mail kept behind" in text and "Notes" not in text  # the newest ten moves only
+
+
+def test_who_with_nothing_written_yet_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import macos_harness.macos as macos_module
+
+    monkeypatch.setattr(macos_module, "_AGENT_DISPLAY", tmp_path / "missing")
+    monkeypatch.setattr(client, "agents", list)
+    text = worker.who(worker.Session(), SimpleNamespace(status=lambda app: {}), None, {})["text"]
+    assert text.count("- none") == 3

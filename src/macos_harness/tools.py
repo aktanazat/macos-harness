@@ -326,6 +326,7 @@ TOOLS: tuple[Tool, ...] = (
         "output": {"type": "string", "minLength": 1, "description": "Where its result goes; else stdout."},
         "output_type": {"type": "string"}, "timeout": _TIMEOUT,
     }, ("name",), approval="exec", app="none"),
+    Tool("who", "Who uses which app", "Say which agent session uses which app, and which apps came forward lately and why.", {}, app="none"),
     Tool("handoff", "Ask for sign-in", "Return a human-only auth/recovery handoff for a Mac app.", {
         "reason": {"enum": ["authentication_required", "account_recovery_required"]},
     }, ("reason",)),
@@ -361,6 +362,7 @@ SHOWN = {
     "sdef": "",
     "data": "[--query TEXT] [--path ABS]",
     "shortcut": "[--input PATH]...",
+    "who": "",
     "handoff": "",
 }
 BY_VERB = {tool.verb: tool for tool in TOOLS}
