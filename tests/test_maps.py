@@ -264,6 +264,7 @@ def test_screens_visited_in_one_call_each_read_whole_with_what_all_show_printed_
     for shared in ('button "Delete all"', 'checkBox "Pinned 2 '):
         assert len([line for line in text.split("\n") if shared in line]) == 1
     assert text.index("Delete all") < text.index("Tasks in")
+    assert text.count('House window "App" (window_id 1)') == 4
     assert "Changes since" not in text and '"after": "see"' not in text
 
 
@@ -273,6 +274,7 @@ def test_one_screen_gone_to_is_read_whole_after_a_look_at_another(long_house: _H
     text = worker.go(worker.Session(), mac, 7, {"screen": "Tasks"})["text"]
 
     assert 'checkBox "Pinned 0 ' in text and 'checkBox "Tasks option 0"' in text and "Changes since" not in text
+    assert "Every screen below" not in text  # one screen shares nothing with another
 
 
 @pytest.mark.parametrize("batch", [False, True])

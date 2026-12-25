@@ -929,12 +929,20 @@ def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) 
 
 
 def once_each(shown: list[tuple[str, list[str]]]) -> list[str]:
-    """Each screen's text, with the lines that two or more screens and every
-    one of them show alike printed once, first."""
-    read = [lines for _, lines in shown if lines]
-    alike = set.intersection(*map(set, read)) if len(read) > 1 else set()
-    texts = [f"Every screen below shows these lines too:\n{chr(10).join(line for line in read[0] if line in alike)}"] if alike else []
-    return texts + ["\n".join([first, *(line for line in lines if line not in alike)]) for first, lines in shown]
+    """Each screen's text, with the lines that two or more screens of one
+    window and every one of them show alike printed once, first."""
+    windows: dict[str, list[list[str]]] = {}
+    for _, lines in shown:
+        if lines:
+            windows.setdefault(lines[0], []).append(lines)
+    texts, alike = [], {}
+    for header, read in windows.items():
+        if len(read) > 1 and (common := set.intersection(*map(set, read[1:]), set(read[0][1:]))):
+            alike[header] = common
+            texts.append("\n".join([f"Every screen below in {header} shows these lines too:", *(line for line in read[0] if line in common)]))
+    return texts + [
+        "\n".join([first, *(line for line in lines if line not in alike.get(lines[0], ()))]) for first, lines in shown
+    ]
 
 
 def visit(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
