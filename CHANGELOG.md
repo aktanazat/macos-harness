@@ -445,6 +445,13 @@ follows [Semantic Versioning](https://semver.org/).
   element. An element scrolled all but out of view, as a Save button at
   the bottom of a long form, is scrolled into view first; it was refused
   as covered by the field above it.
+- `mac.state` ids of a web page's form fields hold while an agent types
+  into the form: a labeled control that is the only one of its role and
+  label in the window, held by no list or row of data, keeps its id
+  through what the agent itself typed into or set in the form's labeled
+  fields since its last look, while the rest around it reads the same.
+  A changed heading, text or field value the agent did not type still
+  refuses it, as another record behind the same layout would be.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

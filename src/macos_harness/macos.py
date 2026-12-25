@@ -54,7 +54,16 @@ from .receipts import (
     validate_repeat,
     validate_scope,
 )
-from .state import AppState, Memory, Read, Reads, build_lines, project
+from .state import (
+    TEXT_INPUT_ROLES,
+    AppState,
+    Memory,
+    Read,
+    Reads,
+    build_lines,
+    field_key,
+    project,
+)
 from .state import diff as state_diff
 from .text import (
     Match,
@@ -858,10 +867,6 @@ _KEY_ONLY_CHARACTERS = frozenset("\n\r\t")
 # The most UTF-16 units one packed key event carries: 20 landed exactly
 # in every app measured, and larger payloads were not measured.
 _TYPE_CHUNK_UNITS = 20
-# Roles of a control that takes a key event's text whole, as the text
-# system inserts it. Other keyboard focus may take one key per event:
-# Calculator's keypad kept only the "1" of a packed "12+34=" (36 of 36).
-_TEXT_INPUT_ROLES = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
 # macOS has no gesture past a triple click.
 _MAX_CLICKS = 3
 # Raw input to an app another call is sending input to waits until that
@@ -3126,7 +3131,7 @@ class MacOS:
                 unread=snapshot.unread, cut=snapshot.node_cut,
             )
             previous = held.look
-            seen, known = memory.seen(window_key), held.marks
+            seen, known, typed = memory.seen(window_key), held.marks, frozenset(held.typed)
         header = f"{info['name']} window {json.dumps(title, ensure_ascii=False)}" + (
             f" (window_id {number})" if number is not None else ""
         )
@@ -3196,7 +3201,7 @@ class MacOS:
             "\n".join([header, *body, *notes]), matches, complete=complete, lines=read,
             seen=seen, shows=shows, on_show=remember, owner=owner,
             latest=self._state_reads.latest((pid, window_key), Read(read, marks, complete)), window_id=number,
-            marks=marks, known=known, nodes=snapshot.nodes,
+            marks=marks, known=known, nodes=snapshot.nodes, typed=typed,
         )
 
     def _match(self, node: Mapping[str, JSONValue], pid: int, window_id: int | None) -> _OwnedMatch:
@@ -3230,6 +3235,26 @@ class MacOS:
                 details={"pid": pid},
             )
         return windows[0]
+
+    def _note_typed(self, pid: int, window_id: int | None, element: object | None) -> None:
+        """Note that this agent typed into or set ``element`` of window
+        ``window_id``: a kept id lets that text field's value change until
+        the agent's next look there (`state`). A field a label names no
+        state could tell apart, so nothing is noted for one without."""
+        if window_id is None or element is None or not self._is_ax_element(element):
+            return
+        role = self._copy_attribute(element, "AXRole")
+        if role not in TEXT_INPUT_ROLES:
+            return
+        label = next(
+            (value for value in (self._copy_attribute(element, name) for name in ("AXTitle", "AXDescription"))
+             if isinstance(value, str) and value.strip()),
+            None,
+        )
+        if label is None:
+            return
+        with Memory.locked(*self._memory_place(pid)) as memory:
+            memory.typed_into(str(window_id), field_key(str(role), label))
 
     def _memory_place(self, pid: int) -> tuple[Path, str | None, int, float]:
         """Where `Memory.locked` keeps this agent's (``agent_id``) ids and
@@ -5250,6 +5275,8 @@ class MacOS:
                     element_index=element_index,
                     attribute=attribute,
                 )
+        if attribute in ("AXValue", "AXSelectedText"):
+            self._note_typed(pid, window_id, element)
         return {
             "attribute": attribute, **self._read_back(element_index, attribute),
             "pid": pid, "window_id": window_id, "frontmost": self._frontmost_app(),
@@ -7204,14 +7231,14 @@ class MacOS:
 
     def _focus_takes_single_keys(self, pid: int) -> bool:
         """Whether accessibility names ``pid``'s keyboard focus as a control
-        outside `_TEXT_INPUT_ROLES`. A focus it cannot name is not one:
+        outside `TEXT_INPUT_ROLES`. A focus it cannot name is not one:
         Chrome names none until its tree is built, and took packed text
         exactly."""
         focused = self._copy_attribute(
             self._application_element(pid, enhance=False), "AXFocusedUIElement"
         )
         role = None if focused is None else self._copy_attribute(focused, "AXRole")
-        return role is not None and role not in _TEXT_INPUT_ROLES
+        return role is not None and role not in TEXT_INPUT_ROLES
 
     def _focus_window(self, pid: int, window_id: int, current: int | None, *, records: bool) -> None:
         """Make ``window_id`` the window ``pid``'s keys go to. With
@@ -8880,6 +8907,7 @@ class MacOS:
                     # A frontmost app took focus already, so the guard that
                     # stops when the target steals it has nothing to catch.
                     self._guard_focus(focus_before, pid, "typing")
+            self._note_typed(pid, target, self._focused_control(pid))
         activity.action(self._overlay.agent_id, "type", app_pid=pid, window_id=target)
         return self._keyboard_result(
             app, pid, target, named_window=window_id is not None, in_front=in_front
@@ -9028,6 +9056,7 @@ class MacOS:
                     self._post(event, pid)
             time.sleep(0.01)
             self._guard_focus(focus_before, pid, f"key {key!r}")
+            self._note_typed(pid, target, self._focused_control(pid))
         activity.action(self._overlay.agent_id, "key", app_pid=pid, window_id=target, key=key)
         return self._keyboard_result(
             app, pid, target, named_window=window_id is not None, in_front=in_front

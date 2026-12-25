@@ -20,7 +20,13 @@ carries a mark of what it belongs to (`Line.mark`), kept with what the agent
 saw: a table row's is everything in the row. An id whose line or mark differs
 now is refused until the agent reads again. Only a control that names alone
 lead to, one of its role and label in the window, keeps its id through a new
-value, selection or enabled flag.
+value, selection or enabled flag. One of its role and label that lies in
+unnamed groups, held by no list or row of data, keeps its id while what is
+around it reads the same but for the values of text fields this agent typed
+into or set since its last look (`field_key`): a web page in Electron nests
+every field in some, and typing into one changed what was around all the
+others, while a heading, a text or a value someone else changed still
+refuses.
 """
 
 from __future__ import annotations
@@ -57,12 +63,23 @@ _FOLDED_ROLES = frozenset({
 _FRAMES = frozenset({"AXWindow", "AXSheet", "AXToolbar", "AXSplitGroup", "AXScrollArea", "AXTabGroup", "AXWebArea"})
 # Holders of data, each telling its controls from the next one's by what is in it.
 DATA_ROLES = frozenset({"AXRow", "AXOutlineRow", "AXCell"})
+# Holders of items like these, a web page's list items being groups.
+_COLLECTIONS = frozenset({"AXList", "AXOutline", "AXTable", "AXGrid", "AXBrowser"})
+# Roles of a control whose value is what was typed into it, and which takes
+# a key event's text whole, as the text system inserts it. Other keyboard
+# focus may take one key per event: Calculator's keypad kept only the "1"
+# of a packed "12+34=" (36 of 36).
+TEXT_INPUT_ROLES = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
 # What only holds or captions a control that reads the same: a "Save" button's text.
 _AROUND_CONTROLS = _FOLDED_ROLES | _FRAMES | DATA_ROLES | {"AXImage", "AXHeading"}
 # What moves by itself, or by scrolling, and tells no holder from another.
 _RESTLESS = frozenset({"AXScrollBar", "AXValueIndicator", "AXProgressIndicator", "AXBusyIndicator"})
-# The mark of a control that names alone lead to.
+# The mark of a control that names alone lead to; what follows it, for one
+# that lies in unnamed groups, digests what is around it but the values of
+# the text fields there an agent can name, then lists those by field.
 _NAMED_ALONE = "!"
+# Between that digest and the list of values by field.
+_VALUES = "|"
 # What a mark starts with when no holder on the way to its control has its
 # like beside it, and none is a row of data: nothing there can trade places.
 _ONLY_PLACE = "~"
@@ -97,11 +114,13 @@ class AppState:
     which may have found an id's line changed since this one. ``window_id``
     is the window's id, None where Accessibility gives it none. ``marks``
     are the lines' marks (`Line.mark`), and ``known`` the mark each id had
-    when this agent last saw it. ``nodes`` is the walk it was made from."""
+    when this agent last saw it. ``nodes`` is the walk it was made from, and
+    ``typed`` the text fields this agent typed into or set since its last
+    look (`field_key`)."""
 
     __slots__ = (
         "_known", "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_text",
-        "complete", "marks", "nodes", "window_id",
+        "_typed", "complete", "marks", "nodes", "window_id",
     )
 
     def __init__(
@@ -120,8 +139,10 @@ class AppState:
         marks: Mapping[int, str],
         known: Mapping[int, str],
         nodes: Sequence[Node] = (),
+        typed: Container[str] = frozenset(),
     ) -> None:
         self.marks = marks
+        self._typed = typed
         self.nodes = nodes
         self._known = known
         self._text = text
@@ -219,7 +240,7 @@ class AppState:
         around it changed. Whether it is still the same element is for the
         caller, who held on to it, to say."""
         marks = self.marks.get(element_id, ""), earlier.marks.get(element_id, "")
-        if all(mark.startswith(_ONLY_PLACE) for mark in marks) and (
+        if all(mark.removeprefix(_NAMED_ALONE).startswith(_ONLY_PLACE) for mark in marks) and (
             self._lines[element_id].strip() == earlier.lines[element_id].strip()
         ):
             return self._matches[element_id]
@@ -229,15 +250,44 @@ class AppState:
         """Whether ``element_id`` names one control in this read, as line
         ``here``, and in the one that gave it ``there`` and ``marks``."""
         mark = self.marks.get(element_id)
-        if not mark or mark != marks.get(element_id):
+        if not mark or not self._alike(mark, marks.get(element_id, "")):
             return False
-        if here == there or mark != _NAMED_ALONE:
+        if here == there or not mark.startswith(_NAMED_ALONE):
             return here == there
         named, still = _NAMED.match(here), _NAMED.match(there)
         return named is not None and still is not None and named[1] == still[1]
 
+    def _alike(self, mark: str, other: str) -> bool:
+        """Whether two marks vouch for one control: equal, or the marks of
+        one lying in unnamed groups whose surroundings read the same but for
+        values of text fields this agent typed into or set since its last
+        look."""
+        if mark == other:
+            return True
+        if not (mark.startswith(_NAMED_ALONE) and other.startswith(_NAMED_ALONE)):
+            return False
+        around, _, values = mark.partition(_VALUES)
+        was, _, were = other.partition(_VALUES)
+        if around != was:
+            return False
+        now, then = dict(_fields(values)), dict(_fields(were))
+        return all(now.get(key) == then.get(key) or key in self._typed for key in now.keys() | then.keys())
+
     def __contains__(self, element_id: object) -> bool:
         return element_id in self._matches
+
+
+def field_key(role: str, label: str) -> str:
+    """What names a text field of ``role`` and ``label``, the one of them in
+    its window, in a mark's list of values and in what an agent typed."""
+    return hashlib.blake2b(f"{role}\x1f{label}".encode("utf-8", "replace"), digest_size=6).hexdigest()
+
+
+def _fields(values: str) -> Iterator[tuple[str, str]]:
+    """The (field, value digest) pairs a mark lists after `_VALUES`."""
+    for pair in filter(None, values.split(";")):
+        key, _, value = pair.partition("=")
+        yield key, value
 
 
 # A line's role and label, after its id: `_line_text`'s second and third
@@ -287,6 +337,8 @@ class _Parent(NamedTuple):
     # Each holder on the way here, outermost first: its node, and what
     # `build_lines` counts its like beside it by.
     holders: tuple[tuple[int, tuple[str, str]], ...]
+    # Whether a list, table or grid holds it (`_COLLECTIONS`).
+    listed: bool = False
 
 
 class _Control(NamedTuple):
@@ -296,7 +348,12 @@ class _Control(NamedTuple):
     slot: str
     depth: int
     outside: bool
+    # Whether names alone lead here: no unnamed holder on the way.
     steady: bool
+    # Whether its name can tell it from every other control once no other
+    # bears it: named, and held by no list or row of data, whose items its
+    # name does not tell apart.
+    lone: bool
     holds: bool
     # The holder it goes by, and the way there.
     by: _Parent
@@ -419,6 +476,7 @@ def build_lines(
         key = f"{parent.key}/{part}#{ordinal}"
         # An open menu is on screen even where it runs past its window.
         in_menu = parent.in_menu or node.get("role") == "AXMenu"
+        listed = parent.listed or node.get("role") in _COLLECTIONS
         outside = not in_menu and (parent.outside or _outside(node.get("frame"), window_frame))
         label = _label(node)
         named = any(isinstance(node.get(name), str) and node[name].strip() for name in ("title", "description"))
@@ -444,16 +502,17 @@ def build_lines(
         if folded:
             stack.append(parent._replace(
                 key=key, outside=outside, in_menu=in_menu, steady=leads, block=block, settled=settled, frames=frames,
-                holders=holders,
+                holders=holders, listed=listed,
             ))
             continue
         slot = hashlib.blake2b(f"{parent.key}/{kind}@{position}".encode(), digest_size=8).hexdigest()
         controls.append(_Control(
-            node, key, part, slot, parent.depth, outside, parent.steady and named, holds,
+            node, key, part, slot, parent.depth, outside, parent.steady and named,
+            named and not (parent.listed or parent.settled or holds), holds,
             parent._replace(block=block) if holds else parent,
         ))
         stack.append(_Parent(key, parent.depth + 1, outside, node.get("role") in _LEAF_ROLES, label, in_menu,
-                             leads, block, settled, frames, holders))
+                             leads, block, settled, frames, holders, listed))
     was = {element_id: part for element_id, part in last.values()}
     claimed: list[int | None] = []
     for control in controls:
@@ -464,7 +523,10 @@ def build_lines(
     taken = {element_id for element_id in claimed if element_id is not None}
     parts = {control.part for control in controls}
     bearers = Counter((control.node.get("role"), _label(control.node)) for control in controls)
-    contents = _Contents(nodes, unread, cut)
+    fields = {
+        pair for pair, count in bearers.items() if count == 1 and pair[0] in TEXT_INPUT_ROLES and pair[1].strip()
+    }
+    contents = _Contents(nodes, unread, cut, fields)
     lines: list[Line] = []
     offscreen: list[bool] = []
     slots: Slots = {}
@@ -482,11 +544,14 @@ def build_lines(
         node = control.node
         text = _line_text(node, element_id)
         full_value = node.get("value") if isinstance(node.get("value"), str) else ""
-        alone = control.steady and bearers[node.get("role"), _label(node)] == 1
-        mark = (
-            contents.digest(*_region(control, siblings)) if not alone else
-            _NAMED_ALONE if contents.lists(control.by.block) else ""
-        )
+        only = bearers[node.get("role"), _label(node)] == 1
+        if control.steady and only:
+            mark = _NAMED_ALONE if contents.lists(control.by.block) else ""
+        elif control.lone and only:
+            around = contents.digest(*_region(control, siblings), typed=False)
+            mark = _NAMED_ALONE + around if around else ""
+        else:
+            mark = contents.digest(*_region(control, siblings))
         lines.append(Line(element_id, control.depth, text, f"{text} {full_value}".lower(), node, mark))
         offscreen.append(control.outside)
     return lines, offscreen, next_id, slots
@@ -504,32 +569,40 @@ def _region(control: _Control, siblings: Mapping[tuple[str, str], int]) -> tuple
 
 
 class _Contents:
-    """Digests of what holders in one walk contain, each worked out once."""
+    """Digests of what holders in one walk contain, each worked out once.
+    ``fields`` are the (role, label) of the text fields an agent can name,
+    the one of each in the window."""
 
-    def __init__(self, nodes: Sequence[Node], unread: Container[int], cut: bool) -> None:
+    def __init__(
+        self, nodes: Sequence[Node], unread: Container[int], cut: bool, fields: Container[tuple[str, str]] = (),
+    ) -> None:
         self._nodes = nodes
         self._unread = unread
         self._cut = cut
-        self._digests: dict[tuple[int, tuple[int, ...] | None], str] = {}
+        self._fields = fields
+        self._digests: dict[tuple[int, tuple[int, ...] | None, bool], str] = {}
 
     def lists(self, holder: int) -> bool:
         """Whether the walk saw every child of ``holder``."""
         return holder not in self._unread and not (self._cut and self._after(holder) == len(self._nodes))
 
-    def digest(self, holder: int, frames: tuple[int, ...] | None) -> str:
+    def digest(self, holder: int, frames: tuple[int, ...] | None, *, typed: bool = True) -> str:
         """All that ``holder`` contains, or "" when the walk may have missed
         some. Of a window's other scroll areas, toolbars and web pages, those
         not among ``frames``, only that they are there: a page that changes
         does not move the toolbar's buttons. All of it counts where
-        ``frames`` is None (`_region`)."""
-        found = self._digests.get((holder, frames))
+        ``frames`` is None (`_region`). Without ``typed``, the values of the
+        text fields an agent can name are left out of the digest and listed
+        after it by field (`_VALUES`, `field_key`)."""
+        found = self._digests.get((holder, frames, typed))
         if found is None:
-            found = self._digests[holder, frames] = self._digest(holder, frames)
+            found = self._digests[holder, frames, typed] = self._digest(holder, frames, typed)
         return found
 
-    def _digest(self, holder: int, frames: tuple[int, ...] | None) -> str:
+    def _digest(self, holder: int, frames: tuple[int, ...] | None, typed: bool) -> str:
         top = int(self._nodes[holder]["depth"])
         total = hashlib.blake2b(digest_size=8)
+        values: list[str] = []
         at, end = holder, self._after(holder)
         if self._cut and end == len(self._nodes):
             return ""
@@ -545,10 +618,16 @@ class _Contents:
             # A window's title follows its content, as a document's or a tab's.
             # A bare layout group says nothing, and some come and go by themselves.
             bare = role in _FOLDED_ROLES and role not in DATA_ROLES and not _label(node) and not node.get("value")
+            if not typed and (role, _label(node)) in self._fields:
+                value = node.get("value")
+                digest = hashlib.blake2b(str(value if value is not None else "").encode("utf-8", "replace"), digest_size=6)
+                values.append(f"{field_key(str(role), _label(node))}={digest.hexdigest()}")
+                node = {name: value for name, value in node.items() if name != "value"}
             if not bare and role not in _RESTLESS and role != "AXWindow":
                 total.update(f"{depth} {_line_text(node, 0)}\n".encode("utf-8", "replace"))
             at += 1
-        return ("" if frames is None else _ONLY_PLACE) + total.hexdigest()
+        found = ("" if frames is None else _ONLY_PLACE) + total.hexdigest()
+        return found if typed else found + _VALUES + ";".join(sorted(values))
 
     def _after(self, holder: int) -> int:
         """Where the walk leaves ``holder``."""
@@ -654,7 +733,9 @@ class _Window:
     """One window's part of an agent's memory: its controls' ids by key,
     its last whole look and that look's slots, the lines of it seen outside
     that look (``glances``), the mark each id had when the agent last saw
-    it (``marks``), and what `MacOS.text` last showed of it (``texts``)."""
+    it (``marks``), what `MacOS.text` last showed of it (``texts``), and the
+    text fields the agent typed into or set since that look (``typed``,
+    `field_key`)."""
 
     key: str
     ids: dict[str, int]
@@ -663,6 +744,7 @@ class _Window:
     glances: dict[int, str]
     marks: dict[int, str]
     texts: dict[str, JSONValue]
+    typed: list[str]
 
     @classmethod
     def read(cls, key: str, saved: Mapping[str, JSONValue]) -> _Window:
@@ -675,13 +757,14 @@ class _Window:
             {int(i): str(line) for i, line in dict(saved.get("glances") or {}).items()},
             {int(i): str(mark) for i, mark in dict(saved.get("marks") or {}).items()},
             dict(saved.get("texts") or {}),
+            [str(key) for key in saved.get("typed") or ()],
         )
 
     def text(self) -> str:
         # json.dump writes token by token: twice as slow on a big window.
         return json.dumps({
             "window": self.key, "ids": self.ids, "look": self.look, "slots": self.slots,
-            "glances": self.glances, "marks": self.marks, "texts": self.texts,
+            "glances": self.glances, "marks": self.marks, "texts": self.texts, "typed": self.typed,
         })
 
 
@@ -753,6 +836,14 @@ class Memory:
         held.look = look
         held.slots = slots
         held.glances = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
+        held.typed = []
+
+    def typed_into(self, window: str, field: str) -> None:
+        """Note that this agent typed into or set ``field`` (`field_key`) of
+        ``window``, until its next whole look there."""
+        held = self.window(window)
+        if field not in held.typed:
+            held.typed = [*held.typed, field]
 
     def glance(self, window: str, lines: Mapping[int, str], marks: Mapping[int, str]) -> None:
         """Make ``lines`` (id to line), with their ``marks``, what this agent

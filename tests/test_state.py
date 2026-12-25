@@ -16,7 +16,16 @@ import pytest
 
 from macos_harness.errors import ErrorCode
 from macos_harness.macos import MacOS, MacOSError, _TreeSnapshot
-from macos_harness.state import AppState, Line, Memory, Read, Reads, build_lines, diff
+from macos_harness.state import (
+    AppState,
+    Line,
+    Memory,
+    Read,
+    Reads,
+    build_lines,
+    diff,
+    field_key,
+)
 
 _WINDOW = {"x": 0.0, "y": 0.0, "width": 230.0, "height": 400.0}
 
@@ -550,13 +559,17 @@ class _Agent:
         self.known = {line.id: line.mark for line in read}
         return {line.text.partition(" ")[2]: line.id for line in reversed(read)}
 
-    def state(self, nodes: list[dict[str, object]], *, limit: int | None = None) -> AppState:
+    def state(
+        self, nodes: list[dict[str, object]], *, limit: int | None = None, typed: tuple[str, ...] = (),
+    ) -> AppState:
+        """The window read now, ``typed`` naming the text fields this agent
+        typed into since its last look."""
         read = self._read(nodes, limit)
         lines, marks = {line.id: line.text for line in read}, {line.id: line.mark for line in read}
         return AppState(
             "", {line.id: line.node for line in read}, complete=True, lines=lines, seen=self.lines, shows=(),
             on_show=None, owner=lambda _id: None, latest=lambda: Read(lines, marks, True), marks=marks,
-            known=self.known,
+            known=self.known, typed=frozenset(field_key("AXTextField", label) for label in typed),
         )
 
     def _read(self, nodes: list[dict[str, object]], limit: int | None) -> list[Line]:
@@ -678,3 +691,136 @@ def test_a_panes_button_is_refused_once_the_neighbouring_pane_took_its_place(
     close = agent.see(_editor("draft", "contract", wrapped=wrapped, name=name))['button "Close"']
     with pytest.raises(MacOSError, match="since your last look"):
         agent.state(_editor(*now, wrapped=wrapped, name=name))[close]
+
+
+def _page(room: str, attendees: str) -> list[dict[str, object]]:
+    """An Electron page: an event editor nested in unnamed groups, beside a
+    column it has its like in."""
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "Daymark Calendar"},
+        {"depth": 1, "role": "AXWebArea", "title": "Daymark Calendar"},
+        {"depth": 2, "role": "AXGroup"},
+        {"depth": 3, "role": "AXHeading", "title": "Events"},
+        {"depth": 2, "role": "AXGroup"},
+        {"depth": 3, "role": "AXGroup", "title": "Calendar event editor"},
+        {"depth": 4, "role": "AXGroup"},
+        {"depth": 5, "role": "AXTextField", "title": "Room", "value": room},
+        {"depth": 4, "role": "AXGroup"},
+        {"depth": 5, "role": "AXTextField", "title": "Attendees", "value": attendees},
+    ]
+
+
+@pytest.mark.parametrize(("now", "typed"), [
+    pytest.param(("Juniper", "Ann"), ("Attendees",), id="typed into the field beside it"),
+    pytest.param(("Sable", "Pax"), ("Room",), id="typed into it"),
+])
+def test_a_field_of_a_pages_form_keeps_its_id_through_typing_in_the_form(now, typed) -> None:
+    """Every field after the first an agent filled was refused as one whose
+    surroundings had changed."""
+    agent = _Agent()
+    room = agent.see(_page("Juniper", "Pax"))['textField "Room" = "Juniper"']
+    assert agent.state(_page(*now), typed=typed)[room]["title"] == "Room"
+
+
+def _user_form(name: str, email: str) -> list[dict[str, object]]:
+    """A web app's Edit user form, the record only in its fields' values."""
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "Admin"}, {"depth": 1, "role": "AXWebArea", "title": "Admin"},
+        {"depth": 2, "role": "AXGroup"}, {"depth": 3, "role": "AXHeading", "title": "Edit user"},
+        {"depth": 3, "role": "AXTextField", "title": "Name", "value": name},
+        {"depth": 3, "role": "AXTextField", "title": "Email", "value": email},
+        {"depth": 3, "role": "AXGroup"}, {"depth": 4, "role": "AXButton", "title": "Delete user"},
+    ]
+
+
+def _draft(to: str) -> list[dict[str, object]]:
+    """A mail draft: who it goes to is a text field's value."""
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "New Message"},
+        {"depth": 1, "role": "AXWebArea", "title": "New Message"},
+        {"depth": 2, "role": "AXGroup"}, {"depth": 3, "role": "AXTextField", "title": "To", "value": to},
+        {"depth": 3, "role": "AXTextField", "title": "Subject", "value": "Q3 numbers"},
+        {"depth": 3, "role": "AXGroup"}, {"depth": 4, "role": "AXButton", "title": "Send"},
+    ]
+
+
+@pytest.mark.parametrize(("seen", "now", "typed", "words", "kept"), [
+    pytest.param(_user_form("Guest 42", "g42@example.com"), _user_form("Owner", "owner@example.com"), (),
+                 'button "Delete user"', False, id="the form moved to another user"),
+    pytest.param(_user_form("Guest 42", "g42@example.com"), _user_form("Owner", "g42@example.com"), ("Email",),
+                 'button "Delete user"', False, id="a field it did not type into changed"),
+    pytest.param(_user_form("Guest 42", "g42@example.com"), _user_form("Guest 43", "g42@example.com"), ("Name",),
+                 'button "Delete user"', True, id="the agent typed into the field that changed"),
+    pytest.param(_draft("ann@example.com"), _draft("bob@example.com"), (), 'button "Send"', False,
+                 id="someone else changed the To field"),
+    pytest.param(_draft("ann@example.com"), _draft("bob@example.com"), ("To",), 'button "Send"', True,
+                 id="the agent typed the To field"),
+])
+def test_a_kept_id_lets_only_the_values_this_agent_typed_change_around_it(
+    seen: list[dict[str, object]], now: list[dict[str, object]], typed: tuple[str, ...], words: str, kept: bool,
+) -> None:
+    """With every text field's value left out, a kept id pressed Delete user
+    once the form had moved to another user, and Send once someone else had
+    changed To."""
+    agent = _Agent()
+    element = agent.see(seen)[words]
+    current = agent.state(now, typed=typed)
+    if kept:
+        assert current[element]["title"] == words.split('"')[1]
+    else:
+        with pytest.raises(MacOSError, match="since your last look"):
+            current[element]
+
+
+def _record(heading: str, text: str) -> list[dict[str, object]]:
+    """A web app's record view: unnamed groups, one Delete user button."""
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "Admin"}, {"depth": 1, "role": "AXWebArea", "title": "Admin"},
+        {"depth": 2, "role": "AXGroup"}, {"depth": 3, "role": "AXHeading", "title": heading},
+        {"depth": 3, "role": "AXStaticText", "value": text}, {"depth": 3, "role": "AXGroup"},
+        {"depth": 4, "role": "AXButton", "title": "Delete user"},
+    ]
+
+
+def _question(text: str) -> list[dict[str, object]]:
+    """A web page's confirm dialog, an unnamed group, with one OK button."""
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "Mail"}, {"depth": 1, "role": "AXWebArea", "title": "Mail"},
+        {"depth": 2, "role": "AXGroup"}, {"depth": 3, "role": "AXStaticText", "value": text},
+        {"depth": 3, "role": "AXButton", "title": "OK"},
+    ]
+
+
+@pytest.mark.parametrize(("seen", "now", "words"), [
+    pytest.param(_record("Guest 42", "guest42@example.com"), _record("Owner", "owner@example.com"),
+                 'button "Delete user"', id="another record behind the same layout"),
+    pytest.param(_question("Mark message as read?"), _question("Delete all 3,112 messages?"), 'button "OK"',
+                 id="another question in the same dialog"),
+])
+def test_the_one_button_of_its_label_is_refused_once_the_text_around_it_changed(
+    seen: list[dict[str, object]], now: list[dict[str, object]], words: str
+) -> None:
+    """A kept id pressed Delete user on another record, and OK under another question."""
+    agent = _Agent()
+    element = agent.see(seen)[words]
+    with pytest.raises(MacOSError, match="since your last look"):
+        agent.state(now)[element]
+
+
+def _items(*names: str) -> list[dict[str, object]]:
+    """A page's list whose items are groups, each with its own Delete button."""
+    nodes: list[dict[str, object]] = [
+        {"depth": 0, "role": "AXWindow", "title": "Tasks"}, {"depth": 1, "role": "AXWebArea", "title": "Tasks"},
+        {"depth": 2, "role": "AXList"},
+    ]
+    for name in names:
+        nodes += [{"depth": 3, "role": "AXGroup"}, {"depth": 4, "role": "AXStaticText", "value": name},
+                  {"depth": 4, "role": "AXButton", "title": "Delete"}]
+    return nodes
+
+
+def test_the_one_button_of_its_label_in_a_list_is_refused_once_another_item_took_its_place() -> None:
+    agent = _Agent()
+    delete = agent.see(_items("Pay rent"))['button "Delete"']
+    with pytest.raises(MacOSError, match="since your last look"):
+        agent.state(_items("Delete account"))[delete]
