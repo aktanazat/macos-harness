@@ -17,6 +17,11 @@ follows [Semantic Versioning](https://semver.org/).
   each look the app lists, such as light and dark, and shows only what changed
   since the last build.
 - `mac.launch` and `mac.relaunch` take `arguments=`.
+- `agent-screen guard` gives the front back to you when any agent on the Mac
+  takes it, in the same window, about 20 ms later, and says which session and
+  command did it. What you choose yourself always stays. `agent-screen show`
+  brings a window an agent has for you forward only when you just answered that
+  agent; else it waits in the menu.
 - One shared service for every agent on the Mac: `macos-harness serve`, which
   `agent-screen serve` runs under launchd on the permissions it already holds.
   It keeps a warm process per agent and app, takes every screenshot, so a

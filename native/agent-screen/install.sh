@@ -25,7 +25,7 @@ codesign --verify --strict "$BIN"
 DEST="$HOME/.local/bin"
 mkdir -p "$DEST" "$HOME/Library/Logs/agent-screen" "$HOME/Library/LaunchAgents"
 install -m 0755 "$BIN" "$DEST/agent-screen"
-for job in dev.aktan.agent-screen dev.aktan.mac-service; do
+for job in dev.aktan.agent-screen dev.aktan.mac-service dev.aktan.front-guard; do
   sed "s|__HOME__|$HOME|g" "$job.plist" > "$HOME/Library/LaunchAgents/$job.plist"
 done
 echo "Installed $DEST/agent-screen and its launch agents in ~/Library/LaunchAgents"

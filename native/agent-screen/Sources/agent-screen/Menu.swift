@@ -13,6 +13,7 @@ enum Menu {
   private static let menu = NSMenu()
   private static var needs: [ServerWindow] = []
   private static var prompts: [Popup] = []
+  private static var asked: [FocusEvent] = []
   static let peek = PeekWindow()
 
   static func install() {
@@ -34,7 +35,8 @@ enum Menu {
     }
     needs = found
     prompts = Popups.flagged
-    let symbol = found.isEmpty && prompts.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
+    asked = FrontGuard.waiting()
+    let symbol = found.isEmpty && prompts.isEmpty && asked.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
     item?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Agents' screen")
       ?? NSImage(systemSymbolName: "display.2", accessibilityDescription: "Agents' screen")
     menu.removeAllItems()
@@ -48,7 +50,7 @@ enum Menu {
       menu.addItem(entry(grabbed == 1 ? "Send Back the Grabbed Window" : "Send Back \(grabbed) Grabbed Windows",
                          #selector(MenuTarget.sendBack)))
     }
-    if !found.isEmpty {
+    if !found.isEmpty || !asked.isEmpty {
       menu.addItem(.separator())
       let header = NSMenuItem(title: "Waiting on You", action: nil, keyEquivalent: "")
       header.isEnabled = false
@@ -56,6 +58,11 @@ enum Menu {
       for (i, w) in found.enumerated() {
         let title = w.title.count > 60 ? String(w.title.prefix(59)) + "…" : w.title
         let m = entry(title, #selector(MenuTarget.grabWaiting(_:)))
+        m.tag = i
+        menu.addItem(m)
+      }
+      for (i, e) in asked.enumerated() {
+        let m = entry("\(e.app): \((e.command ?? "").prefix(50))", #selector(MenuTarget.openAsked(_:)))
         m.tag = i
         menu.addItem(m)
       }
@@ -71,7 +78,24 @@ enum Menu {
         menu.addItem(m)
       }
     }
+    menu.addItem(.separator())
+    let behind = entry("Keep Agents' Apps Behind", #selector(MenuTarget.toggleGuard))
+    behind.state = FrontGuard.isOff ? .off : .on
+    menu.addItem(behind)
+    for e in FrontGuard.latest(5) {
+      let line = NSMenuItem(title: focusTitle(e), action: nil, keyEquivalent: "")
+      line.isEnabled = false
+      line.indentationLevel = 1
+      line.toolTip = e.command
+      menu.addItem(line)
+    }
     peek.refreshGrabs()
+  }
+
+  /// "Helium from omp · browser-harness, 10:14 PM".
+  private static func focusTitle(_ e: FocusEvent) -> String {
+    let time = Date(timeIntervalSince1970: e.time).formatted(date: .omitted, time: .shortened)
+    return "\(e.app) from \(e.session ?? "an agent"), \(time)"
   }
 
   /// "Password prompt: Xcode wants to make changes (on Agents)".
@@ -86,6 +110,18 @@ enum Menu {
   fileprivate static func showPrompt(_ index: Int) {
     guard prompts.indices.contains(index) else { return }
     Popups.show(prompts[index])
+  }
+
+  fileprivate static func openAsked(_ index: Int) {
+    guard asked.indices.contains(index) else { return }
+    bringForward(asked[index].pid)
+  }
+
+  /// Brings an app he chose in the companion to the front, past the front guard when one runs.
+  static func bringForward(_ pid: pid_t) {
+    if FrontSocket.ask(["op": "choose", "pid": Int(pid)])?["shown"] as? Bool != true {
+      NSRunningApplication(processIdentifier: pid)?.activate()
+    }
   }
 
   fileprivate static func grabWaiting(_ index: Int) {
@@ -123,7 +159,14 @@ private final class MenuTarget: NSObject {
 
   @objc func sendBack() { Grabs.sendAllBack() }
 
+  @objc func toggleGuard() {
+    FrontGuard.isOff.toggle()
+    Menu.update()
+  }
+
   @objc func grabWaiting(_ sender: NSMenuItem) { Menu.grabWaiting(sender.tag) }
+
+  @objc func openAsked(_ sender: NSMenuItem) { Menu.openAsked(sender.tag) }
 
   @objc func showPrompt(_ sender: NSMenuItem) { Menu.showPrompt(sender.tag) }
 }

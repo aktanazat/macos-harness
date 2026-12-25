@@ -767,9 +767,38 @@ role and labels. Typed text, values and script source are never sent. With
 no companion listening, the send fails at once and nothing is kept. Browser
 agents are read from the browser harness daemons' local `/agents.json`.
 
+A second process of it, `agent-screen guard`, gives the front back to you when
+an agent takes it: when an app an agent started comes forward, or an agent
+brings one of yours forward with `open`, AppleScript, a tool inside the app or
+AppKit. You are back in the same window, a full-screen one included, about
+20 ms later on an idle Mac. An app that keeps asking is hidden.
+
+- What you choose yourself always stays: a click on an agent's window, the
+  Dock, Command-Tab, Mission Control, Spotlight, a link or a notification makes
+  that app yours from then on.
+- An agent that has something for you, such as a sign-in, runs
+  `agent-screen show --pid N --why "sign in to LinkedIn" --session PID`: the app
+  comes forward if you just answered that agent in its terminal, and otherwise
+  waits under Waiting on You in the menu.
+- Not covered: a menu an agent opens in an app takes your keyboard until it
+  closes; an app that comes forward closes your open Spotlight or menu before
+  you are back; and macOS does not say who set an app's `AXFrontmost` through
+  Accessibility, which the harness itself refuses to do.
+- Undone though it was you: a command you typed that takes over 1.5 s to bring
+  up an app an agent started, and an app you ask for within 0.15 s of an
+  agent's `open` of the same one. Ask again, or click it.
+
+The menu lists the last apps sent back, with the agent session behind each;
+`~/.agent-display/focus.jsonl` has them all, with the command, and any app that
+came forward with nobody seen behind it. "Keep Agents' Apps Behind" in the menu
+turns this off. It uses private macOS calls and the system log (checked on macOS
+27.0 and 27.2), does nothing where one is missing, and leaves nothing behind
+when it ends.
+
 ```bash
 native/agent-screen/install.sh   # build, sign, install ~/.local/bin/agent-screen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.aktan.agent-screen.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.aktan.front-guard.plist
 ```
 
 It needs Accessibility and Screen Recording for `~/.local/bin/agent-screen`.

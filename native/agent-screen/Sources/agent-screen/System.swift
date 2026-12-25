@@ -186,6 +186,7 @@ func windowTitle(_ id: CGWindowID) -> String? {
 struct ProcessFacts {
   let name: String
   let parent: pid_t
+  let started: Date
 }
 
 func processFacts(_ pid: pid_t) -> ProcessFacts? {
@@ -193,7 +194,8 @@ func processFacts(_ pid: pid_t) -> ProcessFacts? {
   let size = Int32(MemoryLayout<proc_bsdinfo>.size)
   guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
   let name = withUnsafeBytes(of: info.pbi_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-  return ProcessFacts(name: name, parent: pid_t(info.pbi_ppid))
+  return ProcessFacts(name: name, parent: pid_t(info.pbi_ppid),
+                      started: Date(timeIntervalSince1970: Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1e6))
 }
 
 func processCwd(_ pid: pid_t) -> String? {
@@ -214,6 +216,95 @@ func agentHost(of pid: pid_t) -> (pid: pid_t, name: String)? {
     p = facts.parent
   }
   return nil
+}
+
+/// Who had an app opened when it was not the user: an agent session, or a program running in the
+/// background with nobody at it.
+struct Opener: Equatable {
+  /// The agent harness's pid; nil for a background program.
+  let host: pid_t?
+  let session: String
+  /// The command that opened the app, and the path of its program.
+  let command: String?
+  var program: String? = nil
+  /// The apps it hands a link or a file to.
+  var opens: [URL] = []
+}
+
+/// Programs that run the user's own shells detached from any app.
+private let shellServers: Set<String> = ["rex", "tmux", "screen", "zellij"]
+
+/// Who is behind `pid`, or nil when it is the user or macOS: `pid` itself or its nearest parent
+/// that is an agent harness, an app he can see, a program of macOS or one that runs his shells
+/// decides. A program with none of those is a script or a service left running, as agents leave
+/// them. `agentsApp` answers whether a visible app is an agent's, nil for no visible app.
+func openerOf(behind pid: pid_t, agentsApp: (pid_t) -> Bool?) -> Opener? {
+  var p = pid
+  while p > 1, let facts = processFacts(p) {
+    if agentHosts.contains(facts.name) {
+      return Opener(host: p, session: Labels.session(host: facts.name, pid: p, cwd: processCwd(p)),
+                    command: processCommand(pid))
+    }
+    if shellServers.contains(facts.name) { return nil }
+    if let agents = agentsApp(p) {
+      return agents ? Opener(host: nil, session: facts.name, command: processCommand(pid)) : nil
+    }
+    if facts.parent <= 1 {
+      let path = processPath(p) ?? ""
+      let macOS = path.isEmpty || ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/"].contains { path.hasPrefix($0) }
+      return macOS ? nil : Opener(host: nil, session: facts.name, command: processCommand(pid))
+    }
+    p = facts.parent
+  }
+  return nil
+}
+
+/// The agent sessions that run in a terminal, with when each terminal last read input, in seconds
+/// since 1970; `w` takes a terminal's idle time from the same. omp's own workers have terminals
+/// too, in which nobody types.
+func sessionTerminals() -> [pid_t: TimeInterval] {
+  // By number: `devname` calls a login shell's terminal "stdin".
+  var read: [dev_t: TimeInterval] = [:]
+  for name in (try? FileManager.default.contentsOfDirectory(atPath: "/dev")) ?? [] where name.hasPrefix("ttys") {
+    var device = stat()
+    guard stat("/dev/" + name, &device) == 0 else { continue }
+    read[device.st_rdev] = TimeInterval(device.st_atimespec.tv_sec) + TimeInterval(device.st_atimespec.tv_nsec) / 1e9
+  }
+  var found: [pid_t: TimeInterval] = [:]
+  for pid in allPids() where agentHosts.contains(processFacts(pid)?.name ?? "") {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+          let at = read[dev_t(bitPattern: info.e_tdev)], processCommand(pid)?.contains("__omp_worker") != true else { continue }
+    found[pid] = at
+  }
+  return found
+}
+
+func processPath(_ pid: pid_t) -> String? {
+  var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+  return proc_pidpath(pid, &path, UInt32(path.count)) > 0 ? String(cString: path) : nil
+}
+
+/// A process's command line, which macOS shows for the user's own processes.
+func processCommand(_ pid: pid_t) -> String? {
+  var mib = [CTL_KERN, KERN_PROCARGS2, pid]
+  var size = 0
+  guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
+  var raw = [UInt8](repeating: 0, count: size)
+  guard sysctl(&mib, 3, &raw, &size, nil, 0) == 0, size > 4 else { return nil }
+  let count = Int(raw.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
+  // argc, the program's path, padding, then argc arguments and the environment.
+  let path = raw[4..<size].prefix { $0 != 0 }
+  let rest = raw[path.endIndex..<size].drop { $0 == 0 }
+  return rest.split(separator: 0, maxSplits: count, omittingEmptySubsequences: false).prefix(count)
+    .map { String(decoding: $0, as: UTF8.self) }.joined(separator: " ")
+}
+
+func allPids() -> [pid_t] {
+  var pids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
+  let n = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+  return Array(pids.prefix(Int(max(0, n))))
 }
 
 // MARK: - Claims

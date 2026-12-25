@@ -11,12 +11,18 @@ let usage = """
                               pause idle agent apps on battery.
     agent-screen serve        Host the shared Mac service (macos-harness serve) on this
                               app's permissions (a launch agent runs this).
+    agent-screen guard        Give the front back to you when an agent takes it
+                              (a launch agent runs this).
+    agent-screen show --pid N --why TEXT [--session PID | --pressed]
+                              Bring an app an agent opened for you to the front if you just
+                              answered that agent, or clicked for it in a page; else it waits
+                              in the menu.
     agent-screen bring-back   Move every window of your own apps off agent displays.
   """
 
 private var signalSources: [DispatchSourceSignal] = []
 
-private func requireAccessibility(waiting: Bool) {
+func requireAccessibility(waiting: Bool) {
   let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
   guard !AXIsProcessTrustedWithOptions([prompt: waiting] as CFDictionary) else { return }
   guard waiting else {
@@ -82,6 +88,10 @@ case "run":
   run()
 case "serve":
   Serve.run()
+case "guard":
+  FrontGuard.run()
+case "show":
+  FrontSocket.show(Array(CommandLine.arguments.dropFirst(2)))
 case "bring-back":
   _ = NSApplication.shared
   requireAccessibility(waiting: false)

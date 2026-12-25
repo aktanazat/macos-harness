@@ -561,3 +561,232 @@ final class HarnessBrowsersTests: XCTestCase {
     XCTAssertEqual(change.pulledIn(windows: [1: pulled, 2: away, 3: pulled], displays: [screen]), [1: away])
   }
 }
+
+final class FrontRulesTests: XCTestCase {
+  private func rules(_ his: [UInt64], agents: [UInt64] = []) -> FrontRules {
+    var r = FrontRules()
+    his.forEach { r.started($0, byAgent: false) }
+    agents.forEach { r.started($0, byAgent: true) }
+    return r
+  }
+
+  /// With no agent app running nothing is restricted, so an app he opens is never refused.
+  /// A list that lacks the front app takes the front from it.
+  /// The list fills one app at a time, and on a busy Mac that takes a while: WindowServer refuses
+  /// the apps not on it yet, so one he picks goes on ahead of the rest.
+  /// As the list empties, one he picks that is off it already goes on again, to come off last.
+  /// An agent's app he chose stays his while another agent app keeps the list up.
+  /// A guard started again must not take from him the app he took over and is typing in.
+  /// A long script of an agent's that happens to run while he opens something is not the cause.
+  func testOnlyACommandThatNamesTheAppBroughtItForward() {
+    func names(_ program: String, _ command: String) -> Bool {
+      BringsForward.names(program: program, command: command, app: "Helium", bundleID: "net.imput.helium",
+                          bundlePath: "/Applications/Helium.app")
+    }
+    XCTAssertTrue(names("/usr/bin/open", "open -a Helium"))
+    XCTAssertTrue(names("/usr/bin/open", "open /Applications/Helium.app"))
+    XCTAssertTrue(names("/usr/bin/osascript", "osascript -e tell application id \"net.imput.Helium\" to activate"))
+    XCTAssertFalse(names("/usr/bin/osascript", "osascript -e tell application \"Music\" to play"))
+    XCTAssertFalse(names("/usr/bin/open", "open -a Calculator"))
+    XCTAssertFalse(names("/usr/bin/grep", "grep -r Helium ."))
+  }
+
+  /// `utmctl` brought UTM forward from inside its own bundle, linked from elsewhere on the path.
+  func testAToolInsideAnAppAsksThatApp() {
+    // What agents run all day from inside Xcode.
+    for tool in ["Developer/usr/bin/xcodebuild", "Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift",
+                 "Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"] {
+      let path = "/Applications/Xcode.app/Contents/" + tool
+      XCTAssertFalse(BringsForward.names(program: path, command: path + " x", app: "Xcode", bundleID: "com.apple.dt.Xcode",
+                                         bundlePath: "/Applications/Xcode.app"))
+    }
+    // A word in a link or a path is not the app of that name.
+    func namesCode(_ program: String, _ command: String) -> Bool {
+      BringsForward.names(program: program, command: command, app: "Code", bundleID: "com.microsoft.VSCode",
+                          bundlePath: "/Applications/Visual Studio Code.app")
+    }
+    XCTAssertFalse(namesCode("/usr/bin/open", "open /Users/me/code/x.html"))
+    XCTAssertFalse(namesCode("/usr/bin/open", "open -a Codex"))
+    XCTAssertFalse(namesCode("/usr/bin/osascript", "osascript -e tell application \"Codex\" to activate"))
+    XCTAssertTrue(namesCode("/usr/bin/open", "open -n -a Code --args ."))
+    XCTAssertTrue(namesCode("/usr/bin/open", "open -b com.microsoft.VSCode"))
+    XCTAssertTrue(namesCode("/usr/bin/open", "open /Applications/Visual Studio Code.app"))
+    let utmctl = "/Applications/UTM.app/Contents/MacOS/utmctl"
+    let code = "/bin/bash /Applications/Visual Studio Code.app/Contents/Resources/app/bin/code ."
+    XCTAssertTrue(BringsForward.could(program: utmctl, command: "utmctl start Windows"))
+    XCTAssertTrue(BringsForward.names(program: utmctl, command: "utmctl start Windows", app: "UTM", bundleID: nil,
+                                      bundlePath: "/Applications/UTM.app"))
+    XCTAssertFalse(BringsForward.names(program: utmctl, command: "utmctl start Windows", app: "Rex", bundleID: nil,
+                                       bundlePath: "/Applications/Rex.app"))
+    XCTAssertTrue(BringsForward.names(program: "/bin/bash", command: code, app: "Code", bundleID: nil,
+                                      bundlePath: "/Applications/Visual Studio Code.app"))
+    XCTAssertFalse(BringsForward.could(program: "/usr/bin/git", command: "git status"))
+    let script = "/usr/bin/osascript"
+    XCTAssertTrue(BringsForward.could(program: script, command: "osascript -e tell application \"Notes\" to activate"))
+    XCTAssertFalse(BringsForward.could(program: script, command: "osascript -e tell application \"Notes\" to get name of note 1"))
+    XCTAssertTrue(BringsForward.could(program: script, command: "osascript /tmp/notes.scpt"))
+    // Started without a window, over and over in a browser's tests.
+    let helium = "/Applications/Helium.app/Contents/MacOS/Helium"
+    XCTAssertTrue(BringsForward.could(program: helium, command: helium))
+    XCTAssertFalse(BringsForward.could(program: helium, command: helium + " --headless=new --user-data-dir=/tmp/x"))
+    XCTAssertFalse(BringsForward.could(program: helium, command: helium + " --type=renderer"))
+    XCTAssertFalse(BringsForward.could(program: "/usr/bin/open", command: "open -g -a Helium"))
+  }
+
+  /// Rex and Messages restart themselves through a helper; an agent that opens an app he closed
+  /// a moment ago does not get the front for it.
+  func testHisAppThatStartsAgainIsStillHis() {
+    var r = Restarts()
+    func isHis(_ path: String, _ session: Bool, chose: TimeInterval = 0, at t: TimeInterval) -> [Bool] {
+      let (his, back) = r.isHis(path, byAgentSession: session, choseAt: chose, at: t)
+      return [his, back]
+    }
+    r.ended("/Applications/Rex.app", inFront: false, at: 100)
+    XCTAssertEqual(isHis("/Applications/Rex.app", false, at: 105), [true, false])
+    XCTAssertEqual(isHis("/Applications/Rex.app", true, at: 105), [false, false])
+    XCTAssertEqual(isHis("/Applications/Rex.app", false, at: 161), [false, false])
+    XCTAssertEqual(isHis("/Applications/Helium.app", false, at: 105), [false, false])
+    r.ended("/Applications/Sona.app", inFront: true, at: 200)
+    XCTAssertEqual(isHis("/Applications/Sona.app", true, at: 230), [true, true])
+    // He went on to another app meanwhile.
+    XCTAssertEqual(isHis("/Applications/Sona.app", true, chose: 210, at: 230), [false, false])
+    XCTAssertEqual(isHis("/Applications/Sona.app", false, chose: 210, at: 230), [true, false])
+  }
+
+  func testAWindowWaitsUntilShownOrChosen() throws {
+    let encoder = JSONEncoder()
+    func text(_ events: [FocusEvent]) throws -> Substring {
+      Substring(try events.map { String(decoding: try encoder.encode($0), as: UTF8.self) }.joined(separator: "\n"))
+    }
+    let asked = FocusEvent(time: 1, kind: .waiting, app: "Helium", pid: 4, command: "sign in to LinkedIn")
+    let other = FocusEvent(time: 2, kind: .waiting, app: "Preview", pid: 5, command: "check the scan")
+    XCTAssertEqual(FocusEvent.waiting(try text([asked, other])), [asked, other])
+    XCTAssertEqual(FocusEvent.waiting(try text([asked, other, FocusEvent(time: 3, kind: .his, app: "Helium", pid: 4)])), [other])
+    XCTAssertEqual(FocusEvent.waiting(try text([asked, asked])), [asked])
+  }
+
+  /// An app of his that an agent acts on can take neither the front nor his keyboard, and is
+  /// his again at once when the hold ends or he chooses it.
+  /// The log may tell of it late, and just after midnight.
+  /// His link and an agent's `open` look the same to macOS; only the time tells them apart.
+  /// Only the session he answered may come forward, and only while he waits there.
+  func testAWindowComesForwardOnlyForTheSessionHeJustAnswered() {
+    var a = Answered()
+    XCTAssertFalse(a.waits(for: 7, choseAt: 0, now: 1))
+    a.returned(at: 100, read: [7: 100.02, 8: 90, 9: 101])
+    XCTAssertTrue(a.waits(for: 7, choseAt: 99, now: 104))
+    XCTAssertFalse(a.waits(for: 8, choseAt: 99, now: 104))
+    // He went to Messages.
+    XCTAssertFalse(a.waits(for: 7, choseAt: 101, now: 104))
+    XCTAssertFalse(a.waits(for: 7, choseAt: 99, now: 131))
+    // A Return that no session's terminal read went elsewhere.
+    a.returned(at: 200, read: [7: 100.02, 8: 90])
+    XCTAssertFalse(a.waits(for: 7, choseAt: 99, now: 201))
+    // Two that read at once: it is not known which he answered.
+    a.returned(at: 300, read: [7: 300.01, 8: 300.02])
+    XCTAssertFalse(a.waits(for: 7, choseAt: 99, now: 301))
+  }
+
+  /// The ledger says which command it was and not what it carried.
+  func testTheLedgerKeepsNoSecretsFromCommands() {
+    XCTAssertEqual(FocusEvent.brief("open https://accounts.example.com/magic?token=sk_live_1#x", program: nil),
+                   "open https://accounts.example.com/…")
+    XCTAssertEqual(FocusEvent.brief("open -a Safari https://x.example.com/magic/tok_1", program: nil), "open -a Safari https://x.example.com/…")
+    XCTAssertEqual(FocusEvent.brief("/usr/bin/osascript -e tell application \"Messages\" to send \"my PIN is 4471\"", program: nil),
+                   "/usr/bin/osascript … application \"Messages\"")
+    XCTAssertEqual(FocusEvent.brief("osascript /tmp/x.scpt secret", program: nil), "osascript")
+    XCTAssertEqual(FocusEvent.brief("open -a Helium", program: nil), "open -a Helium")
+    XCTAssertEqual(FocusEvent.brief("open -n -a Tool --args --password hunter2", program: nil), "open -n -a Tool")
+    XCTAssertEqual(FocusEvent.brief("/Applications/My Tool.app/Contents/MacOS/Tool --api-key=sk-1", program: "/Applications/My Tool.app/Contents/MacOS/Tool"),
+                   "/Applications/My Tool.app/Contents/MacOS/Tool")
+  }
+
+  func testHisActCoversOnlyWhatFollowsSoon() {
+    var i = FrontIntent()
+    XCTAssertFalse(i.covers(100))
+    i.acted(at: 100)
+    XCTAssertTrue(i.covers(100 + FrontIntent.landsWithin))
+    XCTAssertFalse(i.covers(100.01 + FrontIntent.landsWithin))
+  }
+
+  /// An agent's app he chose stays his, whatever an agent does with it after.
+  func testAnAgentsAppHeChoseIsHisFromThenOn() {
+    var r = FrontRules()
+    r.started(1, byAgent: false)
+    r.started(9, byAgent: true)
+    XCTAssertEqual(r.agents, [9])
+    r.handOver(9)
+    r.started(9, byAgent: true)
+    XCTAssertEqual(r.agents, [])
+    r.handOver(1)
+    XCTAssertEqual(r.his, [9])
+    r.ended(9)
+    r.started(9, byAgent: true)
+    XCTAssertEqual(r.agents, [9])
+  }
+
+  /// A guard started again must not take from him the app he took over and is typing in.
+  func testKeptAppsStayHisWhenTheGuardStartsAgain() {
+    var r = FrontRules()
+    r.keep([9])
+    r.started(9, byAgent: true)
+    r.started(10, byAgent: true)
+    XCTAssertEqual(r.agents, [10])
+  }
+
+  /// The connection that asked, not the one the line before it tells of.
+  func testReadsWhoAskedFromWindowServersLog() {
+    let log = """
+      Timestamp               Ty Process[PID:TID]
+      2026-12-24 23:32:30.101 Df WindowServer[172:304] [com.apple.SkyLight.processes:Focus] 9f[SetFrontProcessWithInfo]: [DataSource] Making <private> 0x0-0x7bb7bb the front process in session 0x186a2
+      2026-12-24 23:32:30.581 Df WindowServer[172:304] [com.apple.SkyLight.processes:Focus] 1850b[SetFrontProcess]: [DataSource] Making <private> 0x1-0xc00c the front process in session 0x186a2
+      2026-12-24 23:32:30.700 Df WindowServer[172:304] [com.apple.SkyLight.processes:Focus] 0[outside of RPC]: [DataSource] Making <private> 0x0-0x48048 the front process in session 0x186a2
+      2026-12-24 23:32:30.750 I  My Script[5586:a3a8] [com.apple.launchservices:cas] LAUNCH: Failed to send bringForwardRequest for process 0x0-0x3db3db to ask it to bring itself forward, maybe.
+      2026-12-24 23:32:30.800 E  WindowServer[172:304] [com.apple.SkyLight:processes] 99713[SetFrontProcessWithInfo]: CPS: Denying Thief the right to be in front because it is not in the list of permittedFrontASNs
+      """
+    XCTAssertEqual(log.split(separator: "\n").compactMap { FrontRequest(line: $0) }, [
+      FrontRequest(app: 0x7bb7bb, asker: .connection(0x9f), clock: 84720 + 30.101),
+      FrontRequest(app: 0x1_0000c00c, asker: .connection(0x1850b), clock: 84720 + 30.581),
+      FrontRequest(app: 0x3db3db, asker: .program(5586), clock: 84720 + 30.75),
+    ])
+  }
+
+  /// The log may tell of it late, and just after midnight.
+  func testARequestIsAsOldAsItsLineSays() {
+    let r = FrontRequest(app: 1, asker: .connection(1), clock: 86399.5)
+    XCTAssertEqual(r.age(at: 86399.75), 0.25)
+    XCTAssertEqual(r.age(at: 0.5), 1)
+    XCTAssertEqual(r.age(at: 86399.25), 0)
+  }
+
+  /// His link and an agent's `open` look the same to macOS; only the time tells them apart.
+  func testAnAppAfterHisActIsHisChoiceUnlessACommandJustStarted() {
+    func his(at t: Double, choice: Double, commands: [Double] = [], born: Double? = nil) -> Bool {
+      HisChoice.decide(at: t, choice: choice, commands: commands, born: born)
+    }
+    XCTAssertTrue(his(at: 10.2, choice: 10))
+    // Both at once: the last to act.
+    XCTAssertTrue(his(at: 10.2, choice: 10, commands: [9.9]))
+    XCTAssertTrue(his(at: 10.2, choice: 10, commands: [9.9, 10.1]))
+    XCTAssertFalse(his(at: 10.6, choice: 10, commands: [9.9, 10.4]))
+    XCTAssertTrue(his(at: 9.95, choice: 10))
+    XCTAssertFalse(his(at: 9.8, choice: 10))
+    XCTAssertFalse(his(at: 12, choice: 10))
+    // An agent's app that starts as he clicks somewhere else.
+    XCTAssertFalse(his(at: 10.2, choice: 10, born: 10.1))
+    XCTAssertTrue(his(at: 10.2, choice: 10, born: 5))
+  }
+
+  /// The menu lists what agents did, newest first; a half-written line is not one.
+  func testLatestSkipsHisOwnActsAndBrokenLines() throws {
+    let events = [
+      FocusEvent(time: 1, kind: .gaveBack, app: "Helium", pid: 4, session: "omp · x", sessionPid: 3, command: "open"),
+      FocusEvent(time: 2, kind: .his, app: "Helium", pid: 4),
+      FocusEvent(time: 3, kind: .gaveBack, app: "Safari", pid: 5, front: "Rex", ms: 9),
+      FocusEvent(time: 4, kind: .unexplained, app: "Mail", pid: 6),
+    ]
+    let text = try events.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }.joined(separator: "\n") + "\n{\"time\":5,"
+    XCTAssertEqual(FocusEvent.latest(Substring(text), 5).map(\.app), ["Safari", "Helium"])
+    XCTAssertEqual(FocusEvent.latest(Substring(text), 1).map(\.time), [3])
+  }
+}

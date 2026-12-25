@@ -27,7 +27,7 @@ enum Grabs {
       book.grab(windowID: id, pid: pid, home: home, safari: HarnessBrowsers.places(bundleID: app.bundleIdentifier), at: Date())
     }
     AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
-    app.activate()
+    Menu.bringForward(pid)
     schedule()
     onChange()
     return true

@@ -38,7 +38,7 @@ enum Popups {
   /// on his screen. Only ever on his click.
   static func show(_ popup: Popup) {
     if popup.display != nil, Grabs.grab(popup.windowID, pid: popup.pid) { return }
-    NSRunningApplication(processIdentifier: popup.pid)?.activate()
+    Menu.bringForward(popup.pid)
   }
 
   private static func scan() {
