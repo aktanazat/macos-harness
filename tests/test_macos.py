@@ -3628,6 +3628,37 @@ def test_key_refuses_what_names_no_key_and_sends_nothing(monkeypatch, key, param
     )
 
 
+@pytest.mark.parametrize(("front", "stopped"), [
+    pytest.param(42, False, id="the person switched to the target before the keys went"),
+    pytest.param(7, True, id="the target came forward during the keys"),
+])
+def test_typing_is_measured_against_the_app_in_front_as_its_keys_begin(
+    monkeypatch, front: int, stopped: bool,
+) -> None:
+    """The person cmd-tabbed to the agent's target while its focus records
+    took a second; measured against the app read before, the agent's
+    typing stopped with FocusChangedError as if the target had come forward
+    by itself."""
+    mac = _Unattended()
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=7)
+    fronts = iter([front, 42])
+    monkeypatch.setattr(mac, "_keyboard_window", lambda pid, window_id, in_front: None)
+    monkeypatch.setattr(mac, "_application_with_pid", lambda pid: _RunningApp("com.example.app", f"pid {pid}", pid))
+    monkeypatch.setattr(mac, "_app_info", lambda app: {"name": app.localizedName(), "pid": app.processIdentifier()})
+    monkeypatch.setattr(macos_module._focus, "_SKY", object())
+    monkeypatch.setattr(macos_module._focus, "front_pid", lambda: next(fronts, 42))
+    monkeypatch.setattr(macos_module._focus, "_arm", lambda target, menus: (macos_module._focus.front_pid(), False))
+    monkeypatch.setattr(macos_module._focus, "give_back", lambda target: False)
+
+    if stopped:
+        with pytest.raises(FocusChangedError):
+            mac.type("a", app=42)
+    else:
+        mac.type("a", app=42)
+
+    assert [event["text"] for event, _ in posted if event["down"]] == ["a"]
+
+
 def test_typing_stops_if_target_becomes_frontmost(monkeypatch) -> None:
     mac = MacOS()
     posted = []

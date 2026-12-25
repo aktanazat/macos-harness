@@ -29,7 +29,7 @@ After a failed verified burst, switch mode or stop; never repeat keys, clicks or
 - The person always wins: a switch, click, key, menu or typing of theirs is never undone, dropped or redirected. The person is the app in front as the input begins. The harness undoes only what its own input set off, while it is under way or half a second after, and nothing when the person did anything since it began or another harness process brings that app forward.
 - `key`/`type` with `window_id` make that window the key window of an app behind the person's without raising it, and raise it as before in the app in front.
 - Input to an app behind the person's window never raises a window or takes their key focus: a menu or drag it opens leaves their window key and their typing landing there, the menu's items still take a press, and its window is put back under theirs.
-- A background target becoming frontmost raises `FocusChangedError`; never restore focus.
+- A background target that brings itself forward, as GnuCash does on a click, raises `FocusChangedError`; the app that had the front gets it back after the HID clocks' lag when nothing says anyone else moved it (`front_restored`). Never move focus yourself.
 - Clicks go to the app's frontmost window under the point; a point over none raises `bad_request`.
 - An inactive app drops menu shortcuts (`cmd+a`) and the first click in text views; the result's `target_is_frontmost` and `note` say so. Fix: `mac.activate(app)` first or `mac.do.press`.
 - `mac.type` into an inactive app sends one character per 10 ms, so long text takes a while there; `mac.do.paste` (front app only) lands it at once.

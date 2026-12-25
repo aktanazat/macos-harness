@@ -629,8 +629,9 @@ exits counts as gone. `press` waits for one match, requires `AXPress`, performs 
 returns the match. The harness never activates an app on its own;
 `mac.activate(app)` is the one explicit request and reports whether macOS
 honored it. If the target makes itself frontmost, `press` detects that change
-and raises `FocusChangedError`. It cannot undo a focus change initiated by the
-target.
+and raises `FocusChangedError`. The app that was in front gets the front
+back (`front_restored`) only when nothing says the person or another app
+moved it: a switch of the person's own is never undone.
 
 `mac.notifications()` lists the banners and alerts on screen, each with the
 `app` that sent it, its `title`, `subtitle`, `body`, `actions`, and `element`.

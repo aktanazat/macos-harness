@@ -17,6 +17,10 @@ call to undo or avoid each:
   press. With no window of the app under the pointer, where no click of
   theirs could have opened that menu, a tap on the person's app drops the
   notice that would make their window resign key.
+- Some apps make themselves active on input: GnuCash on any click, Safari
+  at times when a field of its page is set. `give_back` returns the front
+  to the app that had it when the input began, if the watch saw no other
+  app in front between and the person did nothing at all since it began.
 
 The person at this Mac always wins: a switch, click, key, menu or typing of
 theirs is never undone, dropped or redirected. So this module acts only on
@@ -80,6 +84,9 @@ _MAKE_KEY_KINDS = (0x01, 0x02)
 _RECORD_SETTLE = 0.12
 # The window layer of an open menu.
 _MENU_LAYER = 101
+# `SLPSSetFrontProcessWithOptions`: a front request the person made
+# (kCPSUserGenerated), which lets AppKit make the named window key.
+_USER_GENERATED = 0x200
 # What AppKit passes `SLPSStealKeyFocusReturningID` to open a menu in an
 # app that is not active.
 _STEAL_OPTIONS = 0xC80
@@ -90,9 +97,9 @@ _NOTICE_TYPE = 21
 _NOTICE_SUBTYPE_FIELD = 64
 _NOTICE_THIEF_FIELD = 73
 _LOST_KEY_FOCUS = 0x4000
-# How long after this process's input ends a theft still counts as its
-# doing: a pop-up's menu opens from a perform AppKit runs just after the
-# press.
+# How long after this process's input ends a theft or a front change still
+# counts as its doing: GnuCash came forward 34-362 ms after a click, and a
+# pop-up's menu opens from a perform AppKit runs just after the press.
 _CAUSE_SECONDS = 0.5
 # The HID system's idle clocks noted a person's event 0.2-0.4 s after it
 # came and dated it up to 0.3 s early (macOS 27.2, in a virtual Mac): they
@@ -111,6 +118,13 @@ _MENU_POLL_SECONDS = 0.005
 _LOOKUP_SECONDS = 0.5
 # Ids taken between the target's theft and this process's own, by others.
 _ID_SLACK = 4
+# How long `put_back` waits for WindowServer to show the person's app in front.
+_FRONT_WAIT_SECONDS = 0.3
+# A switch of the person's lands after their last input to it: Spotlight's
+# 0.18 s after Return, and WindowServer showed the app they left in front
+# again for a moment 0.38 s after it (macOS 27.2). The front goes back only
+# when they did nothing for this long before the input began either.
+_SWITCH_SECONDS = 1.0
 # Where every harness process of this user notes an app it brings forward
 # itself (`allow_front`), a file per pid.
 _INTENTS_DIR = "macos-harness-front"
@@ -149,6 +163,7 @@ class _SkyLight:
     post_record: object
     front_process: object
     process_pid: object
+    set_front: object
     steal_key_focus: object
     release_key_focus: object
     window_at: object
@@ -167,6 +182,7 @@ def _resolve() -> _SkyLight | None:
         _function(sky, "SLPSPostEventRecordTo", i32, ptr, ptr),
         _function(sky, "_SLPSGetFrontProcess", i32, ptr),
         _function(services, "GetProcessPID", i32, ptr, ctypes.POINTER(i32)),
+        _function(sky, "SLPSSetFrontProcessWithOptions", i32, ptr, u32, u32),
         _function(sky, "SLPSStealKeyFocusReturningID", i32, u32, u32, ctypes.POINTER(i32)),
         _function(sky, "SLPSReleaseKeyFocusWithID", i32, i32),
         _function(
@@ -434,6 +450,65 @@ def _wanted_elsewhere(target: int, since: float) -> bool:
         return False
 
 
+def put_back(target: int, person: int, window: int | None) -> bool:
+    """Give ``person``'s app the front back from ``target``, which made
+    itself active: ``window``, its frontmost window as the input began, is
+    made frontmost and key again, as by a front request the person made,
+    and raised over ``target``'s windows. That window, not the one in front
+    now: a full-screen window's Space was left when ``target`` came
+    forward. True once WindowServer shows ``person`` in front; False
+    without touching anything when ``target`` is no longer there."""
+    if _SKY is None or front_pid() != target:
+        return front_pid() == person
+    number = window
+    psn = None if number is None else _psn(number)
+    if psn is None:
+        return False
+    _SKY.set_front(psn, number, _USER_GENERATED)
+    for kind in _MAKE_KEY_KINDS:
+        _post(psn, _record(number, kind))
+    _raise_window(person)
+    end = time.monotonic() + _FRONT_WAIT_SECONDS
+    while (front := front_pid()) != person and time.monotonic() < end:
+        time.sleep(0.005)
+    return front == person
+
+
+def give_back(target: int) -> bool:
+    """Give the front back from ``target``, which came forward during or
+    just after this process's input to it, to the app that had the front
+    when that input began; True once it has it. Decided once a watched
+    period, after the HID clocks' lag, and only when the watch saw no other
+    app in front between, no harness process noted the target as one it
+    brings forward (`allow_front`), and the person did nothing at all since
+    `_SWITCH_SECONDS` before the input began, where a switch of theirs may
+    still be landing: any of those leaves the front where it is."""
+    with _state.lock:
+        held = _state.guarded.get(target)
+        if held is None:
+            return False
+        deciding = held.decided is None
+        if deciding:
+            held.decided = threading.Event()
+        decided = held.decided
+    if not deciding:
+        decided.wait()
+        return held.given
+    try:
+        time.sleep(_CLOCK_SLACK)
+        held.given = (
+            front_pid() == target
+            and held.last_front == held.person
+            and not person_pressing()
+            and not _person_acted(held.since - _SWITCH_SECONDS)
+            and not _wanted_elsewhere(target, held.since_wall)
+            and put_back(target, held.person, held.window)
+        )
+    finally:
+        decided.set()
+    return held.given
+
+
 def _release_theft() -> bool:
     """Release the key-focus theft a guarded target just made. Theft ids
     come from one counter for the whole session, and only the thief learns
@@ -485,8 +560,9 @@ class _Guarded:
     """One guarded target: inputs to it in flight, when the first began
     (monotonic and wall clock), when the period ends, the app in front then
     and its front window, the app a click at the pointer reached then
-    (`under_pointer`), and whether a press, click or drag that may open a
-    menu was among them."""
+    (`under_pointer`), whether a press, click or drag that may open a menu
+    was among them, the last app the watch saw in front that was not the
+    target, and `give_back`'s decision."""
 
     leases: int
     since: float
@@ -496,6 +572,9 @@ class _Guarded:
     window: int | None
     pointed: int | None
     menus: bool
+    last_front: int
+    decided: threading.Event | None = None
+    given: bool = False
 
 
 @dataclass
@@ -676,6 +755,7 @@ def _arm(target: int, menus: bool) -> tuple[int | None, bool]:
                 now = time.monotonic()
                 held = _state.guarded[target] = _Guarded(
                     held.leases if held is not None else 0, now, time.time(), now, person, window, pointed, menus,
+                    person,
                 )
             held.leases += 1
             held.menus |= menus
@@ -705,9 +785,10 @@ def _disarm(target: int) -> None:
 
 
 def _watch(target: int) -> None:
-    """Once input of this process to ``target`` has ended and
-    `_CAUSE_SECONDS` passed, end its guarded period and stop the notice taps
-    nothing needs any more; the session tap stays."""
+    """While input of this process goes to ``target`` and for
+    `_CAUSE_SECONDS` after, note the app in front whenever it is not the
+    target, and hand the target's coming forward to `give_back`. Then stop
+    the notice taps nothing needs any more; the session tap stays."""
     while True:
         with _state.lock:
             held = _state.guarded.get(target)
@@ -719,6 +800,13 @@ def _watch(target: int) -> None:
                     stale.append(_state.person_tap)
                     _state.person_tap = None
                 break
+        front = front_pid()
+        if front == target:
+            if held.decided is None:
+                give_back(target)
+        elif front is not None and held.decided is None:
+            with _state.lock:
+                held.last_front = front
         time.sleep(_WATCH_SECONDS)
     for tap in stale:
         tap.stop()
@@ -728,7 +816,8 @@ def _watch(target: int) -> None:
 def guarding(target: int, *, menus: bool) -> Iterator[int | None]:
     """Watch over the app WindowServer has in front as this begins, the
     person's, while input goes to ``target`` behind it and for
-    `_CAUSE_SECONDS` after: with ``menus``, for a press, click or drag,
+    `_CAUSE_SECONDS` after: the front given back if the target makes itself
+    active (`give_back`), and with ``menus``, for a press, click or drag,
     their key focus kept through a menu or drag the target opens. Yields
     that app's pid, None where WindowServer cannot say. Nothing is armed
     for a target already in front, where the person's input goes to it

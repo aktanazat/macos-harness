@@ -49,6 +49,7 @@ class _Watched:
         self.state.hearing = _Tap()
         self.pressing = False
         self.pointed = PERSON
+        self.given: list[tuple[int, int, int | None]] = []
         monkeypatch.setattr(focus_module, "_SKY", object())
         monkeypatch.setattr(focus_module, "_state", self.state)
         monkeypatch.setattr(focus_module, "time", self.clock)
@@ -57,10 +58,13 @@ class _Watched:
         monkeypatch.setattr(focus_module, "person_pressing", lambda: self.pressing)
         monkeypatch.setattr(focus_module, "under_pointer", lambda: self.pointed)
         monkeypatch.setattr(focus_module, "_intents", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            focus_module, "put_back", lambda target, person, window: self.given.append((target, person, window)) or True,
+        )
 
     def period(self, *, menus: bool = True) -> focus_module._Guarded:
         held = focus_module._Guarded(
-            0, 0.0, self.clock.time(), focus_module._CAUSE_SECONDS, PERSON, 100, self.pointed, menus,
+            0, 0.0, self.clock.time(), focus_module._CAUSE_SECONDS, PERSON, 100, self.pointed, menus, PERSON,
         )
         self.state.guarded[TARGET] = held
         return held
@@ -142,7 +146,7 @@ def test_the_guard_watches_over_the_app_in_front_as_it_arms(monkeypatch, tmp_pat
     with focus_module.guarding(TARGET, menus=True) as front:
         held = watched.state.guarded[TARGET]
 
-    assert (front, held.person) == (OTHER, OTHER)
+    assert (front, held.person, held.last_front) == (OTHER, OTHER, OTHER)
 
 
 def test_each_input_is_judged_from_its_own_start(monkeypatch, tmp_path) -> None:
@@ -296,3 +300,106 @@ def test_a_theft_goes_back_only_once_the_person_cannot_have_opened_the_menu(
     focus_module._hand_back(TARGET, held, 0.1)
 
     assert len(releases) == released
+
+
+def _forward_at(moment: float, before: int = PERSON) -> Callable[[float], int]:
+    return lambda now: TARGET if now >= moment else before
+
+
+def test_the_watch_gives_the_front_back_from_a_target_that_came_forward_after_input(monkeypatch, tmp_path) -> None:
+    """GnuCash makes itself active on any click, Safari at times when a
+    field of its page is set; the person's app stayed behind until they
+    took the front back themselves."""
+    watched = _Watched(monkeypatch, tmp_path, _forward_at(0.2))
+    watched.period()
+
+    focus_module._watch(TARGET)
+
+    assert watched.given == [(TARGET, PERSON, 100)]
+
+
+class _Fronts:
+    """WindowServer's SkyLight calls, noting the window each front request names."""
+
+    def __init__(self) -> None:
+        self.requested: list[int] = []
+
+    def set_front(self, psn, window: int, options: int) -> int:
+        self.requested.append(window)
+        return 0
+
+
+def test_the_front_goes_back_to_the_window_the_person_had_as_the_input_began(monkeypatch) -> None:
+    """The person's document was full screen; the target coming forward
+    left its Space, and the front went back to another window of theirs,
+    on the desktop."""
+    fronts = _Fronts()
+    answers = iter([TARGET, PERSON])
+    monkeypatch.setattr(focus_module, "_SKY", fronts)
+    monkeypatch.setattr(focus_module, "front_pid", lambda: next(answers, PERSON))
+    monkeypatch.setattr(focus_module, "_front_window", lambda pid: 1059)
+    monkeypatch.setattr(focus_module, "_psn", lambda window: "psn")
+    monkeypatch.setattr(focus_module, "_post", lambda psn, record: True)
+    monkeypatch.setattr(focus_module, "_raise_window", lambda pid: True)
+
+    assert focus_module.put_back(TARGET, PERSON, 1298)
+    assert fronts.requested == [1298]
+
+
+def _typed_meanwhile(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    watched.state.heard = 0.1
+
+
+def _switched_just_before(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Spotlight's Return, 0.4 s before the input began; the app they left
+    # showed in front again for a moment as the input began.
+    watched.state.heard = -0.4
+
+
+def _clocks_saw_them(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The clocks date the event 0.2 s before the input began, as late and
+    # early as they were seen in a virtual Mac.
+    monkeypatch.setattr(focus_module, "_since", lambda kinds: watched.clock.now + 0.2)
+
+
+def _nobody_listening(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    watched.state.hearing = None
+
+
+def _holding_a_button(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    watched.pressing = True
+
+
+def _another_process_brings_it_forward(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    focus_module.allow_front(TARGET)
+
+
+def _nothing(watched: _Watched, monkeypatch: pytest.MonkeyPatch) -> None:
+    return None
+
+
+@pytest.mark.parametrize(("front", "meanwhile"), [
+    pytest.param(_forward_at(0.2), _typed_meanwhile, id="the person typed since the input began"),
+    pytest.param(_forward_at(0.2), _switched_just_before, id="the person switched just before the input began"),
+    pytest.param(_forward_at(0.2), _clocks_saw_them, id="the HID clocks saw the person around then"),
+    pytest.param(_forward_at(0.2), _nobody_listening, id="nothing listened to the person's input"),
+    pytest.param(_forward_at(0.2), _holding_a_button, id="the person holds a mouse button down"),
+    pytest.param(lambda now: TARGET if now >= 0.2 else OTHER if now >= 0.1 else PERSON, _nothing,
+                 id="another app was in front between"),
+    pytest.param(_forward_at(0.2), _another_process_brings_it_forward,
+                 id="another harness process brings the target forward"),
+    pytest.param(_forward_at(0.8), _nothing, id="it came forward after the input's moment"),
+])
+def test_the_watch_leaves_a_front_it_cannot_be_sure_this_process_moved(
+    monkeypatch, tmp_path, front: Callable[[float], int], meanwhile,
+) -> None:
+    """The watch put the person's app back over their own switch to the
+    app the agent worked in, by cmd-tab, a click or Spotlight, and over an
+    activation another harness process asked for."""
+    watched = _Watched(monkeypatch, tmp_path, front)
+    watched.period()
+    meanwhile(watched, monkeypatch)
+
+    focus_module._watch(TARGET)
+
+    assert watched.given == []

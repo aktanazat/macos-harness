@@ -2242,21 +2242,29 @@ class MacOS:
         target_pid: int,
         operation: str,
     ) -> None:
+        """Raise `FocusChangedError` once ``target_pid``, behind ``before``
+        when the input began, has come to the front, which input to a pid
+        never does by itself: the app made itself active, as GnuCash does on
+        a click. ``before`` gets the front back when nothing says anyone
+        else moved it (`_focus.give_back`, ``front_restored``); the input
+        still stops, having landed."""
+        if before is None or int(before["pid"]) == target_pid:
+            return
         after = self._frontmost_app()
-        if (
-            before is not None
-            and int(before["pid"]) != target_pid
-            and after is not None
-            and int(after["pid"]) == target_pid
-        ):
-            raise FocusChangedError(
-                f"{after['name']} became frontmost during {operation}; stopped",
-                details={
-                    "operation": operation,
-                    "target_pid": target_pid,
-                    "frontmost": after,
-                },
-            )
+        if (after is None or int(after["pid"]) != target_pid) and _focus.front_pid() != target_pid:
+            return
+        restored = _focus.give_back(target_pid)
+        name = after["name"] if after is not None and int(after["pid"]) == target_pid else f"pid {target_pid}"
+        raise FocusChangedError(
+            f"{name} became frontmost during {operation}; stopped"
+            + (f", and {before['name']} was put back in front" if restored else ""),
+            details={
+                "operation": operation,
+                "target_pid": target_pid,
+                "frontmost": before if restored else after,
+                "front_restored": restored,
+            },
+        )
 
     @contextmanager
     def _keeping_front(
@@ -5146,22 +5154,29 @@ class MacOS:
                 # this directly; a client-side ax_wait traversal first
                 # would just be a second, redundant round trip for the
                 # same uniqueness check the agent already performs.
-                match = self._native_press(
-                    client,
-                    pid=target_pid,
-                    search_key=search_key,
-                    text=text,
-                    exact=exact,
-                    visible_only=visible_only,
-                    direction=direction.casefold(),
-                    immediate_descendants_only=immediate_descendants_only,
-                    attributes=attributes,
-                    max_nodes=max_nodes,
-                    timeout=timeout,
-                    deadline=deadline,
-                    single_attempt=single_attempt,
-                    interval=interval,
-                )
+                with self._keeping_front(target_pid, self._frontmost_app(), menus=True) as front:
+                    try:
+                        match = self._native_press(
+                            client,
+                            pid=target_pid,
+                            search_key=search_key,
+                            text=text,
+                            exact=exact,
+                            visible_only=visible_only,
+                            direction=direction.casefold(),
+                            immediate_descendants_only=immediate_descendants_only,
+                            attributes=attributes,
+                            max_nodes=max_nodes,
+                            timeout=timeout,
+                            deadline=deadline,
+                            single_attempt=single_attempt,
+                            interval=interval,
+                        )
+                    except FocusChangedError:
+                        # The agent saw the target come forward: give the
+                        # person's app the front back, as the guard here does.
+                        self._guard_focus(front, target_pid, "AX press")
+                        raise
                 self._pulse_element_pointer(self._show_element_pointer(match))
                 return match
 

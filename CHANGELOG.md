@@ -463,6 +463,15 @@ follows [Semantic Versioning](https://semver.org/).
   that input began; a menu the person opens in that app themselves keeps
   their keys. The person is the app in front as the input begins, read
   then from WindowServer, from any thread.
+- An app that brings itself forward during an input or half a second
+  after it, as GnuCash does on any click, gives the front back to the app
+  that had it, to the window it had in front, once the HID system's clocks
+  show the person did nothing from a second before the input began, about
+  half a second later; it kept the front until the person took it back.
+  No other app may have been in front between, and none another harness
+  process brings forward is touched: a switch of the person's own is never
+  undone. The input still stops with `FocusChangedError`, whose details
+  say `front_restored`.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.
