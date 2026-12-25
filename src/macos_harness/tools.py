@@ -77,8 +77,8 @@ _MODIFIERS: Schema = {
 }
 _EXPECT = _condition("Checked in the app after the action.")
 _AFTER: Schema = {
-    "enum": ["changes", "see", "none"],
-    "description": "What comes back with the result: what changed (default), a picture, or nothing.",
+    "enum": ["changes", "see", "film", "none"],
+    "description": "What comes back: what changed (default), a picture, what changed and a sheet of before, during and after, or nothing.",
 }
 _BOX: Schema = {
     "type": "object",
@@ -261,7 +261,8 @@ TOOLS: tuple[Tool, ...] = (
             "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
             "description": "More screens, each shown in turn and printed.",
         },
-        "timeout": {**_TIMEOUT, "description": "Seconds each screen may take."}, "after": _AFTER,
+        "timeout": {**_TIMEOUT, "description": "Seconds each screen may take."},
+        "after": {"enum": ["changes", "see", "none"], "description": "see pictures each screen too."},
     }, ("screen",), approval="write"),
     Tool("tour", "Tour screens", "Picture many screens of a Mac app and say what changed since the last build, or here one window to its end.", {
         "screens": {
@@ -332,7 +333,7 @@ TOOLS: tuple[Tool, ...] = (
 # The options each tool's one line shows, within the 200 bytes omp shows
 # of it: those agents reach for, so that none costs a `--help` turn. Each line
 # goes into every session that has the Mac tools, so the rest stay in --help.
-_AFTER_SHOWN = "[--after see]"
+_AFTER_SHOWN = "[--after see|film]"
 SHOWN = {
     "see": "[--window-id N] [--path ABS] [--display N] [--zoom N]",
     "state": "[--query TEXT] [--window-id N] [--no-diff]",

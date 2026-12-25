@@ -607,8 +607,16 @@ def test_each_tools_one_line_shows_how_to_call_it_within_what_omp_shows() -> Non
 
 @pytest.mark.parametrize(("tool", "option"), [
     ("mac_tour", "--here"),
+    ("mac_press", "film"), ("mac_steps", "film"),
 ])
 def test_the_new_options_are_found_without_help(tool: str, option: str) -> None:
     from macos_harness.tools import TOOLS
 
     assert option in next(each for each in TOOLS if each.name == tool).to_json()["description"]
+
+
+def test_goto_offers_no_film() -> None:
+    """goto takes pictures of its own with after see; film would do nothing there."""
+    from macos_harness.tools import BY_VERB
+
+    assert "film" not in BY_VERB["goto"].schema()["properties"]["after"]["enum"]

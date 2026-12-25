@@ -605,3 +605,100 @@ def test_one_window_is_not_scrolled_while_the_person_works_or_a_route_records(dr
     with pytest.raises(MacOSError, match="by-hand|recording"):
         worker.run(session, {"verb": "tour", "app": 7, "agent_id": "agent", "args": {"here": True}})
     assert drawn.offset == 0.0
+
+
+def _seeing(drawn: _Drawn) -> None:
+    """The drawn house with `MacOS.see` and its change checks working on its pictures."""
+    drawn.windows = lambda app, **_: [{"window_id": 1, "on_screen": True, "layer": 0, "title": "App", "pid": 7, "owner": "House"}]
+    drawn._ready_windows = lambda running, info, timeout: drawn.windows(7)
+    drawn._ensure_screen_recording = lambda: None
+    drawn._described_window = lambda window_id: drawn.windows(7)[0]
+    image = drawn._window_image
+    drawn._window_image = lambda window, **how: SimpleNamespace(**vars(image(window, **how)), on_screen=True, captured_at=time.time())
+
+
+@pytest.mark.parametrize("after", ["changes", "film"])
+def test_an_action_whose_only_effect_is_pixels_is_told_so_filmed_or_not(drawn: _Drawn, after: str) -> None:
+    """A filmed frame once became the picture the change check measured from, so a click that worked was told as dropped."""
+    _seeing(drawn)
+    str(drawn.state(7))
+    time.sleep(1.1)  # the agent's last picture is old, as between turns
+
+    def click(states: dict) -> dict[str, object]:
+        drawn._hold_before_input(7)
+        drawn.paint["home", ""] = (60, 40, 30, 30, 40)
+        return {"summary": "click sent", "receipt": {"op": "click", "target": {"app": {"pid": 7}}, "request": {}}}
+
+    reply = worker.observed(drawn, 7, None, after, click)
+
+    assert "picture did" in reply["text"] and "drops most clicks" not in reply["text"]
+    if after == "film":
+        sheet = reply["text"].rpartition("on one sheet: ")[2].rstrip(".")
+        assert Path(sheet).exists() and len(list(Path(sheet).parent.glob("[0-9].png"))) == 3
+
+
+def test_a_filmed_batch_comes_back_with_before_and_after_on_one_sheet(drawn: _Drawn, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agents took a picture, acted, and took another 564 times since September, a turn each."""
+    _seeing(drawn)
+    taken: list[str] = []
+    image = drawn._window_image
+    drawn._window_image = lambda window, **how: (taken.append(drawn.now), image(window, **how))[1]
+
+    def steps(mac: object, app: object, values: object, looks: object) -> dict[str, object]:
+        drawn.now = "tasks"
+        return {"steps": {"receipts": [], "status": "done", "changes": ""}, "summary": "1 steps done"}
+
+    monkeypatch.setattr(worker, "steps", steps)
+    reply = worker.batch(worker.Session(), drawn, 7, {"steps": [{"op": "press", "title": "Tasks"}], "after": "film"})
+
+    assert taken[0] == "home" and taken[-1] == "tasks"
+    assert reply["image"] in reply["text"] and Path(reply["image"]).exists()
+
+
+def _closing(drawn: _Drawn) -> list[int]:
+    """The drawn house whose window goes away with the input, as Send, Save or Close does."""
+    _seeing(drawn)
+    closed: list[int] = []
+    image, seen = drawn._window_image, drawn.see
+
+    def shoot(window: int, **how: object) -> object:
+        if closed:
+            raise MacOSError("window 1 is gone")
+        return image(window, **how)
+
+    def see(app: object, **how: object) -> dict[str, object]:
+        if closed:
+            raise MacOSError("window 1 is gone")
+        return seen(app, **how)
+
+    drawn._window_image, drawn.see = shoot, see
+    return closed
+
+
+@pytest.mark.parametrize("after", ["film"])
+def test_an_action_that_closes_its_window_still_comes_back_with_its_receipt(drawn: _Drawn, after: str) -> None:
+    """A picture of the closed window raised, and the agent, given no receipt, might press Send again."""
+    closed = _closing(drawn)
+
+    def send(states: dict) -> dict[str, object]:
+        closed.append(1)
+        return {"summary": "press sent", "receipt": {"op": "press", "target": {"app": {"pid": 7}}, "request": {}}}
+
+    reply = worker.observed(drawn, 7, None, after, send)
+
+    assert reply["receipt"]["op"] == "press" and reply["text"].startswith("press sent")
+    assert ("Not pictured: just after (window 1 is gone), settled" if after == "film" else "No picture after it: window 1 is gone") in reply["text"]
+
+
+@pytest.mark.parametrize("after", ["film"])
+def test_a_batch_that_closes_its_window_still_comes_back_with_what_it_did(drawn: _Drawn, after: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    closed = _closing(drawn)
+
+    def steps(mac: object, app: object, values: object, looks: object) -> dict[str, object]:
+        closed.append(1)
+        return {"steps": {"receipts": [], "status": "done", "changes": ""}, "summary": "2 steps done"}
+
+    monkeypatch.setattr(worker, "steps", steps)
+    reply = worker.batch(worker.Session(), drawn, 7, {"steps": [{"op": "press", "title": "Send"}], "after": after})
+
+    assert reply["text"].startswith("2 steps done") and "window 1 is gone" in reply["text"]

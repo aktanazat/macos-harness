@@ -634,6 +634,9 @@ def observed(
     before = look(mac, app, window_id)
     if isinstance(before, AppState):
         states[window_id] = before
+    filming = Filming.of(mac, window_id, before) if after == "film" else None
+    if filming is not None:
+        filming.take("before")
     with AppChanges(_QUIET) as changes:
         with contextlib.suppress(MacOSError):
             changes.follow(int(mac.status(app)["app"]["pid"]))
@@ -646,11 +649,17 @@ def observed(
             settle(changes)
             exc.changes = report(mac, app, window_id, before, pixels=False)[0]
             raise
+        if filming is not None:
+            filming.take("just after")
         settle(changes)
     if after == "see":
         text, picture, now = "", see(mac, app), look(mac, app, None)
     else:
         text, picture, now = report(mac, app, window_id, before)
+    if filming is not None:
+        filming.take("settled")
+        picture = filming.sheet()
+        text = "\n".join(part for part in (text, filming.told("Before, just after and once settled", picture)) if part)
     learn(before, reply, now)
     reply["text"] = "\n".join(part for part in (reply["summary"], text, _ignored(mac, reply) if "No change" in text else "") if part)
     if picture is not None:
@@ -792,6 +801,52 @@ def glance(mac: MacOS, app: str | int, state: AppState | MacOSError, text: str) 
 
 def see(mac: MacOS, app: str | int) -> str:
     return mac.see(app)["path"]
+
+
+
+@dataclass
+class Filming:
+    """Pictures of one window through an action, as one sheet: proof of what it
+    did, where agents took a picture before it and another after, a turn each.
+    Rendered past `MacOS.see`, whose pictures are the ones a later check for
+    a change measures from."""
+
+    mac: MacOS
+    window: int
+    folder: Path
+    frames: list[tuple[str, Path]] = field(default_factory=list)
+    missed: list[str] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, mac: MacOS, window_id: int | None, before: AppState | MacOSError) -> Filming:
+        window = window_id if window_id is not None or not isinstance(before, AppState) else before.window_id
+        if window is None:
+            raise MacOSError("This window has no window_id to film; after see pictures it", code=ErrorCode.UNSUPPORTED_OP)
+        return cls(mac, window, Path(tempfile.mkdtemp(prefix="macos-harness-film-")))
+
+    def take(self, name: str) -> None:
+        """Keep one frame, or name it as missed: an action that closes its own
+        window, as Send or Save does, leaves nothing to picture after it, and
+        its reply must still come back."""
+        from .capture import write_png
+
+        path = self.folder / f"{len(self.frames)}.png"
+        try:
+            write_png(self.mac._window_image(self.window, max_width=None, max_height=None).image, path)
+        except MacOSError as exc:
+            self.missed.append(f"{name} ({str(exc).rstrip('.')})")
+            return
+        self.frames.append((name, path))
+
+    def sheet(self) -> str | None:
+        from .tour import overview
+
+        return str(overview(self.frames, self.folder)[0]) if self.frames else None
+
+    def told(self, which: str, sheet: str | None) -> str:
+        shown = f"{which}, on one sheet: {sheet}." if sheet is not None else ""
+        gone = f"Not pictured: {', '.join(self.missed)}." if self.missed else ""
+        return " ".join(part for part in (shown, gone) if part)
 
 
 def prompts() -> list[str]:
@@ -1027,6 +1082,9 @@ def shortcut(session: Session, mac: MacOS, app: str | int | None, values: dict[s
 def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
     after = values.pop("after", None)
     before = look(mac, app, None)
+    filming = Filming.of(mac, None, before) if after == "film" else None
+    if filming is not None:
+        filming.take("before")
     looks: dict[int, AppState] = {}
     try:
         result = steps(mac, app, values, looks)
@@ -1055,6 +1113,11 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     reply = {**result, "failed": failed, "text": text}
     if after == "see" and not failed:
         reply["image"] = see(mac, app)
+    if filming is not None:
+        filming.take("after")
+        if (sheet := filming.sheet()) is not None:
+            reply["image"] = sheet
+        reply["text"] += f"\n{filming.told('Before and after', sheet)}"
     return reply
 
 
