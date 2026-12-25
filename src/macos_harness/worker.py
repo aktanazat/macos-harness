@@ -906,7 +906,7 @@ def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) 
         state = look(mac, app, arrival.window_id, diff=False)
         arrivals.append(vars(arrival))
         front = next((each["window_id"] for each in mac.windows(way.pid) if each["on_screen"] and each["layer"] == 0), None)
-        behind = f" Another window of the app is in front of it: look at this one with window_id {arrival.window_id}." if (
+        behind = f" Another window of the app covers it; the text below is this one's, read all the same, and other calls reach it with window_id {arrival.window_id}." if (
             arrival.ok and arrival.window_id != front and values.get("after") != "see"
         ) else ""
         shown.append((f"{arrived(arrival)}{behind}", str(state).split("\n")))

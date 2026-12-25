@@ -222,8 +222,8 @@ def test_a_screen_behind_another_window_of_the_app_is_told_with_how_to_look_at_i
     del mac.windows
     front = worker.go(worker.Session(), mac, 7, {"screen": "People"})["text"]
 
-    assert "in front of it: look at this one with window_id 1" in behind
-    assert "in front of it" not in front
+    assert "covers it; the text below is this one's, read all the same, and other calls reach it with window_id 1" in behind
+    assert "covers it" not in front
 
 
 def _long_sidebar(mac: _House) -> None:
