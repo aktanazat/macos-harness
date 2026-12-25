@@ -26,6 +26,8 @@ follows [Semantic Versioning](https://semver.org/).
 - The reply to every typed action says what changed in the app, with a picture
   when only the picture changed. An id refused before anything was sent comes
   back with the window as the agent has not yet seen it, to pick again from.
+- `mac_set` of text into a field that takes no keyboard focus, as fields of an
+  app behind others often do, sets its value through Accessibility and says so.
 - `mac.scroll`, `mac.drag`, `mac.ax.set` and `mac.ax.perform` return what
   they did instead of nothing: the window and whether the app was in
   front; `scroll` also whether the scroll bars under the point moved

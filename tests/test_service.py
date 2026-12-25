@@ -534,3 +534,50 @@ def _alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+class _Field:
+    """An app whose text field takes focus or not, and whose value can be set."""
+
+    def __init__(self, failure: dict[str, object], *, settable: bool = True) -> None:
+        self.failure, self.value, self.settable = failure, None, settable
+        receipt = SimpleNamespace(op="set", duration_s=0.01, to_json=lambda: {"op": "set"})
+        field = self
+
+        def fill(value: str, *, app: str, element: object) -> None:
+            raise MacOSError("fill could not confirm field focus within its deadline", details=field.failure)
+
+        def put(value: str, *, app: str, element: object) -> SimpleNamespace:
+            if not field.settable:
+                raise MacOSError("AXValue did not converge to the requested value after set")
+            field.value = value
+            return receipt
+
+        self.do = SimpleNamespace(fill=fill, set=put, toggle=None)
+
+
+@pytest.mark.parametrize(("failure", "set_instead"), [
+    pytest.param({"stage": "field focus", "reason": "nothing_typed"}, True, id="took no focus"),
+    pytest.param({"stage": "text readback"}, False, id="typed but read back otherwise"),
+    pytest.param({"stage": "field focus"}, False, id="something may have been typed"),
+])
+def test_a_field_that_takes_no_focus_gets_its_value_set_instead(failure: dict[str, object], set_instead: bool) -> None:
+    """Cua bench: 55 sets failed on focus in apps behind others, each retried blindly, 12.6 s lost a time."""
+    mac = _Field(failure)
+    values = {"value": "LHP-C17", "element": {"role": "AXTextField"}}
+    if set_instead:
+        reply = worker.act(mac, "Chat", "set", values, None, {})
+        assert mac.value == "LHP-C17" and "set through Accessibility" in reply["summary"]
+        # A click is what macOS drops in an app behind others, the very case here.
+        assert "mac_click" not in reply["summary"]
+    else:
+        with pytest.raises(MacOSError, match="field focus"):
+            worker.act(mac, "Chat", "set", values, None, {})
+        assert mac.value is None
+
+
+def test_a_field_that_takes_neither_focus_nor_a_set_value_says_both() -> None:
+    """In Safari a web field that drops focus also keeps its text through a set; the agent read only the set's error."""
+    mac = _Field({"stage": "field focus", "reason": "nothing_typed"}, settable=False)
+    with pytest.raises(MacOSError, match="AXValue did not converge.*took no keyboard focus.*did not take either"):
+        worker.act(mac, "Safari", "set", {"value": "C-17", "element": {"role": "AXTextField"}}, None, {})

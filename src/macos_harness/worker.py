@@ -549,7 +549,20 @@ def act(
         value = values.pop("value")
         if expect is not None:
             values["postcondition"] = postcondition(expect)
-        return received(do(value, app=app, **values), checked=expect is not None)
+        try:
+            return received(do(value, app=app, **values), checked=expect is not None)
+        except MacOSError as exc:
+            if do != mac.do.fill or exc.details.get("stage") != "field focus" or exc.details.get("reason") != "nothing_typed":
+                raise
+        # Fields of an app behind others often take no keyboard focus; agents
+        # sent the same set again and again until its turns ran out.
+        try:
+            reply = received(mac.do.set(value, app=app, **values), checked=expect is not None)
+        except MacOSError as exc:
+            # WebKit takes the set and keeps its own text: the field is as it was.
+            raise annotated(exc, _UNSETTABLE) from exc
+        reply["summary"] = f"{_UNFOCUSED} {reply['summary']}"
+        return reply
     if do is None:
         # A raw verb has no receipt; an expectation is then checked on its own.
         result = getattr(mac, verb)(app=app, **values)
@@ -569,6 +582,17 @@ def received(receipt: Receipt, *, checked: bool) -> dict[str, object]:
 
 def _is_text_area(element: object) -> bool:
     return isinstance(element, dict) and element.get("role") == "AXTextArea"
+
+
+_UNSETTABLE = (
+    "This field took no keyboard focus, so fill typed nothing, and setting its value through Accessibility did "
+    "not take either. Typing into it needs the app in front"
+)
+_UNFOCUSED = (
+    "This field took no keyboard focus, as fields of an app behind others often do, so its value was set "
+    "through Accessibility instead, which some apps, native ones and web pages alike, never take into their own "
+    "copy. Check that the app acts on the new text before relying on it; typing it needs the app in front."
+)
 
 
 VERBS = {"menu": "menu_search"}
