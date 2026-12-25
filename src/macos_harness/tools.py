@@ -152,7 +152,8 @@ def _acting(verb: str, label: str, description: str, properties: Schema, *requir
 _STEP: Schema = {
     "type": "object",
     "properties": {
-        "op": {"enum": ["press", "click", "type", "key", "menu", "paste", "open_files", "expect"]},
+        "op": {"enum": ["press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect"]},
+        "value": {"type": ["string", "number", "boolean"], "description": "set: as mac_set takes it."},
         **_SELECTORS, **_POINT,
         "state_id": _STATE_ID, "window_id": _WINDOW, "element": _ELEMENT, "button": _BUTTON,
         "clicks": _CLICKS, "modifiers": _MODIFIERS, "key": {"type": "string", "minLength": 1},

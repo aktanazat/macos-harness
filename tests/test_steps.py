@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import shutil
 
 import pytest
@@ -103,3 +104,42 @@ def test_a_steps_control_is_found_on_its_turn_after_the_steps_before_it() -> Non
     shutil.rmtree(result.strip[-1].parent)
 
     assert (pressed_when_found, result.stopped_at, len(host.press_calls)) == ([1], 1, 1)
+
+
+def test_a_form_is_filled_in_one_batch_each_field_set_as_mac_set_sets_it() -> None:
+    """Agents filled forms field by field, a turn or more each: 76 forms in the logs since September."""
+    from types import SimpleNamespace
+
+    from macos_harness import worker
+
+    sent: list[list[dict[str, object]]] = []
+
+    def steps(calls: list[dict[str, object]], app: str) -> SimpleNamespace:
+        sent.append(calls)
+        return SimpleNamespace(to_json=dict, __str__=lambda self: "done")
+
+    mac = SimpleNamespace(do=SimpleNamespace(steps=steps))
+    form = [
+        {"op": "set", "text": "Name", "value": "Pier Survey"},
+        {"op": "set", "text": "Notes", "value": "one\ntwo"},
+        {"op": "set", "text": "Urgent", "value": True},
+        {"op": "set", "text": "Seats", "value": 4},
+    ]
+    worker.steps(mac, "Form", {"steps": form}, {})
+
+    assert [(call["op"], call.get("value", call.get("desired"))) for call in sent[0]] == [
+        ("fill", "Pier Survey"), ("set", "one\ntwo"), ("toggle", True), ("set", 4),
+    ]
+    for call in sent[0]:
+        arguments = {key: value for key, value in call.items() if key != "op"}
+        inspect.signature(getattr(Operations, call["op"])).bind(None, app="Form", **arguments)
+
+
+def test_a_form_step_with_no_value_stops_the_batch_before_anything_is_sent() -> None:
+    from types import SimpleNamespace
+
+    from macos_harness import worker
+
+    mac = SimpleNamespace(do=SimpleNamespace(steps=lambda calls, app: pytest.fail("sent")))
+    with pytest.raises(MacOSError, match=r"steps\[1\] sets no value"):
+        worker.steps(mac, "Form", {"steps": [{"op": "set", "text": "Name", "value": "Ann"}, {"op": "set", "text": "Notes"}]}, {})

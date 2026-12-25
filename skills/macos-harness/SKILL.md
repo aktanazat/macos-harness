@@ -16,7 +16,7 @@ mac_tour App  # picture every screen; what changed since the last build
 mac_press App --state-id 12  # or --title "Whole label", or --text words
 mac_set App "new text" --state-id 7  # a field; true/false a checkbox; a number a slider
 mac_type App "text"; mac_key App cmd+s --repeat 1; mac_menu App "File > Export"
-mac_steps App -j '{"steps":[{"op":"press","state_id":12},{"op":"key","key":"return"},{"op":"type","text":"hi"}]}'
+mac_steps App -j '{"steps":[{"op":"set","state_id":7,"value":"Ann"},{"op":"key","key":"return"}]}'
 mac_wait App -j '{"for":{"state":"present","text":"Done"},"timeout":60}'
 mac_see App; mac_windows App; mac_open_files App -j '{"files":["/abs/path"]}'
 mac_scroll App -j '{"delta_y":-600}'

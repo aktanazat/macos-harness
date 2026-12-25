@@ -56,7 +56,7 @@ DATA = {
     "query_sqlite": {"path", "sql", "params", "immutable"},
     "wait_file": {"path", "contains", "since", "timeout"},
 }
-STEP_OPS = {"press", "click", "type", "key", "menu", "paste", "open_files", "expect"}
+STEP_OPS = {"press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect"}
 SCRIPTABLE = "This app is scriptable: prefer one mac_script to a series of clicks"
 # An input's first visible effect came within 62 ms in 360 trials (`ops`), and a
 # sheet or view that animates in follows within a quarter second. An app that
@@ -301,6 +301,15 @@ def steps(
                 args.pop(name, None)
         if expect is not None:
             args["postcondition"] = postcondition(expect)
+        if op == "set":
+            # A form's fields in one call, each read back as `act` sets one.
+            if "value" not in args:
+                raise MacOSError(f"steps[{index}] sets no value; nothing was sent", code=ErrorCode.BAD_REQUEST)
+            value = args.pop("value")
+            op, key = {bool: ("toggle", "desired"), str: ("fill", "value")}.get(type(value), ("set", "value"))
+            if op == "fill" and "\n" in value:
+                op = "set"
+            args[key] = value
         calls.append({"op": "menu_search" if op == "menu" else op, **args})
     result = mac.do.steps(calls, app=app)
     return {"steps": result.to_json(), "summary": str(result)}
