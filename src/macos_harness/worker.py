@@ -480,6 +480,10 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
     if mac is None:
         mac = session.macs[agent_id] = MacOS(agent_id=agent_id)
         mac.before_input_store = ServicePictures()
+    if isinstance(app, str) and verb in ON_ONE_PROCESS:
+        # Found by name, an app is looked for among every running one, 15 ms
+        # each time; an action asked for it five or six times.
+        app = int(mac.status(app)["app"]["pid"])
     if verb == "route":
         reply = shown_route(route(session, mac, agent_id, app, values))
         if "run" in reply and not reply["failed"]:
@@ -592,6 +596,14 @@ _UNFOCUSED = (
     "This field took no keyboard focus, as fields of an app behind others often do, so its value was set "
     "through Accessibility instead, which some apps, native ones and web pages alike, never take into their own "
     "copy. Check that the app acts on the new text before relying on it; typing it needs the app in front."
+)
+
+
+# Verbs whose app stays the one process for the whole call. A tour starts the
+# app again; launch, windows, script, sdef and route take one that may not run;
+# see looks the app up once, and by its name warns of a second copy.
+ON_ONE_PROCESS = frozenset(
+    {tool.verb for tool in BY_VERB.values() if tool.acts} | {"wait", "state", "query", "menus", "steps", "goto"}
 )
 
 

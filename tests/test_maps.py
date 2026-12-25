@@ -301,6 +301,36 @@ def test_an_id_refused_before_anything_is_sent_comes_back_with_the_window_to_pic
     assert worker.held(mac, 7, option, window)["title"] == "Tasks option 0"
 
 
+@pytest.mark.parametrize(("verb", "args"), [("state", {}), ("goto", {"screen": "Tasks"})])
+def test_a_call_looks_for_its_app_by_name_once(house, verb: str, args: dict[str, object]) -> None:
+    """Each look for an app by name walks every running app, 15 ms; an action did it five or six times."""
+    mac, _ = house
+    asked: list[object] = []
+    status, resolve = mac.status, mac._resolve_app
+    mac.status = lambda app: (asked.append(app), status(app))[1]
+    mac._resolve_app = lambda app: (asked.append(app), resolve(app))[1]
+    session = worker.Session(macs={"agent": mac})
+
+    worker.run(session, {"verb": verb, "app": "House", "agent_id": "agent", "args": args})
+
+    assert [app for app in asked if isinstance(app, str)] == ["House"]
+
+
+@pytest.mark.parametrize("verb", ["see", "tour", "launch", "windows", "script", "sdef", "route"])
+def test_a_call_that_may_start_the_app_or_warn_of_a_copy_keeps_its_name(house, verb: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A tour starts the app again and launch one not running; see by name warns of a second copy, by pid it cannot."""
+    mac, _ = house
+    given: list[object] = []
+    monkeypatch.setitem(worker.READS, verb, lambda session, mac, app, values: (given.append(app), {"text": ""})[1])
+    monkeypatch.setattr(worker, "route", lambda session, mac, agent, app, values: (given.append(app), {})[1])
+    monkeypatch.setattr(worker, "shown_route", lambda reply: {**reply, "text": ""})
+    args = {"action": "list"} if verb == "route" else {"source": "1"} if verb == "script" else {}
+
+    worker.run(worker.Session(macs={"agent": mac}), {"verb": verb, "app": "House", "agent_id": "agent", "args": args})
+
+    assert given == ["House"]
+
+
 def test_going_where_the_app_already_is_sends_nothing(house) -> None:
     mac, guide = house
 
