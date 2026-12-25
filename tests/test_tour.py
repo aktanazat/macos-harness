@@ -675,7 +675,7 @@ def _closing(drawn: _Drawn) -> list[int]:
     return closed
 
 
-@pytest.mark.parametrize("after", ["film"])
+@pytest.mark.parametrize("after", ["film", "see"])
 def test_an_action_that_closes_its_window_still_comes_back_with_its_receipt(drawn: _Drawn, after: str) -> None:
     """A picture of the closed window raised, and the agent, given no receipt, might press Send again."""
     closed = _closing(drawn)
@@ -690,7 +690,7 @@ def test_an_action_that_closes_its_window_still_comes_back_with_its_receipt(draw
     assert ("Not pictured: just after (window 1 is gone), settled" if after == "film" else "No picture after it: window 1 is gone") in reply["text"]
 
 
-@pytest.mark.parametrize("after", ["film"])
+@pytest.mark.parametrize("after", ["film", "see"])
 def test_a_batch_that_closes_its_window_still_comes_back_with_what_it_did(drawn: _Drawn, after: str, monkeypatch: pytest.MonkeyPatch) -> None:
     closed = _closing(drawn)
 

@@ -653,7 +653,8 @@ def observed(
             filming.take("just after")
         settle(changes)
     if after == "see":
-        text, picture, now = "", see(mac, app), look(mac, app, None)
+        picture, text = sent_picture(mac, app)
+        now = look(mac, app, None)
     else:
         text, picture, now = report(mac, app, window_id, before)
     if filming is not None:
@@ -802,6 +803,14 @@ def glance(mac: MacOS, app: str | int, state: AppState | MacOSError, text: str) 
 def see(mac: MacOS, app: str | int) -> str:
     return mac.see(app)["path"]
 
+
+def sent_picture(mac: MacOS, app: str | int) -> tuple[str | None, str]:
+    """A picture after input was sent, or why there is none: an action that
+    closed its window leaves none, and its receipt must still come back."""
+    try:
+        return see(mac, app), ""
+    except MacOSError as exc:
+        return None, f"No picture after it: {str(exc).rstrip('.')}."
 
 
 @dataclass
@@ -1180,7 +1189,10 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     text = "\n".join([summary, *(prompts() if failed else ())])
     reply = {**result, "failed": failed, "text": text}
     if after == "see" and not failed:
-        reply["image"] = see(mac, app)
+        picture, why = sent_picture(mac, app)
+        reply["text"] = "\n".join(part for part in (reply["text"], why) if part)
+        if picture is not None:
+            reply["image"] = picture
     if filming is not None:
         filming.take("after")
         if (sheet := filming.sheet()) is not None:
