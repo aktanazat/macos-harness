@@ -584,3 +584,22 @@ def test_repl_return_reaps_its_retained_mac(monkeypatch, pointer_children, endin
     assert pointer_children[0].returncode == 0
 
 
+
+
+def test_each_tools_one_line_shows_how_to_call_it_within_what_omp_shows() -> None:
+    """A fifth of agents' Mac turns were `mac_<tool> --help`: the line omp shows said what a tool does, not how."""
+    from macos_harness.tools import SHOWN, TOOLS
+
+    assert set(SHOWN) == {tool.verb for tool in TOOLS}
+    for tool in TOOLS:
+        line = tool.to_json()["description"]
+        call = line.partition(" Shell: ")[2].split(" [")[0].split()
+        schema = tool.schema()
+        # omp cuts what it shows of a tool command at 200 bytes.
+        assert len(line.encode()) <= 200, tool.name
+        assert call[0] == tool.name
+        plain = [word for word in call[1:] if not word.startswith(("'", "-j"))]
+        wanted = [name.upper() for name in schema["required"] if schema["properties"][name].get("type") not in ("array", "object")]
+        assert plain == wanted, tool.name
+        for flag in re.findall(r"--(?:no-)?([a-z][a-z-]*)", line.partition(" Shell: ")[2]):
+            assert flag.replace("-", "_") in schema["properties"], (tool.name, flag)

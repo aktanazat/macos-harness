@@ -124,9 +124,23 @@ class Tool:
             )
         return self._schema
 
+    def usage(self) -> str:
+        """How a shell calls it, as omp's tool commands read their arguments:
+        required plain values in order, then the options agents need (`SHOWN`)."""
+        schema = self.schema()
+        properties, required = schema["properties"], schema["required"]
+        words = [self.name]
+        for name in required:
+            kind = properties[name].get("type")
+            words.append(f"-j '{{\"{name}\":[…]}}'" if kind in ("array", "object") else name.upper())
+        return " ".join([*words, SHOWN[self.verb]]).rstrip()
+
     def to_json(self) -> dict[str, JSONValue]:
+        # The usage leads the description's one line, which omp shows for a tool
+        # command: agents spent a fifth of their Mac turns on `--help` without it.
         return {
-            "name": self.name, "verb": self.verb, "label": self.label, "description": self.description,
+            "name": self.name, "verb": self.verb, "label": self.label,
+            "description": f"{self.description} Shell: {self.usage()}",
             "approval": self.approval, "acts": self.acts, "app": self.app, "inputSchema": self.schema(),
         }
 
@@ -310,4 +324,37 @@ TOOLS: tuple[Tool, ...] = (
         "reason": {"enum": ["authentication_required", "account_recovery_required"]},
     }, ("reason",)),
 )
+# The options each tool's one line shows, within the 200 bytes omp shows
+# of it: those agents reach for, so that none costs a `--help` turn. Each line
+# goes into every session that has the Mac tools, so the rest stay in --help.
+_AFTER_SHOWN = "[--after see]"
+SHOWN = {
+    "see": "[--window-id N] [--path ABS] [--display N] [--zoom N]",
+    "state": "[--query TEXT] [--window-id N] [--no-diff]",
+    "query": "[--text TEXT] [--role AXRole] [--limit N]",
+    "windows": "[--all-layers]",
+    "launch": "[--no-window]",
+    "press": f"[--state-id N] [--title TEXT] [--text TEXT] [--window-id N] {_AFTER_SHOWN}",
+    "click": f"[--state-id N] [--x N --y N] [--window-id N] {_AFTER_SHOWN}",
+    "hover": "[--state-id N] [--x N --y N]",
+    "drag": "[--window-id N]",
+    "scroll": "[--x N --y N] [--window-id N]",
+    "type": f"[--window-id N] {_AFTER_SHOWN}",
+    "key": f"[--repeat N] [--window-id N] {_AFTER_SHOWN}",
+    "set": f"[--state-id N] [--title TEXT] [--window-id N] {_AFTER_SHOWN}",
+    "wait": "[--for.state present|gone --for.text TEXT] [--timeout N]",
+    "menus": "",
+    "menu": _AFTER_SHOWN,
+    "paste": "[--text TEXT] [--tsv TEXT]",
+    "open_files": "",
+    "steps": _AFTER_SHOWN,
+    "goto": "[--then SCREEN]... [--after see]",
+    "tour": "[--screens NAME]... [--looks NAME]...",
+    "script": "[--language JavaScript]",
+    "route": "[--name NAME]",
+    "sdef": "",
+    "data": "[--query TEXT] [--path ABS]",
+    "shortcut": "[--input PATH]...",
+    "handoff": "",
+}
 BY_VERB = {tool.verb: tool for tool in TOOLS}

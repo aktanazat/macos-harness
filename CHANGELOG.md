@@ -29,6 +29,8 @@ follows [Semantic Versioning](https://semver.org/).
 - `mac_set` of text into a field that takes no keyboard focus, as fields of an
   app behind others often do, sets its value through Accessibility and says so.
 - `mac_see` takes `path`, an absolute one, where it writes the picture.
+- Each tool's description ends with how a shell calls it, within the 200
+  bytes omp shows for a tool command.
 - `mac.scroll`, `mac.drag`, `mac.ax.set` and `mac.ax.perform` return what
   they did instead of nothing: the window and whether the app was in
   front; `scroll` also whether the scroll bars under the point moved
