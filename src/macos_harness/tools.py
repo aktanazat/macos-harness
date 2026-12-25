@@ -263,7 +263,7 @@ TOOLS: tuple[Tool, ...] = (
         },
         "timeout": {**_TIMEOUT, "description": "Seconds each screen may take."}, "after": _AFTER,
     }, ("screen",), approval="write"),
-    Tool("tour", "Tour screens", "Picture many screens of a Mac app and say what changed since the last build.", {
+    Tool("tour", "Tour screens", "Picture many screens of a Mac app and say what changed since the last build, or here one window to its end.", {
         "screens": {
             "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
             "description": "Names as mac_goto takes them; unset, every known screen.",
@@ -275,6 +275,10 @@ TOOLS: tuple[Tool, ...] = (
         "against": {
             "type": "string", "minLength": 1,
             "description": "An earlier tour's folder; unset, the newest of another build; none compares with nothing.",
+        },
+        "here": {
+            "type": "boolean",
+            "description": "Only the window shown now: a picture a page to the end of what scrolls, every line, then put back.",
         },
     }, approval="write"),
     Tool("script", "Run script", "Run AppleScript or JXA in a Mac app and return stdout.", {
@@ -350,7 +354,7 @@ SHOWN = {
     "open_files": "",
     "steps": _AFTER_SHOWN,
     "goto": "[--then SCREEN]... [--after see]",
-    "tour": "[--screens NAME]... [--looks NAME]...",
+    "tour": "[--screens NAME]... [--looks NAME]... [--here]",
     "script": "[--language JavaScript]",
     "route": "[--name NAME]",
     "sdef": "",

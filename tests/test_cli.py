@@ -603,3 +603,12 @@ def test_each_tools_one_line_shows_how_to_call_it_within_what_omp_shows() -> Non
         assert plain == wanted, tool.name
         for flag in re.findall(r"--(?:no-)?([a-z][a-z-]*)", line.partition(" Shell: ")[2]):
             assert flag.replace("-", "_") in schema["properties"], (tool.name, flag)
+
+
+@pytest.mark.parametrize(("tool", "option"), [
+    ("mac_tour", "--here"),
+])
+def test_the_new_options_are_found_without_help(tool: str, option: str) -> None:
+    from macos_harness.tools import TOOLS
+
+    assert option in next(each for each in TOOLS if each.name == tool).to_json()["description"]

@@ -594,13 +594,18 @@ class Tour:
 
     def visit(self, name: str, look: str) -> None:
         """Go to one screen and keep it, or say why not."""
-        mac = self.guide.mac
         arrival = self.guide.go(name)
         if not arrival.ok or arrival.window_id is None:
             self.missed.append(f"{name}{f' ({look})' if look else ''}: {arrival.why or 'no window shows it'}")
             return
-        window = arrival.window_id
         shot = Shot(arrival.name, look)
+        self.keep(shot, arrival.window_id)
+        self.shots.append(shot)
+
+    def keep(self, shot: Shot, window: int) -> list[str]:
+        """Picture the window from the top of what scrolls in it to its end,
+        with what each page says; the lines it said, in the order first read."""
+        mac = self.guide.mac
         said_here: Counter[str] = Counter()
 
         def read() -> tuple[AppState, list[tuple[int, str]], Part | None]:
@@ -650,7 +655,7 @@ class Tour:
                 if above:
                     self._scroll(window, last, -above)
         shot.words = sorted(said_here.elements())
-        self.shots.append(shot)
+        return list(said_here)
 
     def _scroll(self, window: int, part: Part, by: int) -> float | bool | None:
         """Scroll ``part`` by ``by`` points, down when negative: False when it
@@ -791,6 +796,17 @@ def _holds(frame: Mapping[str, float], spot: tuple[float, float]) -> bool:
 
 
 # --- the whole of it ------------------------------------------------------
+
+
+def whole(guide: Guide, window: int) -> tuple[list[Path], list[str]]:
+    """One window pictured to the end of what scrolls in it, each page once,
+    and every line it says on the way: agents scrolled and looked, a turn a page."""
+    with alone(guide):
+        tour = Tour(guide, Path(tempfile.mkdtemp(prefix="macos-harness-whole-")))
+        shot = Shot("window", "")
+        said = tour.keep(shot, window)
+    pages = [tour.folder / page for page in shot.pages]
+    return overview([(f"page {at}", page) for at, page in enumerate(pages, 1)], tour.folder), said
 
 
 def run(

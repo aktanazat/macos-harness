@@ -12,7 +12,7 @@ import Quartz
 from test_maps import _HOUSE, _House
 
 import macos_harness.macos as macos_module
-from macos_harness import capture, tour
+from macos_harness import capture, tour, worker
 from macos_harness.errors import MacOSError
 from macos_harness.macos import _TreeSnapshot
 from macos_harness.maps import Guide, Look
@@ -542,3 +542,66 @@ def test_a_tour_of_another_format_is_no_baseline(drawn: _Drawn) -> None:
     drawn.built("second")
 
     assert "no tour of another build" in _tour(drawn)["text"]
+
+
+def test_one_window_is_pictured_page_by_page_to_its_end_and_put_back_in_one_call(drawn: _Drawn) -> None:
+    """Agents scrolled and looked a page a turn: 53 such runs in the logs since September."""
+    drawn.long["home"] = 400.0
+    drawn.offset = 50.0
+
+    reply = worker.visit(worker.Session(), drawn, 7, {"here": True})
+
+    assert drawn.offset == 50.0
+    assert reply["image"] == reply["sheets"][0] and Path(reply["image"]).exists()
+    assert reply["text"].index("button first") < reply["text"].index("button last")
+
+
+def test_a_feed_that_loads_more_once_its_end_shows_is_said_to_have_more(drawn: _Drawn) -> None:
+    """A web feed grew by 20 items after its last page was pictured, and the reply called that its end."""
+    drawn.long["home"] = 400.0
+    scroll, read = drawn.scroll, drawn._snapshot_tree
+    ended: list[int] = []
+    grown: list[int] = []
+
+    def feed(by: int, **how: object) -> dict[str, object]:
+        sent = scroll(by, **how)
+        if drawn.offset >= 300.0:
+            ended.append(1)
+        elif ended:
+            grown.append(1)  # its new rows came while the tour went back up
+        return sent
+
+    def tree(root: int, **how: object) -> _TreeSnapshot:
+        snapshot = read(root, **how)
+        if grown:
+            snapshot.nodes.append({"depth": 1, "role": "AXButton", "title": "Item 99", "element_index": drawn._remember_element(object())})
+        return snapshot
+
+    drawn.scroll, drawn._snapshot_tree = feed, tree
+    reply = worker.visit(worker.Session(), drawn, 7, {"here": True})
+
+    assert "loaded 1 more lines once its end showed" in reply["text"] and "button Item 99" in reply["text"]
+
+
+def test_one_window_is_not_pictured_while_another_agent_tours_the_app(drawn: _Drawn) -> None:
+    """Two at once would each scroll and leave the pages the other is picturing."""
+    drawn.long["home"] = 400.0
+    with tour.alone(Guide(drawn, 7)), pytest.raises(MacOSError, match="Another agent is touring"):
+        worker.visit(worker.Session(), drawn, 7, {"here": True})
+    assert drawn.offset == 0.0
+
+
+def test_one_window_takes_no_screens_or_looks(drawn: _Drawn) -> None:
+    with pytest.raises(MacOSError, match="takes no screens"):
+        worker.visit(worker.Session(), drawn, 7, {"here": True, "screens": ["Home"]})
+
+
+@pytest.mark.parametrize("held", ["watch", "recording"])
+def test_one_window_is_not_scrolled_while_the_person_works_or_a_route_records(drawn: _Drawn, held: str) -> None:
+    session = worker.Session(macs={"agent": drawn})
+    getattr(session, "watches" if held == "watch" else "recordings")["agent"] = SimpleNamespace(name="by-hand")
+    drawn.long["home"] = 400.0
+
+    with pytest.raises(MacOSError, match="by-hand|recording"):
+        worker.run(session, {"verb": "tour", "app": 7, "agent_id": "agent", "args": {"here": True}})
+    assert drawn.offset == 0.0

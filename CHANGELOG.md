@@ -29,6 +29,8 @@ follows [Semantic Versioning](https://semver.org/).
 - `mac_set` of text into a field that takes no keyboard focus, as fields of an
   app behind others often do, sets its value through Accessibility and says so.
 - `mac_see` takes `path`, an absolute one, where it writes the picture.
+- `mac_tour` with `here` pictures the window shown now page by page to the end
+  of what scrolls in it, puts it back, and prints every line it said.
 - `mac_steps` takes `set` steps, so a whole form is filled in one call, each
   field read back as `mac_set` reads it.
 - Each tool's description ends with how a shell calls it, within the 200

@@ -32,7 +32,7 @@ from . import client
 from ._ax_changes import AppChanges
 from .errors import ErrorCode, MacOSError
 from .macos import MacOS, ServicePictures
-from .maps import Arrival, Guide
+from .maps import Arrival, Guide, Look
 from .receipts import (
     OperationError,
     Receipt,
@@ -830,6 +830,28 @@ def read_window(session: Session, mac: MacOS, app: str | int | None, values: dic
     return {"see": seen, "image": seen["path"], "text": f"Pass this path as screenshot for x/y clicks.\n{json.dumps(about, ensure_ascii=False)}"}
 
 
+def read_whole(session: Session, mac: MacOS, app: str | int) -> dict[str, object]:
+    """The window shown now pictured page by page to the end of what scrolls in
+    it, put back where it was, with every line it said."""
+    from . import tour
+
+    state = mac.state(app)
+    if state.window_id is None:
+        raise MacOSError("This window has no window_id to picture", code=ErrorCode.UNSUPPORTED_OP)
+    sheets, said = tour.whole(guide(session, mac, app), state.window_id)
+    head = (
+        f"Window {state.window_id} pictured to the end of what scrolls in it, then scrolled back; "
+        f"pages, four on each sheet: {', '.join(map(str, sheets))}."
+    )
+    # A feed loads more once its end shows, after that end was pictured.
+    now = look(mac, app, state.window_id)
+    grown = [line for _, line in tour.words(Look.of(now))] if isinstance(now, AppState) else []
+    late = [line for line in dict.fromkeys(grown) if line not in set(said)]
+    more = [f"It loaded {len(late)} more lines once its end showed, not pictured; the first: {late[0]}"] if late else []
+    text = "\n".join([head, *more, "Every line it said, in the order read:", *said])
+    return {"sheets": [str(each) for each in sheets], "image": str(sheets[0]), "text": text}
+
+
 def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
     about = mac.status(app)["app"]
     # Both are said once: an agent that read them does not need them on every look.
@@ -958,6 +980,10 @@ def visit(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     """Picture many screens in one call, and what changed since the last build."""
     from . import tour
 
+    if values.pop("here", False):
+        if values:
+            raise MacOSError(f"here pictures the window shown now and takes no {', '.join(sorted(values))}", code=ErrorCode.BAD_REQUEST)
+        return read_whole(session, mac, app)
     result = tour.run(guide(session, mac, app), **values)
     result["failed"] = bool(result["missed"])
     if result["sheets"]:
