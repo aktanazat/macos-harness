@@ -178,6 +178,10 @@ def scriptable(path: object) -> bool:
     )
 
 
+class Unpicked(MacOSError):
+    """An id refused before anything was sent."""
+
+
 def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None, states: dict | None = None):
     states = {} if states is None else states
     if window_id not in states:
@@ -185,7 +189,19 @@ def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None,
     try:
         return states[window_id][state_id]
     except KeyError as exc:
-        raise MacOSError(exc.args[0], code=ErrorCode.ELEMENT_UNKNOWN) from None
+        raise Unpicked(exc.args[0], code=ErrorCode.ELEMENT_UNKNOWN, details={"window_id": window_id}) from None
+    except MacOSError as exc:
+        if exc.code != ErrorCode.ELEMENT_UNKNOWN.value:
+            raise
+        raise Unpicked(str(exc), code=exc.code, details={**exc.details, "window_id": window_id}) from None
+
+
+def repick(before: AppState | MacOSError) -> str | None:
+    """The window as this agent has not yet seen it, printed with an id it
+    refused, so it picks again from this reply rather than reading again."""
+    if not isinstance(before, AppState):
+        return None
+    return f"Nothing was sent. The window now; pick again from it:\n{before.text}"
 
 
 def still(
@@ -578,6 +594,9 @@ def observed(
             changes.follow(int(mac.status(app)["app"]["pid"]))
         try:
             reply = call(states)
+        except Unpicked as exc:
+            exc.changes = repick(before)
+            raise
         except MacOSError as exc:
             settle(changes)
             exc.changes = report(mac, app, window_id, before, pixels=False)[0]
@@ -920,7 +939,13 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     after = values.pop("after", None)
     before = look(mac, app, None)
     looks: dict[int, AppState] = {}
-    result = steps(mac, app, values, looks)
+    try:
+        result = steps(mac, app, values, looks)
+    except Unpicked as exc:
+        # The window the refused step named, which may not be the one in front.
+        named = exc.details.get("window_id")
+        exc.changes = repick(before if named is None else look(mac, app, named))
+        raise
     state = look(mac, app, None)
     receipts = result["steps"]["receipts"]
     if isinstance(state, AppState):

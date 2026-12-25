@@ -24,7 +24,8 @@ follows [Semantic Versioning](https://semver.org/).
   from omp, from any MCP client (`macos-harness mcp`) and from a shell
   (`macos-harness call`). `macos-harness tools` lists them.
 - The reply to every typed action says what changed in the app, with a picture
-  when only the picture changed.
+  when only the picture changed. An id refused before anything was sent comes
+  back with the window as the agent has not yet seen it, to pick again from.
 - `mac.scroll`, `mac.drag`, `mac.ax.set` and `mac.ax.perform` return what
   they did instead of nothing: the window and whether the app was in
   front; `scroll` also whether the scroll bars under the point moved

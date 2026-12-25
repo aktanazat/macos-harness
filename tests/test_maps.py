@@ -275,6 +275,32 @@ def test_one_screen_gone_to_is_read_whole_after_a_look_at_another(long_house: _H
     assert 'checkBox "Pinned 0 ' in text and 'checkBox "Tasks option 0"' in text and "Changes since" not in text
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("why", ["unseen", "not in the window", "another window"])
+def test_an_id_refused_before_anything_is_sent_comes_back_with_the_window_to_pick_from(house, batch: bool, why: str) -> None:
+    """Agents read the window again after every refused id, a turn each: 80 in the Cua bench runs."""
+    mac, _ = house
+    str(mac.state(7))
+    mac.now = "tasks"
+    option = next(number for number, line in mac.state(7).lines.items() if "Tasks option 0" in line)
+    pressed, window = {"unseen": (option, None), "not in the window": (999, None), "another window": (option, 1)}[why]
+    if why == "another window":
+        mac._state_window = lambda pid, window_id: window_id or 2  # the front window is another one, 2
+    sent: list[object] = []
+    mac.do.steps = lambda calls, app: sent.append(calls)
+    step = {"state_id": pressed, **({"window_id": window} if window else {})}
+
+    with pytest.raises(worker.Unpicked) as refused:
+        if batch:
+            worker.batch(worker.Session(), mac, 7, {"steps": [{"op": "press", **step}]})
+        else:
+            worker.observed(mac, 7, window, "changes", lambda states: worker.targeted(mac, 7, dict(step), states))
+
+    assert sent == [] and mac.pressed == []
+    assert "pick again" in refused.value.changes and f'[{option}] checkBox "Tasks option 0"' in refused.value.changes
+    assert worker.held(mac, 7, option, window)["title"] == "Tasks option 0"
+
+
 def test_going_where_the_app_already_is_sends_nothing(house) -> None:
     mac, guide = house
 
