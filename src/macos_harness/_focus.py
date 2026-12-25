@@ -21,6 +21,8 @@ call to undo or avoid each:
   at times when a field of its page is set. `give_back` returns the front
   to the app that had it when the input began, if the watch saw no other
   app in front between and the person did nothing at all since it began.
+- A menu any agent's input opened is noted for every harness process
+  (`foreign_menu`); input to an app showing another menu waits for it.
 
 The person at this Mac always wins: a switch, click, key, menu or typing of
 theirs is never undone, dropped or redirected. So this module acts only on
@@ -106,6 +108,13 @@ _CAUSE_SECONDS = 0.5
 # are read again this long after what they vouch for, and an event they
 # date this long before an input began counts as during it.
 _CLOCK_SLACK = 0.5
+# The session tap heard a person's event 5-90 ms after it came: it has
+# listened this long before `pressed_near` trusts it alone.
+_HEARING_SECONDS = 0.1
+# A press's menu showed 0.09-0.18 s after it (macOS 27.2): a click to an
+# app under the pointer waits this long after the person's press, and then
+# for the menu (`pressed_near`).
+_PRESS_SETTLE_SECONDS = 0.3
 _WATCH_SECONDS = 0.02
 # A stopped tap's thread notices within one turn of its run loop.
 _TAP_TURN_SECONDS = 0.25
@@ -126,7 +135,8 @@ _FRONT_WAIT_SECONDS = 0.3
 # when they did nothing for this long before the input began either.
 _SWITCH_SECONDS = 1.0
 # Where every harness process of this user notes an app it brings forward
-# itself (`allow_front`), a file per pid.
+# itself (`allow_front`), a file per pid, and a menu an agent's input opened
+# (`foreign_menu`), a file per menu window.
 _INTENTS_DIR = "macos-harness-front"
 # A note written this long before a watched input began still counts.
 _INTENT_SLACK = 0.1
@@ -541,6 +551,71 @@ def _notice(event_type: int, event: object) -> tuple[bool, int]:
     return lost, int(AS.CGEventGetIntegerValueField(event, _NOTICE_THIEF_FIELD))
 
 
+def _note_menus(pid: int, numbers: set[int]) -> None:
+    """Note the menu windows ``numbers`` of ``pid`` as ones an agent's input
+    opened, for every harness process of this user (`foreign_menu`)."""
+    os.makedirs(_intents(), exist_ok=True)
+    for menu in numbers:
+        with open(os.path.join(_intents(), f"menu-{pid}-{menu}"), "a"):
+            pass
+
+
+def foreign_menu(pid: int) -> bool:
+    """Whether ``pid`` shows a menu no agent's input opened, the person's or
+    the app's own: input to it would close that menu or act in it. Notes of
+    menus no longer on screen go. Never where SkyLight is missing, as
+    nothing notes the agents' menus there."""
+    if _SKY is None:
+        return False
+    shown = menus(pid)
+    prefix = f"menu-{pid}-"
+    try:
+        names = [name for name in os.listdir(_intents()) if name.startswith(prefix)]
+    except OSError:
+        names = []
+    noted = set()
+    for name in names:
+        menu = int(name.removeprefix(prefix))
+        if menu in shown:
+            noted.add(menu)
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(_intents(), name))
+    return bool(shown - noted)
+
+
+def pressed_near(pid: int) -> bool:
+    """Whether the person may have just pressed a mouse button on a window
+    of ``pid``, whose menu may be about to show: a click at the pointer
+    reaches one and a press came within `_PRESS_SETTLE_SECONDS`, by the
+    session tap once it has listened `_HEARING_SECONDS`, else by the HID
+    clock. The tap stays on from this first look. Never where SkyLight is
+    missing."""
+    if _SKY is None or under_pointer() != pid:
+        return False
+    with _state.arming:
+        _start_hearing()
+    now = time.monotonic()
+    if _state.hearing is not None and now - max(_state.hearing_since, _state.deaf_since) >= _HEARING_SECONDS:
+        return now - _state.heard_press < _PRESS_SETTLE_SECONDS
+    return _since(_PRESSES) < _PRESS_SETTLE_SECONDS
+
+
+def keyboard_elsewhere(pid: int) -> int | None:
+    """The app holding the keyboard when it is neither the one in front nor
+    ``pid``, as Spotlight's panel or a menu open in a third app does: a
+    mouse press posted to ``pid`` closed either, as a click elsewhere would
+    (macOS 27.2). None otherwise, and where SkyLight is missing."""
+    front = front_pid()
+    if front is None:
+        return None
+    error, app = AS.AXUIElementCopyAttributeValue(AS.AXUIElementCreateSystemWide(), "AXFocusedApplication", None)
+    if error or app is None:
+        return None
+    error, focused = AS.AXUIElementGetPid(app, None)
+    return None if error or focused in (front, pid) else focused
+
+
 @dataclass
 class _Tap:
     """An event tap served by its own run-loop thread until stopped."""
@@ -586,9 +661,11 @@ class _State:
     target_taps: dict[int, _Tap] = field(default_factory=dict)
     guarded: dict[int, _Guarded] = field(default_factory=dict)
     lookup_until: float = 0.0
-    # The session tap, when the person's input last came, a mouse button
-    # last went down, and when the tap last went deaf (`_person_acted`).
+    # The session tap and when it started, when the person's input last
+    # came, a mouse button last went down, and when the tap last went deaf
+    # (`_person_acted`, `pressed_near`).
     hearing: _Tap | None = None
+    hearing_since: float = math.inf
     heard: float = -math.inf
     heard_press: float = -math.inf
     deaf_since: float = -math.inf
@@ -663,8 +740,9 @@ def _out_of_reach(thief: int, held: _Guarded) -> bool:
 
 
 def _hand_back(thief: int, held: _Guarded, noticed: float) -> None:
-    """Once the thief's menu is on screen, hand the theft back and put the
-    person's window back over the thief's, which opening a menu lifts. A press of theirs since
+    """Once the thief's menu is on screen, note it as an agent's
+    (`foreign_menu`), hand the theft back and put the person's window back
+    over the thief's, which opening a menu lifts. A press of theirs since
     the input began or a button they hold leaves all of it alone: the menu
     may be theirs. Unless a click at the pointer would reach none of the
     thief's windows, where no click of theirs could open it, the session
@@ -683,9 +761,11 @@ def _hand_back(thief: int, held: _Guarded, noticed: float) -> None:
         time.sleep(max(0.0, noticed + _CLOCK_SLACK - time.monotonic()))
     if _person_acted(held.since, presses=True) or person_pressing():
         return
+    opened = menus(thief)
     _release_theft()
     if _over(thief, held.window):
         _raise_window(held.person)
+    _note_menus(thief, opened)
 
 
 def _start_tap(pid: int, create: Callable[[], object]) -> _Tap | None:
@@ -725,13 +805,14 @@ def _hearing_tap() -> object:
 
 def _start_hearing() -> None:
     """Start the session tap unless it runs; the caller holds ``arming``.
-    Once started it runs for the life of the process."""
+    Once started it runs for the life of the process (`pressed_near`)."""
     if _state.hearing is not None:
         return
     _state.deaf_since = -math.inf
     hearing = _start_tap(0, _hearing_tap)
     with _state.lock:
         _state.hearing = hearing
+        _state.hearing_since = time.monotonic()
 
 
 def _arm(target: int, menus: bool) -> tuple[int | None, bool]:

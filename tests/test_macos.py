@@ -2711,6 +2711,65 @@ def test_a_pointer_input_refuses_a_modifier_it_has_no_flag_for_and_posts_nothing
     )
 
 
+@pytest.mark.parametrize(("act", "menu", "holder", "pressing", "pointed", "refused"), [
+    pytest.param("click", [True], None, False, 7, "menu_open", id="a click into the app showing the person's menu"),
+    pytest.param("click", [False, True], None, False, 7, "menu_open",
+                 id="the person's menu opened while the click aimed"),
+    pytest.param("right", [True], None, False, 7, "menu_open", id="a key to the app showing the person's menu"),
+    pytest.param("escape", [True], None, False, 7, None, id="Escape to the app showing a menu"),
+    pytest.param("click", [False], 99, False, 7, "keyboard_elsewhere", id="a click while Spotlight has the keyboard"),
+    pytest.param("right", [False], 99, False, 7, None, id="a key while Spotlight has the keyboard"),
+    pytest.param("click", [False], None, True, 42, "person_pressing",
+                 id="a click while the person holds a mouse button on the app"),
+    pytest.param("click", [False], None, True, 7, None, id="a click while the person holds a mouse button elsewhere"),
+    pytest.param("click", [False], None, "near", 42, "person_pressing",
+                 id="a click just after the person pressed on the app"),
+    pytest.param("click", [False], None, False, 7, None, id="a click with nothing of theirs open"),
+])
+def test_input_behind_the_person_waits_out_a_menu_it_would_close_or_act_in(
+    monkeypatch, act: str, menu: list[bool], holder: int | None, pressing: bool | str, pointed: int,
+    refused: str | None,
+) -> None:
+    """A second agent's click into the app where the person had opened a
+    context menu closed it, and a click into any app closed Spotlight
+    while the person typed into it; keys only reach the app they go to.
+    A button the person held in their own window failed every background
+    click as if a menu were open, and Escape to an app showing the agent's
+    own menu was held as well. ``menu`` holds the answers to each look, the
+    last one repeating."""
+    mac = _Unattended()
+    if act == "click":
+        posted: list = _posted_kinds(monkeypatch, mac)
+        monkeypatch.setattr(mac, "_frontmost_app", lambda: {"name": "Other", "pid": 7})
+        monkeypatch.setattr(mac, "_hold_before_input", lambda pid, window_id=None: None)
+        _on_screen_windows(monkeypatch, (42, 8, 300, 100, 200, 200))
+    else:
+        posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=7)
+        monkeypatch.setattr(mac, "_keyboard_window", lambda pid, window_id, in_front: None)
+    clock = [0.0]
+    monkeypatch.setattr(mac, "_now", lambda: clock[0])
+    monkeypatch.setattr(mac, "_pause", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(macos_module._focus, "foreign_menu", lambda pid: menu.pop(0) if len(menu) > 1 else menu[0])
+    monkeypatch.setattr(macos_module._focus, "keyboard_elsewhere", lambda pid: holder)
+    monkeypatch.setattr(macos_module._focus, "person_pressing", lambda: pressing is True)
+    monkeypatch.setattr(macos_module._focus, "pressed_near", lambda pid: pressing == "near")
+    monkeypatch.setattr(macos_module._focus, "under_pointer", lambda: pointed)
+
+    def run() -> None:
+        if act == "click":
+            mac.click(310, 120, app=42, coordinate_space="screen")
+        else:
+            mac.key(act, app=42)
+
+    if refused is None:
+        run()
+    else:
+        with pytest.raises(MacOSError) as held:
+            run()
+        assert held.value.details["reason"] == refused
+    assert bool(posted) == (refused is None)
+
+
 def test_hover_posts_one_mouse_moved_event_to_the_window_under_the_point(monkeypatch) -> None:
     """move only animated the overlay; nothing reached the app, so a
     tooltip or hover menu never showed."""
@@ -3269,7 +3328,7 @@ def _set_fakes(monkeypatch, mac: MacOS) -> list:
     written: list = []
     monkeypatch.setattr(mac, "_element", lambda index: object())
     monkeypatch.setattr(mac, "_element_pid", lambda index: 42)
-    monkeypatch.setattr(mac, "_yield_to_person", lambda pid, doing, forward=False: None)
+    monkeypatch.setattr(mac, "_yield_to_person", lambda pid, doing, forward=False, press=False, closes_menus=False: None)
     monkeypatch.setattr(mac, "_hold_before_input", lambda pid: None)
     monkeypatch.setattr(mac, "_show_element_pointer", lambda index: False)
     monkeypatch.setattr(mac, "_is_ax_element", lambda element: True)

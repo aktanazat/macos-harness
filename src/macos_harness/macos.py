@@ -897,6 +897,8 @@ _HIT_AGAIN_SECONDS = 0.1
 # Mac waits for a pause this long in their input, and at most this long.
 _PERSON_PAUSE_SECONDS = 0.45
 _PERSON_WAIT_SECONDS = 2.5
+# How often input held for a menu someone else opened looks again.
+_MENU_CLOSE_POLL_SECONDS = 0.05
 
 
 def _event_source(state: int) -> object:
@@ -2290,14 +2292,69 @@ class MacOS:
         used a mouse, trackpad, or tablet (`_focus.seconds_since_person`)."""
         return _focus.seconds_since_person()
 
-    def _yield_to_person(self, pid: int | None, operation: str, *, forward: bool = False) -> None:
+    def _yield_to_person(
+        self, pid: int | None, operation: str, *, forward: bool = False, press: bool = False,
+        closes_menus: bool = False,
+    ) -> None:
         """Hold ``operation`` for a pause in the input of the person at
         this Mac when it would take their focus or their keys: input to
         ``pid`` while it is the app in front, or, with ``forward``,
-        bringing ``pid`` there from behind. Anything else goes at once."""
+        bringing ``pid`` there from behind. Input to an app behind theirs
+        waits instead while it shows a menu no agent opened or, for a mouse
+        ``press``, while the person is opening one there or a third app
+        holds the keyboard (`_await_menus_closed`); a key that
+        ``closes_menus``, Escape, never waits, as an agent must always be
+        able to close a menu. Anything else goes at once."""
         front = self._frontmost_app()
         if (front is not None and int(front["pid"]) == pid) != forward:
             self._await_person_pause(operation)
+        elif pid is not None and not forward and not closes_menus:
+            self._await_menus_closed(pid, operation, press=press)
+
+    def _menu_hold(self, pid: int, *, press: bool) -> tuple[str, str] | None:
+        """Why input to ``pid``, behind the person's app, would close or act
+        in what someone has open, and the reason code; None when nothing
+        holds it."""
+        if _focus.foreign_menu(pid):
+            return "menu_open", (
+                f"{self._app_name(pid)} shows a menu no agent opened, the person's or its own, and "
+                "this input would close it or act in it"
+            )
+        if not press:
+            return None
+        if _focus.under_pointer() == pid and (_focus.person_pressing() or _focus.pressed_near(pid)):
+            return "person_pressing", (
+                f"The person is pressing a mouse button on {self._app_name(pid)}, and a click now "
+                "could close the menu their press opens"
+            )
+        holder = _focus.keyboard_elsewhere(pid)
+        if holder is not None:
+            return "keyboard_elsewhere", (
+                f"{self._app_name(holder)} holds the keyboard, as Spotlight or an open menu does, "
+                "and a click now would close it"
+            )
+        return None
+
+    def _app_name(self, pid: int) -> str:
+        app = self._application_with_pid(pid)
+        name = None if app is None else app.localizedName()
+        return str(name) if name else f"pid {pid}"
+
+    def _await_menus_closed(self, pid: int, operation: str, *, press: bool) -> None:
+        """Return once nothing holds input to ``pid`` (`_menu_hold`). Held
+        after `_PERSON_WAIT_SECONDS`, it raises `timeout` with the hold's
+        reason, having sent nothing."""
+        started = self._now()
+        while (hold := self._menu_hold(pid, press=press)) is not None:
+            waited = self._now() - started
+            if waited >= _PERSON_WAIT_SECONDS:
+                reason, why = hold
+                raise MacOSError(
+                    f"{why}, so nothing was sent: try again once it closes",
+                    code=ErrorCode.TIMEOUT,
+                    details={"reason": reason, "operation": operation, "waited_ms": round(waited * 1000)},
+                )
+            self._pause(min(_MENU_CLOSE_POLL_SECONDS, _PERSON_WAIT_SECONDS - waited))
 
     def _await_person_pause(self, operation: str, wait: float = _PERSON_WAIT_SECONDS) -> None:
         """Return once the person at this Mac has gone
@@ -8346,7 +8403,11 @@ class MacOS:
 
         With ``app`` in front, the click first waits for the person at
         this Mac to pause their own keyboard and mouse input; with no
-        pause in 2.5s it raises `timeout`, having sent nothing.
+        pause in 2.5s it raises `timeout`, having sent nothing. Behind
+        their app, it waits as long while a menu no agent opened shows
+        there (reason ``menu_open``), the person presses a mouse button on
+        it (``person_pressing``), or Spotlight or another app's menu holds
+        the keyboard (``keyboard_elsewhere``).
         """
         validate_click_aim(x, y, element)
         self._ensure_accessibility()
@@ -8359,7 +8420,7 @@ class MacOS:
             coordinate_space=coordinate_space,
         )
         with app_input(pid, _INPUT_WAIT):
-            self._yield_to_person(pid, "a click in the app in front")
+            self._yield_to_person(pid, "a click in the app in front", press=True)
             point, window = self._aimed_window(pid, aimed, element, window_id)
             in_front = self._post_click(
                 pid, point, window, button=button, clicks=clicks, modifiers=flags
@@ -8572,6 +8633,10 @@ class MacOS:
             self._overlay.move(*point)
             down_type, up_type, _ = _MOUSE_EVENTS[button]
             gesture = _gesture()
+            if focus_before is None or int(focus_before["pid"]) != pid:
+                # Again just before the press: a menu the person opened
+                # while the click aimed closed under it.
+                self._await_menus_closed(pid, "a click", press=True)
             with self._keeping_front(pid, focus_before, menus=True) as before:
                 for click_count in range(1, clicks + 1):
                     for event_type in (down_type, up_type):
@@ -8688,7 +8753,7 @@ class MacOS:
             pid, start, self._pictured_window(window_id, coordinate_space)
         )
         with app_input(pid, _INPUT_WAIT):
-            self._yield_to_person(pid, "a drag in the app in front")
+            self._yield_to_person(pid, "a drag in the app in front", press=True)
             self._hold_before_input(pid, window.window_id)
             focus_before = self._frontmost_app()
             self._pointer_position = start
@@ -9048,7 +9113,10 @@ class MacOS:
         repeat = validate_repeat(repeat)
         pid = self._input_pid(app, window_id, "Keyboard input")
         with app_input(pid, _INPUT_WAIT):
-            self._yield_to_person(pid, f"pressing {key} in the app in front")
+            self._yield_to_person(
+                pid, f"pressing {key} in the app in front",
+                closes_menus=keycode == _KEYCODES["escape"] and not parsed_modifiers,
+            )
             self._refuse_secret_input(pid, "key")
             self._hold_before_input(pid, window_id)
             focus_before = self._frontmost_app()

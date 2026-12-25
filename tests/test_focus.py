@@ -403,3 +403,82 @@ def test_the_watch_leaves_a_front_it_cannot_be_sure_this_process_moved(
     focus_module._watch(TARGET)
 
     assert watched.given == []
+
+
+@pytest.mark.parametrize(("pressed", "foreign"), [
+    pytest.param(None, False, id="an agent's press opened it"),
+    pytest.param(0.05, True, id="the person pressed just before it came"),
+])
+def test_a_menu_an_agent_opened_holds_no_agent_back(monkeypatch, tmp_path, pressed: float | None, foreign: bool) -> None:
+    """A menu one call's press opened left every later call's input to
+    that app, Escape included, waiting out 2.5 s and failing, each call
+    being its own process."""
+    watched = _Watched(monkeypatch, tmp_path, lambda now: PERSON)
+    watched.pointed = TARGET
+    monkeypatch.setattr(focus_module, "_SKY", object())
+    monkeypatch.setattr(focus_module, "_above", lambda window: [{"kCGWindowOwnerPID": TARGET, "kCGWindowLayer": 101}])
+    monkeypatch.setattr(focus_module, "_over", lambda target, window: False)
+    monkeypatch.setattr(focus_module, "_release_theft", lambda: True)
+    monkeypatch.setattr(focus_module, "_on_screen", lambda: [
+        {"kCGWindowOwnerPID": TARGET, "kCGWindowLayer": 101, "kCGWindowNumber": 500},
+        {"kCGWindowOwnerPID": TARGET, "kCGWindowLayer": 0, "kCGWindowNumber": 100},
+    ])
+    if pressed is not None:
+        watched.state.heard = watched.state.heard_press = pressed
+    held = watched.period()
+
+    focus_module._hand_back(TARGET, held, 0.1)
+    monkeypatch.setattr(focus_module, "_state", focus_module._State())
+
+    assert (focus_module.foreign_menu(TARGET), focus_module.foreign_menu(OTHER)) == (foreign, False)
+
+
+def test_a_note_goes_once_its_menu_closed(monkeypatch, tmp_path) -> None:
+    """A closed menu's note let a menu the person opened later, which took
+    the same window number, pass for an agent's."""
+    monkeypatch.setattr(focus_module, "_SKY", object())
+    monkeypatch.setattr(focus_module, "_intents", lambda: str(tmp_path))
+    focus_module._note_menus(TARGET, {500})
+    monkeypatch.setattr(focus_module, "_on_screen", list)
+    assert not focus_module.foreign_menu(TARGET)
+    monkeypatch.setattr(focus_module, "_on_screen", lambda: [
+        {"kCGWindowOwnerPID": TARGET, "kCGWindowLayer": 101, "kCGWindowNumber": 500},
+    ])
+
+    assert focus_module.foreign_menu(TARGET)
+
+
+def test_a_tooltip_or_a_drag_window_is_no_menu_to_wait_for(monkeypatch, tmp_path) -> None:
+    """A tooltip the agent's hover showed, or the window of its own drag,
+    would hold its next input as if the person had a menu open there."""
+    monkeypatch.setattr(focus_module, "_SKY", object())
+    monkeypatch.setattr(focus_module, "_intents", lambda: str(tmp_path))
+    monkeypatch.setattr(focus_module, "_on_screen", lambda: [
+        {"kCGWindowOwnerPID": TARGET, "kCGWindowLayer": 200, "kCGWindowNumber": 600},
+        {"kCGWindowOwnerPID": TARGET, "kCGWindowLayer": 500, "kCGWindowNumber": 601},
+    ])
+
+    assert not focus_module.foreign_menu(TARGET)
+
+
+@pytest.mark.parametrize(("pointed", "listening", "pressed", "clock", "near"), [
+    pytest.param(PERSON, 1.0, 0.95, math.inf, False, id="a click at the pointer reaches another app"),
+    pytest.param(TARGET, 1.0, 0.95, math.inf, True, id="the tap heard a press 50 ms ago"),
+    pytest.param(TARGET, 1.0, 0.5, math.inf, False, id="the press was long enough ago for its menu to show"),
+    pytest.param(TARGET, 0.05, -math.inf, 0.1, True, id="the tap just started: the HID clock saw a press"),
+    pytest.param(TARGET, 0.05, -math.inf, math.inf, False, id="the tap just started: the HID clock saw none"),
+])
+def test_a_click_holds_for_a_press_of_the_persons_on_the_app_until_its_menu_shows(
+    monkeypatch, tmp_path, pointed: int, listening: float, pressed: float, clock: float, near: bool,
+) -> None:
+    """The agent's click reached Safari between the person's right-click
+    there and the menu it opened, which then never showed."""
+    watched = _Watched(monkeypatch, tmp_path, lambda now: PERSON)
+    monkeypatch.setattr(focus_module, "_SKY", object())
+    monkeypatch.setattr(focus_module, "_since", lambda kinds: clock)
+    watched.pointed = pointed
+    watched.clock.now = 1.0
+    watched.state.hearing_since = 1.0 - listening
+    watched.state.heard_press = pressed
+
+    assert focus_module.pressed_near(TARGET) == near
