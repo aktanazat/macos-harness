@@ -31,7 +31,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, Self, TypeVar
 
-from . import activity, client
+from . import _focus, activity, client
 from ._input_lock import app_input
 from ._paths import config_dir, user_temp_dir
 from ._pool import pooled_methods
@@ -878,6 +878,9 @@ _STILL_SECONDS = 0.5
 # 62ms in 360 trials (`ops._FOCUS_WATCH_SECONDS`), so bars still unmoved
 # after this are reported unmoved; scroll bars themselves were not timed.
 _SCROLL_WATCH_SECONDS = 0.1
+# How long a window given an app's key window waits to show it, with a
+# focused control, before the records go again: LibreOffice took 0.36s.
+_KEY_WINDOW_SECONDS = 0.4
 # How long a click waits before asking accessibility again what lies at an
 # element's center when the first answer named something else.
 _HIT_AGAIN_SECONDS = 0.1
@@ -7126,16 +7129,29 @@ class MacOS:
         _resume(pid)
         return pid
 
-    def _keyboard_window(self, pid: int, window_id: int | None) -> int | None:
+    def _keyboard_window(self, pid: int, window_id: int | None, in_front: bool) -> int | None:
         """The window ``pid``'s keyboard input goes to: ``window_id``'s,
-        made the app's focused window first when it is not, else the app's
-        focused window, None where accessibility cannot name it."""
-        if window_id is None:
-            return self._focused_window_id(pid)
-        self._keyboard_target(pid, window_id)
-        if self._focused_window_id(pid) != window_id:
-            self._focus_window(pid, window_id)
-        return window_id
+        made the app's key window first when it is not, else the app's
+        focused window, None where accessibility cannot name it. Behind
+        another app, where focus records reach it (`_focus_window`), a
+        focused window holding no focused control is made key again too:
+        LibreOffice, never made active, shows its document that way and
+        drops every key until it is. Not while the app shows a menu, whose
+        keys those are: making a window key closes it."""
+        if window_id is not None:
+            self._keyboard_target(pid, window_id)
+        focused = self._focused_window_id(pid)
+        target = focused if window_id is None else window_id
+        if target is None:
+            return None
+        records = not in_front and _focus.available()
+        if focused != target or (records and self._focused_control(pid) is None and not _focus.menus(pid)):
+            self._focus_window(pid, target, focused, records=records)
+        return target
+
+    def _focused_control(self, pid: int) -> object | None:
+        """``pid``'s focused element as accessibility names it, None for none."""
+        return self._copy_attribute(self._application_element(pid, enhance=False), "AXFocusedUIElement")
 
     def _keyboard_target(self, pid: int, window_id: int) -> None:
         """Refuse keys meant for ``window_id`` unless ``pid`` owns it and it is on screen."""
@@ -7193,19 +7209,52 @@ class MacOS:
         role = None if focused is None else self._copy_attribute(focused, "AXRole")
         return role is not None and role not in _TEXT_INPUT_ROLES
 
-    def _focus_window(self, pid: int, window_id: int) -> None:
-        """Make ``window_id`` the window ``pid``'s keys go to, raised among
-        the app's own windows, without bringing the app forward."""
-        window = next(
-            (item for item in self._ax_windows(pid) if self._ax_window_id(item) == window_id),
-            None,
-        )
-        if window is not None:
-            AS.AXUIElementSetAttributeValue(window, "AXMain", True)
-            AS.AXUIElementPerformAction(window, "AXRaise")
-            deadline = self._now() + 0.5
-            while self._focused_window_id(pid) != window_id and self._now() < deadline:
-                self._pause(0.02)
+    def _focus_window(self, pid: int, window_id: int, current: int | None, *, records: bool) -> None:
+        """Make ``window_id`` the window ``pid``'s keys go to. With
+        ``records``, for an app behind the person's, as a click in it would,
+        without raising a window: WindowServer's focus records, sent to the
+        app alone, move its key window from ``current``
+        (`_focus.make_key`), and setting the app's ``AXFocusedWindow`` is
+        the way left where they do not take; raising it would put it over
+        the person's window. Otherwise, for the app in front, where the
+        person sees what takes their keys, or where the records are not
+        there, it is made main and raised among the app's own windows."""
+        if not records:
+            window = next(
+                (item for item in self._ax_windows(pid) if self._ax_window_id(item) == window_id),
+                None,
+            )
+            if window is not None:
+                AS.AXUIElementSetAttributeValue(window, "AXMain", True)
+                AS.AXUIElementPerformAction(window, "AXRaise")
+                deadline = self._now() + 0.5
+                while self._focused_window_id(pid) != window_id and self._now() < deadline:
+                    self._pause(0.02)
+
+        def settled(within: float) -> bool:
+            deadline = self._now() + within
+            while self._now() < deadline and not (
+                self._focused_window_id(pid) == window_id and self._focused_control(pid) is not None
+            ):
+                self._pause(0.04)
+            return self._focused_window_id(pid) == window_id
+
+        # The records go out twice at most: an app still handling the first
+        # set takes the second.
+        if records and not any(
+            _focus.make_key(window_id, current if attempt == 0 else self._focused_window_id(pid))
+            and settled(_KEY_WINDOW_SECONDS)
+            for attempt in range(2)
+        ):
+            window = next(
+                (item for item in self._ax_windows(pid) if self._ax_window_id(item) == window_id),
+                None,
+            )
+            if window is not None:
+                AS.AXUIElementSetAttributeValue(
+                    self._application_element(pid, enhance=False), "AXFocusedWindow", window
+                )
+                settled(_KEY_WINDOW_SECONDS / 2)
         focused = self._focused_window_id(pid)
         if focused != window_id:
             raise MacOSError(
@@ -8769,9 +8818,9 @@ class MacOS:
             self._yield_to_person(pid, "typing into the app in front")
             self._refuse_secret_input(pid, "type")
             self._hold_before_input(pid, window_id)
-            target = self._keyboard_window(pid, window_id)
             focus_before = self._frontmost_app()
             in_front = focus_before is not None and int(focus_before["pid"]) == pid
+            target = self._keyboard_window(pid, window_id, in_front)
             packed = in_front and not self._focus_takes_single_keys(pid)
             sent = 0
             for chunk in _typing_chunks(text, packed=packed):
@@ -8910,9 +8959,9 @@ class MacOS:
             self._yield_to_person(pid, f"pressing {key} in the app in front")
             self._refuse_secret_input(pid, "key")
             self._hold_before_input(pid, window_id)
-            target = self._keyboard_window(pid, window_id)
             focus_before = self._frontmost_app()
             in_front = focus_before is not None and int(focus_before["pid"]) == pid
+            target = self._keyboard_window(pid, window_id, in_front)
             active_flags = 0
             pressed: list[tuple[int, int]] = []
             try:

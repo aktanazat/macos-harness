@@ -2860,6 +2860,28 @@ def test_type_stays_unverified_and_is_never_repeated_when_the_field_misses_the_t
     assert "input" not in receipt.to_json()["observed"]
 
 
+class _EditorHost(FormHost):
+    """A spreadsheet cell: typing goes to an editor that takes keyboard
+    focus, and the cell shows the text only once it is committed."""
+
+    def type(self, text: str, *, app: str | int | None = None, window_id: int | None = None) -> None:
+        self.typed = text
+
+
+def test_type_stops_waiting_once_keyboard_focus_left_a_field_that_kept_its_text() -> None:
+    host = _EditorHost()
+    clock = _SleepClock()
+    operations = Operations(host, _monotonic=clock.monotonic, _sleep=clock.sleep)
+    host.focused = True
+    host.selection = {"location": len(host.value), "length": 0}
+    host.keyboard_focus.extend([7, 7, 9])
+
+    receipt = operations.type("12", app="Demo", timeout=5.0)
+
+    assert (receipt.outcome, receipt.verified) == (Outcome.DONE, False)
+    assert sum(clock.sleeps) < 1.0
+
+
 class _CurlingHost(FormHost):
     """A form whose app curls each straight quote typed into it, as
     macOS smart quotes do."""

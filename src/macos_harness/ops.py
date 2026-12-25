@@ -449,6 +449,12 @@ def _require_focus(
         )
 
 
+def _focus_left(host: _Host, pid: int, field: int) -> bool:
+    """Whether ``pid``'s keyboard focus is on an element other than ``field``."""
+    now = host._focused_element(pid, None)
+    return now is not None and host._element(now) != host._element(field)
+
+
 def _typed_change(host: _Host, field: int, text: str) -> tuple[str, str] | None:
     """What plain text control ``field`` holds now and once ``text`` is
     typed in place of its selection, as `_spliced_change` tells it; None
@@ -3262,11 +3268,10 @@ class Operations:
             host.type(text, app=pid, window_id=window_id)
 
         def settle(host: _Host, pid: int, deadline: _Deadline) -> dict[str, JSONValue] | None:
-            del pid
             aimed, typed = field, change
             if aimed is None or typed is None:
                 return None
-            return self._await_typed(host, aimed, typed, deadline)
+            return self._await_typed(host, pid, aimed, typed, deadline)
 
         request: dict[str, JSONValue] = {"text": _value_summary(text)}
         if window_id is not None:
@@ -4289,7 +4294,7 @@ class Operations:
         return observed
 
     def _await_typed(
-        self, host: _Host, field: int, change: tuple[str, str], deadline: _Deadline
+        self, host: _Host, pid: int, field: int, change: tuple[str, str], deadline: _Deadline
     ) -> dict[str, JSONValue] | None:
         """Wait, within ``deadline``, until ``field`` holds the second of
         ``change``, the text typed in place of its selection:
@@ -4297,9 +4302,14 @@ class Operations:
         then held other text still for `_TEXT_STILL_SECONDS` -- an inline
         completion, a smart quote, an input mask -- ends the wait with
         `None` as soon, and so does the deadline; a refused read counts
-        as other text."""
+        as other text. So does ``pid``'s keyboard focus leaving ``field``
+        while its text stays as it was, asked from the second look on, as
+        most text lands by then: a LibreOffice cell takes typing in an
+        editor that takes focus, and shows it only once committed, which
+        kept every keystroke waiting out the whole deadline."""
         last, typed = change
         still_since: float | None = None
+        started = self._monotonic()
         while True:
             try:
                 value = host.get(field)
@@ -4310,7 +4320,10 @@ class Operations:
             now = self._monotonic()
             if value != last:
                 last, still_since = value, now
-            elif still_since is not None and now - still_since >= _TEXT_STILL_SECONDS:
+            elif still_since is not None:
+                if now - still_since >= _TEXT_STILL_SECONDS:
+                    return None
+            elif now - started >= _EFFECT_POLL_SECONDS and _focus_left(host, pid, field):
                 return None
             pause = min(_EFFECT_POLL_SECONDS, deadline.remaining())
             if pause <= 0:

@@ -26,6 +26,7 @@ After a failed verified burst, switch mode or stop; never repeat keys, clicks or
 ## Focus and input
 
 - Input goes to a running app's pid and never activates it. `mac.activate(app)` is the one request; declined both ways means hand off. With an Agents display, activating, `AXFrontmost`, a script's `activate`, and `open_files` refuse an app agent-display did not claim for agents (`not_agents_app`).
+- `key`/`type` with `window_id` make that window the key window of an app behind the person's without raising it, and raise it as before in the app in front.
 - A background target becoming frontmost raises `FocusChangedError`; never restore focus.
 - Clicks go to the app's frontmost window under the point; a point over none raises `bad_request`.
 - An inactive app drops menu shortcuts (`cmd+a`) and the first click in text views; the result's `target_is_frontmost` and `note` say so. Fix: `mac.activate(app)` first or `mac.do.press`.

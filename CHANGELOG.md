@@ -427,6 +427,17 @@ follows [Semantic Versioning](https://semver.org/).
   longer brings its window over theirs; AppKit, Electron and LibreOffice
   windows rose on every click (measured against Cua's BenchSentinel in a
   virtual Mac on macOS 27.2).
+- `type` and `key` with `window_id` make that window the key window of an
+  app behind the person's without raising it over their window. In the app
+  in front, where the person sees what takes the keys, and on a macOS
+  without the focus records, it is raised as before.
+- Keys to a LibreOffice document that had never been in front land; they
+  were dropped while the receipt said they were sent. A window another
+  window of the app keeps from taking keys, such as a modal dialog, still
+  sends nothing and says so.
+- `mac.do.type` into a LibreOffice cell whose editor took the keyboard
+  focus no longer waits out its whole deadline for the cell to show the
+  text.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

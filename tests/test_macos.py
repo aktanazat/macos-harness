@@ -3518,7 +3518,7 @@ class _KeysInBackground(MacOS):
     def _hold_before_input(self, pid: int | None, window_id: int | None = None) -> None:
         return None
 
-    def _keyboard_window(self, pid: int, window_id: int | None) -> int | None:
+    def _keyboard_window(self, pid: int, window_id: int | None, in_front: bool) -> int | None:
         return None
 
     def _name_warning(self, *args: object) -> None:
@@ -3666,6 +3666,83 @@ def test_typing_stops_if_target_becomes_frontmost(monkeypatch) -> None:
     assert len(posted) == 2
 
 
+class _Desk(_Unattended):
+    """An app whose keys go to window ``key``, at a focused control or none,
+    until focus records or a raise make window 6 its key window."""
+
+    def __init__(self, key: int, control: object | None) -> None:
+        super().__init__()
+        self.key, self.control = key, control
+
+    def _focused_window_id(self, pid: int) -> int | None:
+        return self.key
+
+    def _focused_control(self, pid: int) -> object | None:
+        return self.control
+
+    def _keyboard_target(self, pid: int, window_id: int) -> None:
+        return None
+
+    def _hold_before_input(self, pid: int | None, window_id: int | None = None) -> None:
+        return None
+
+    def _focus_takes_single_keys(self, pid: int) -> bool:
+        return False
+
+    def _ax_windows(self, pid: int) -> list[object]:
+        return ["window 6"]
+
+    @staticmethod
+    def _ax_window_id(window: object) -> int | None:
+        return 6
+
+
+@pytest.mark.parametrize(("frontmost", "records", "key", "control", "named", "menu", "made", "raised"), [
+    pytest.param(7, True, 5, object(), 6, False, [(6, 5)], [], id="another window has the keys of an app behind"),
+    pytest.param(7, True, 6, None, None, False, [(6, 6)], [],
+                 id="the window of an app behind holds no focused control"),
+    pytest.param(7, True, 6, None, None, True, [], [], id="an app behind shows a menu, which has its keys"),
+    pytest.param(42, True, 5, object(), 6, False, [], ["AXRaise"],
+                 id="another window has the keys of the app in front"),
+    pytest.param(7, False, 5, object(), 6, False, [], ["AXRaise"], id="no focus records on this macOS"),
+])
+def test_keys_to_another_window_raise_it_only_where_the_person_sees_what_takes_them(
+    monkeypatch, frontmost: int, records: bool, key: int, control: object | None, named: int | None, menu: bool,
+    made: list[tuple[int, int]], raised: list[str],
+) -> None:
+    """Raising the window to give it the keys put it over the person's
+    window, and a LibreOffice never made active dropped every key. In the
+    app in front the keys must go where the person sees them: there, and
+    where the focus records are missing, the window is raised as before.
+    The Down key an agent sent to the menu its press had opened closed it,
+    the window it went to being made key."""
+    mac = _Desk(key, control)
+    posted, _ = _typing_fakes(monkeypatch, mac, frontmost_pid=frontmost)
+    performed: list[str] = []
+    asked: list[tuple[int, int]] = []
+
+    def make_key(window_id: int, current: int) -> bool:
+        asked.append((window_id, current))
+        mac.key, mac.control = window_id, object()
+        return True
+
+    def perform(element: object, action: str) -> int:
+        performed.append(action)
+        mac.key = 6
+        return 0
+
+    monkeypatch.setattr(macos_module._focus, "available", lambda: records)
+    monkeypatch.setattr(macos_module._focus, "make_key", make_key)
+    monkeypatch.setattr(macos_module._focus, "menus", lambda pid: {500} if menu else set())
+    monkeypatch.setattr(macos_module.AS, "AXUIElementPerformAction", perform)
+    monkeypatch.setattr(macos_module.AS, "AXUIElementSetAttributeValue", lambda element, name, value: 0)
+
+    result = mac.type("a", app=42, window_id=named)
+
+    assert (asked, performed, result["window_id"]) == (made, raised, 6)
+    assert [event["text"] for event, _ in posted if event["down"]] == ["a"]
+
+
 class _KeysMoveAway(MacOS):
     """An app whose keys go to window 5 until, at look ``moved_at``,
     something else has moved them to window 6."""
@@ -3674,7 +3751,7 @@ class _KeysMoveAway(MacOS):
         super().__init__()
         self.focused = iter([5] * (moved_at - 1) + [6])
 
-    def _keyboard_window(self, pid: int, window_id: int | None) -> int | None:
+    def _keyboard_window(self, pid: int, window_id: int | None, in_front: bool) -> int | None:
         return 5
 
     def _focused_window_id(self, pid: int) -> int | None:

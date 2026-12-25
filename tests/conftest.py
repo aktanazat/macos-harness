@@ -7,6 +7,7 @@ import sys
 
 import pytest
 
+import macos_harness._focus as focus_module
 import macos_harness._input_lock as input_lock_module
 import macos_harness.activity as activity_module
 import macos_harness.capture as capture_module
@@ -22,6 +23,13 @@ def no_secure_input(monkeypatch: pytest.MonkeyPatch) -> None:
     on say so."""
     monkeypatch.setattr(macos_module, "_secure_input_holder", lambda: None)
     monkeypatch.setattr(watch_module, "_secure_input_holder", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_window_server_focus(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never post focus records to a real app on the Mac running
+    them: the SkyLight calls behind `_focus` are absent."""
+    monkeypatch.setattr(focus_module, "_SKY", None)
 
 
 @pytest.fixture(autouse=True)
