@@ -10,7 +10,9 @@ follows [Semantic Versioning](https://semver.org/).
 - `mac_goto` shows any known screen of an app in one call and checks that it
   got there. Agents' own presses teach it the ways, kept only when the next
   screen shows that going there is all the press did; an app can also list its
-  screens and their links in `Contents/Resources/screens.json`.
+  screens and their links in `Contents/Resources/screens.json`. Each screen
+  is printed whole, and what every screen shows alike once, so one call reads
+  many pages.
 - `mac_tour` pictures many screens of an app to the end of their scrolling, in
   each look the app lists, such as light and dark, and shows only what changed
   since the last build.

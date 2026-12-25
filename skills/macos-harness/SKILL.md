@@ -11,7 +11,7 @@ Use the typed tools: the syntax below is all of it, so skip `--help`. Each actio
 mac_launch App  # start it in the background, first
 mac_state App  # its window as text, each line with an id; --no-diff for all of it again
 mac_state App --query words  # finds controls out of view too
-mac_goto App "Home" --then "Settings > Privacy" --after see  # screens it knows, each printed, all pictured
+mac_goto App "Home" --then "Settings > Privacy" --after see  # screens it knows, each printed whole, all pictured
 mac_tour App  # picture every screen; what changed since the last build
 mac_press App --state-id 12  # or --title "Whole label", or --text words
 mac_set App "new text" --state-id 7  # a field; true/false a checkbox; a number a slider

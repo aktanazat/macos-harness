@@ -2,7 +2,7 @@
 
 ## Screens
 
-`mac_goto App "Name" --then "Other"` shows each screen by the fewest known steps and prints it. A name it does not know lists the ones it does. Each step is checked; one that leads elsewhere stops there, prints what shows instead and exits 1. Go on from there by hand; with `--then` it goes on to the next screen itself.
+`mac_goto App "Name" --then "Other"` shows each screen by the fewest known steps and prints it whole; lines every screen shows alike are printed once, first, so one call reads many pages. A name it does not know lists the ones it does. Each step is checked; one that leads elsewhere stops there, prints what shows instead and exits 1. Go on from there by hand; with `--then` it goes on to the next screen itself.
 
 - The screens come from the app's own list, and from what agents press: a press, menu item, tab or sidebar row is kept only when the next screen shows that going there is all it did. What may change something is not kept, so `mac_goto` never sends it.
 - With a menu, sheet or dialog open it sends nothing: answer that first.

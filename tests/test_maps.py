@@ -226,6 +226,55 @@ def test_a_screen_behind_another_window_of_the_app_is_told_with_how_to_look_at_i
     assert "in front of it" not in front
 
 
+def _long_sidebar(mac: _House) -> None:
+    """Many controls every screen shows, so how one screen differs from the last reads shorter than it."""
+    read = mac._snapshot_tree
+
+    def longer(root: int, **how: object) -> _TreeSnapshot:
+        tree = read(root, **how)
+        tree.nodes[2:2] = [
+            {"depth": 2, "role": "AXCheckBox", "title": f"Pinned {n} " + "and a long caption " * 12, "frame": _FRAME, "element_index": mac._remember_element(object())}
+            for n in range(3)
+        ]
+        return tree
+
+    mac._snapshot_tree = longer
+
+
+@pytest.fixture
+def long_house(tmp_path: Path) -> _House:
+    mac = _House(tmp_path)
+    _long_sidebar(mac)
+    guide = Guide(mac, "House")
+    for label in ("Tasks", "People", "Home"):
+        mac.do_by_hand(guide, label)
+    str(mac.state(7))  # a first look, so the next reads come as differences
+    return mac
+
+
+def test_screens_visited_in_one_call_each_read_whole_with_what_all_show_printed_once(long_house: _House) -> None:
+    """Agents asked to quote each page read them again whole when a page came as its difference from the last."""
+    mac = long_house
+
+    text = worker.go(worker.Session(), mac, 7, {"screen": "Tasks", "then": ["People", "Home"]})["text"]
+
+    for heading in ("Tasks", "People", "Home"):
+        assert f'heading "{heading}"' in text
+        assert f'checkBox "{heading} option 0"' in text
+    for shared in ('button "Delete all"', 'checkBox "Pinned 2 '):
+        assert len([line for line in text.split("\n") if shared in line]) == 1
+    assert text.index("Delete all") < text.index("Tasks in")
+    assert "Changes since" not in text and '"after": "see"' not in text
+
+
+def test_one_screen_gone_to_is_read_whole_after_a_look_at_another(long_house: _House) -> None:
+    mac = long_house
+
+    text = worker.go(worker.Session(), mac, 7, {"screen": "Tasks"})["text"]
+
+    assert 'checkBox "Pinned 0 ' in text and 'checkBox "Tasks option 0"' in text and "Changes since" not in text
+
+
 def test_going_where_the_app_already_is_sends_nothing(house) -> None:
     mac, guide = house
 

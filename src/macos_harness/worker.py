@@ -615,9 +615,9 @@ def _ignored(mac: MacOS, reply: Mapping[str, object]) -> str:
     return _DROPPED if receipt["op"] == "click" else f"{_NO_COMMANDS}."
 
 
-def look(mac: MacOS, app: str | int, window_id: int | None) -> AppState | MacOSError:
+def look(mac: MacOS, app: str | int, window_id: int | None, *, diff: bool = True) -> AppState | MacOSError:
     try:
-        return mac.state(app, window_id=window_id)
+        return mac.state(app, window_id=window_id, diff=diff)
     except MacOSError as exc:
         return exc
 
@@ -820,10 +820,14 @@ def flows(session: Session, mac: MacOS, about: Mapping[str, object]) -> list[str
 
 
 def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
-    """Show known screens, one after another, and print each, with pictures when asked."""
+    """Show known screens, one after another, and print each whole, with
+    pictures when asked. What every screen shows alike is printed once: an
+    agent reading many pages came for what tells them apart."""
     way = guide(session, mac, app)
     limit = {key: values[key] for key in ("timeout",) if key in values}
-    arrivals, texts, taken = [], [], []
+    arrivals, taken = [], []
+    # Each screen's first line and its window's lines, or what went wrong there.
+    shown: list[tuple[str, list[str]]] = []
     for name in [values["screen"], *values.get("then", ())]:
         try:
             arrival = way.go(str(name), **limit)
@@ -831,22 +835,22 @@ def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) 
             if "then" not in values:
                 raise
             arrivals.append({"name": name, "ok": False, "why": str(exc)})
-            texts.append(str(exc))
+            shown.append((str(exc), []))
             continue
-        state = look(mac, app, arrival.window_id)
+        # Whole: the page an agent went to, not how it differs from the last one it saw.
+        state = look(mac, app, arrival.window_id, diff=False)
         arrivals.append(vars(arrival))
         front = next((each["window_id"] for each in mac.windows(way.pid) if each["on_screen"] and each["layer"] == 0), None)
         behind = f" Another window of the app is in front of it: look at this one with window_id {arrival.window_id}." if (
             arrival.ok and arrival.window_id != front and values.get("after") != "see"
         ) else ""
-        texts.append(f"{arrived(arrival)}{behind}\n{state if isinstance(state, MacOSError) else state.text}")
+        shown.append((f"{arrived(arrival)}{behind}", str(state).split("\n")))
         if values.get("after") == "see" and arrival.window_id is not None:
             try:
                 taken.append((arrival.name, Path(mac.see(app, window_id=arrival.window_id)["path"])))
             except MacOSError as exc:
-                texts.append(f"No picture: {exc}")
-    if "then" in values and values.get("after") != "see":
-        texts.append('This call takes "after": "see" to picture each screen too, in its own window.')
+                shown.append((f"No picture: {exc}", []))
+    texts = once_each(shown)
     result: dict[str, object] = {"arrivals": arrivals, "failed": not all(each["ok"] for each in arrivals)}
     if len(taken) == 1:
         result["image"] = str(taken[0][1])
@@ -857,6 +861,15 @@ def go(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) 
         result["image"] = sheets[0]
         texts.append(f"Pictures, four screens on each: {', '.join(sheets)}.")
     return {**result, "text": "\n\n".join(texts)}
+
+
+def once_each(shown: list[tuple[str, list[str]]]) -> list[str]:
+    """Each screen's text, with the lines that two or more screens and every
+    one of them show alike printed once, first."""
+    read = [lines for _, lines in shown if lines]
+    alike = set.intersection(*map(set, read)) if len(read) > 1 else set()
+    texts = [f"Every screen below shows these lines too:\n{chr(10).join(line for line in read[0] if line in alike)}"] if alike else []
+    return texts + ["\n".join([first, *(line for line in lines if line not in alike)]) for first, lines in shown]
 
 
 def visit(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
