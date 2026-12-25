@@ -1372,6 +1372,22 @@ def test_set_is_convergent_and_reads_back_changed_value() -> None:
     assert host.set_calls == 1
 
 
+@pytest.mark.parametrize(("held", "value", "sent"), [
+    pytest.param("1", 16, "16", id="a whole number into a text field"),
+    pytest.param("1", 1248.6, "1248.6", id="a decimal into a text field"),
+    pytest.param("1", 22.0, "22", id="a whole decimal into a text field"),
+    pytest.param(0.5, 0.75, 0.75, id="a number into a slider"),
+])
+def test_set_gives_an_attribute_a_value_of_the_kind_it_holds(held, value, sent) -> None:
+    """A number set on a text field as a number failed with -25201."""
+    host, operations = _ops()
+    host.value = held
+
+    receipt = operations.set(value, app="Demo", text="Field")
+
+    assert (receipt.outcome, host.value) == (Outcome.DONE, sent)
+
+
 def test_set_post_dispatch_read_failure_returns_failed_receipt() -> None:
     host, operations = _ops()
     host.get_results.extend(("old", MacOSError("readback failed", code=ErrorCode.AX_ERROR)))

@@ -438,6 +438,8 @@ follows [Semantic Versioning](https://semver.org/).
 - `mac.do.type` into a LibreOffice cell whose editor took the keyboard
   focus no longer waits out its whole deadline for the cell to show the
   text.
+- `mac_set` and `mac.do.set` with a number on a text field set its text;
+  they failed with AXError -25201.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

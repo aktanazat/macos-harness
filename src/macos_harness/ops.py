@@ -292,6 +292,11 @@ def _validate_set_value(value: JSONValue) -> JSONValue:
         ) from exc
 
 
+def _number_text(number: float) -> str:
+    """``number`` as a person types it into a field: a whole one without ``.0``."""
+    return str(int(number)) if isinstance(number, float) and number.is_integer() else str(number)
+
+
 def _value_summary(value: JSONValue) -> dict[str, JSONValue]:
     """A deterministic, non-reversible ``{"type", "length", "sha256"}``
     summary of a `set`/`toggle` attribute value for a `Receipt`, never
@@ -2510,6 +2515,11 @@ class Operations:
                     )
                 )
 
+            if isinstance(before, str) and isinstance(value, (int, float)) and not isinstance(value, bool):
+                # An attribute that holds text takes text: a number fails
+                # there with kAXErrorIllegalArgument (-25201).
+                value = _number_text(value)
+                canonical_value = canonicalize(value)
             canonical_before = canonicalize(before)
             if canonical_before == canonical_value:
                 verified = self._verify_postcondition(
