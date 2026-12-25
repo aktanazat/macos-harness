@@ -423,6 +423,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A click, hover or drag sent to an app behind the person's window no
+  longer brings its window over theirs; AppKit, Electron and LibreOffice
+  windows rose on every click (measured against Cua's BenchSentinel in a
+  virtual Mac on macOS 27.2).
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

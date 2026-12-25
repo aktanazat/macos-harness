@@ -3723,32 +3723,6 @@ def test_keys_for_a_named_window_follow_no_element_while_another_window_has_them
     assert mac._element(mac._focused_element(42, None)) is field
 
 
-def test_background_click_uses_private_event_source(monkeypatch) -> None:
-    mac = MacOS()
-    sources = []
-    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
-    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
-    monkeypatch.setattr(mac, "_pid", lambda app: 42)
-    monkeypatch.setattr(mac, "_post", lambda event, pid: None)
-    monkeypatch.setattr(mac, "_route_to_window", lambda event, window, point: None)
-    mac.hide_pointer()
-    _on_screen_windows(monkeypatch, (42, 7, 0, 0, 800, 600))
-    monkeypatch.setattr(
-        macos_module.AS,
-        "CGEventCreateMouseEvent",
-        lambda source, event_type, point, button: sources.append(source) or object(),
-    )
-
-    mac.click(
-        10,
-        20,
-        app="Slack",
-        coordinate_space="screen",
-    )
-
-    assert sources == [mac._event_source, mac._event_source]
-
-
 def test_coordinate_click_never_guesses_an_ax_action(monkeypatch) -> None:
     mac = MacOS()
     posted = []

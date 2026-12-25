@@ -210,6 +210,14 @@ _NOW_BASELINE = {
 # one ``NSEvent.mouseEventWithType:...windowNumber:`` fills, and the
 # recipe is the one https://github.com/Lakr233/bgclick-rev-skill recovered).
 _CG_EVENT_WINDOW_NUMBER = 51
+# A posted mouse-down made AppKit, Electron and LibreOffice order the
+# clicked window over the window in front, in every trial, unless the
+# event came from a source with the HID system's state and carried this
+# private field, set to one number for the whole gesture: then in none,
+# and the click still landed (macOS 27.2, 3 to 6 trials a variant; either
+# alone still raised). Cua Driver stamps it on each event of a gesture as
+# a click-group id, which is where it was learned.
+_CG_EVENT_GESTURE = 58
 _CORE_GRAPHICS = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
 
 
@@ -877,6 +885,31 @@ _HIT_AGAIN_SECONDS = 0.1
 # Mac waits for a pause this long in their input, and at most this long.
 _PERSON_PAUSE_SECONDS = 0.45
 _PERSON_WAIT_SECONDS = 2.5
+
+
+def _event_source(state: int) -> object:
+    """A Core Graphics event source with ``state`` that never quiets the
+    person's own input. A fresh source suppresses the user's hardware
+    input for 250 ms after every posted event; nothing here needs that
+    quiet window, and a typing loop would turn it into a stuck keyboard,
+    so every local event goes through in both states."""
+    source = AS.CGEventSourceCreate(state)
+    if source is None:
+        raise MacOSError("Could not create a Core Graphics event source", code=ErrorCode.AX_ERROR)
+    AS.CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0)
+    for suppression in (
+        AS.kCGEventSuppressionStateRemoteMouseDrag,
+        AS.kCGEventSuppressionStateSuppressionInterval,
+    ):
+        AS.CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+            source, AS.kCGEventFilterMaskPermitAllEvents, suppression
+        )
+    return source
+
+
+def _gesture() -> int:
+    """The number every event of one gesture carries (`_CG_EVENT_GESTURE`); never 0."""
+    return time.monotonic_ns() % 0x7FFFFFFF or 1
 
 
 def _secure_input_holder() -> int | None:
@@ -1637,24 +1670,9 @@ class MacOS:
         # The thread whose `mac.do` input is checked: its inputs take no
         # picture, while plain inputs from other threads still do.
         self._checked_thread: int | None = None
-        self._event_source = AS.CGEventSourceCreate(AS.kCGEventSourceStatePrivate)
-        if self._event_source is None:
-            raise MacOSError(
-                "Could not create a private Core Graphics event source",
-                code=ErrorCode.AX_ERROR,
-            )
-        # A fresh private source suppresses the user's own hardware input
-        # for 250 ms after every posted event. Nothing here needs that
-        # quiet window, and a typing loop would turn it into a stuck
-        # keyboard, so let every local event through in both states.
-        AS.CGEventSourceSetLocalEventsSuppressionInterval(self._event_source, 0.0)
-        for state in (
-            AS.kCGEventSuppressionStateRemoteMouseDrag,
-            AS.kCGEventSuppressionStateSuppressionInterval,
-        ):
-            AS.CGEventSourceSetLocalEventsFilterDuringSuppressionState(
-                self._event_source, AS.kCGEventFilterMaskPermitAllEvents, state
-            )
+        self._event_source = _event_source(AS.kCGEventSourceStatePrivate)
+        # Mouse events come from the HID system's state (`_CG_EVENT_GESTURE`).
+        self._pointer_source = _event_source(AS.kCGEventSourceStateHIDSystemState)
 
         from .controls import Accessibility
         from .ops import Operations
@@ -8416,10 +8434,11 @@ class MacOS:
             self._pointer_position = point
             self._overlay.move(*point)
             down_type, up_type, _ = _MOUSE_EVENTS[button]
+            gesture = _gesture()
             for click_count in range(1, clicks + 1):
                 for event_type in (down_type, up_type):
                     self._post_mouse(
-                        pid, window, button, event_type, point, click_state=click_count,
+                        pid, window, button, event_type, point, gesture, click_state=click_count,
                         flags=modifiers,
                     )
                     time.sleep(0.03)
@@ -8434,17 +8453,19 @@ class MacOS:
         button: str,
         event_type: int,
         point: tuple[float, float],
+        gesture: int,
         *,
         click_state: int | None = None,
         flags: int = 0,
     ) -> None:
         """Create one ``button`` mouse event of ``event_type`` at screen
         ``point``, holding the modifier ``flags``, bind it to ``window``,
-        and post it to ``pid``."""
+        mark it as part of ``gesture`` (`_gesture`), and post it to ``pid``."""
         event = AS.CGEventCreateMouseEvent(
-            self._event_source, event_type, point, _BUTTONS[button]
+            self._pointer_source, event_type, point, _BUTTONS[button]
         )
         self._route_to_window(event, window, point)
+        AS.CGEventSetIntegerValueField(event, _CG_EVENT_GESTURE, gesture)
         if click_state is not None:
             AS.CGEventSetIntegerValueField(event, AS.kCGMouseEventClickState, click_state)
         # Said even when none is held: the source goes on giving every later
@@ -8486,7 +8507,7 @@ class MacOS:
                 self._await_person_pause("hovering in the app in front", wait=0.0)
             self._pointer_position = point
             self._overlay.move(*point)
-            self._post_mouse(pid, window, "left", AS.kCGEventMouseMoved, point)
+            self._post_mouse(pid, window, "left", AS.kCGEventMouseMoved, point, _gesture())
             self._guard_focus(focus_before, pid, "hover")
         activity.action(self._overlay.agent_id, "hover", app_pid=pid, window_id=window.window_id)
         return self._pointer_result(
@@ -8536,9 +8557,10 @@ class MacOS:
             self._overlay.move(*start, duration=0)
             self._overlay.move(*end, duration=duration)
             down_type, up_type, drag_type = _MOUSE_EVENTS[button]
+            gesture = _gesture()
 
             def post(event_type: int, point: tuple[float, float]) -> None:
-                self._post_mouse(pid, window, button, event_type, point, flags=flags)
+                self._post_mouse(pid, window, button, event_type, point, gesture, flags=flags)
 
             post(down_type, start)
             self._pointer_position = end

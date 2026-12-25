@@ -546,7 +546,7 @@ class _Hovered(_Covered):
     def _hold_before_input(self, pid: int | None, window_id: int | None = None) -> None:
         return None
 
-    def _post_mouse(self, pid, window, button, event_type, point, *, click_state=None, flags=0) -> None:
+    def _post_mouse(self, pid, window, button, event_type, point, gesture, *, click_state=None, flags=0) -> None:
         self.moved.append((pid, point, window.window_id))
 
 
