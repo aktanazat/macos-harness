@@ -617,10 +617,8 @@ _SECRET_REFUSALS = frozenset({"secret_keeper_app", "secure_input_elsewhere", "se
 def _sent_nothing(exc: MacOSError) -> bool:
     """Whether a dispatch that raised ``exc`` stopped before any input
     left: keyboard focus moved off its element first, the deadline ran
-    out first, the person at this Mac never paused their own input or kept
-    a menu open (``menu_open``, ``person_pressing``,
-    ``keyboard_elsewhere``), a press found no one match to press
-    (``no_match``), an element click
+    out first, the person at this Mac never paused their own input, a
+    press found no one match to press (``no_match``), an element click
     found its target still moving (``still_moving``), a fill typed
     nothing (``nothing_typed``), or a paste never got the clipboard. A
     `_BlockedEffect` always comes after some input left."""
@@ -637,7 +635,7 @@ def _sent_nothing(exc: MacOSError) -> bool:
         return True
     return exc.code == ErrorCode.TIMEOUT.value and reason in {
         "deadline_exhausted_before_dispatch", "person_active", "pasteboard_busy", "no_match",
-        "still_moving", "menu_open", "person_pressing", "keyboard_elsewhere",
+        "still_moving",
     }
 
 
@@ -1413,10 +1411,7 @@ class _Host(Protocol):
         target_pid: int,
         operation: str,
     ) -> None: ...
-    def _yield_to_person(
-        self, pid: int | None, operation: str, *, forward: bool = False, press: bool = False,
-        closes_menus: bool = False,
-    ) -> None: ...
+    def _yield_to_person(self, pid: int | None, operation: str, *, forward: bool = False) -> None: ...
     def _checked_input(self, checked: bool) -> contextlib.AbstractContextManager[None]: ...
     def _element(self, element_index: int | Mapping[str, JSONValue]) -> object: ...
     def _element_pid(self, element: int | Mapping[str, JSONValue]) -> int | None: ...
@@ -3087,9 +3082,7 @@ class Operations:
             return named
 
         def dispatch(host: _Host, pid: int, deadline: _Deadline) -> None:
-            host._yield_to_person(
-                pid, f"pressing {key} in the app in front", closes_menus=key.casefold() in ("escape", "esc"),
-            )
+            host._yield_to_person(pid, f"pressing {key} in the app in front")
             host._refuse_secret_input(pid, "key")
             _require_focus(host, pid, field, window_id, "key")
             deadline.check_dispatch()
@@ -3167,7 +3160,7 @@ class Operations:
         def prepare(host: _Host, pid: int, deadline: _Deadline) -> dict[str, JSONValue]:
             nonlocal resolved
             if not dry_run:
-                host._yield_to_person(pid, "a click in the app in front", press=True)
+                host._yield_to_person(pid, "a click in the app in front")
             normalized_button = host._validate_button(button)
             normalized_clicks = host._validate_clicks(clicks)
             aimed_window = window_id

@@ -271,11 +271,8 @@ class FakeHost:
         if self.guard_error is not None:
             raise self.guard_error
 
-    def _yield_to_person(
-        self, pid: int | None, operation: str, *, forward: bool = False, press: bool = False,
-        closes_menus: bool = False,
-    ) -> None:
-        del pid, operation, forward, press, closes_menus
+    def _yield_to_person(self, pid: int | None, operation: str, *, forward: bool = False) -> None:
+        del pid, operation, forward
         if self.person_error is not None:
             raise self.person_error
 
@@ -1319,18 +1316,15 @@ def test_known_predispatch_press_timeout_keeps_the_once_token_available() -> Non
     ],
     ids=["found-and-pressed", "held-match", "across-apps", "toggle"],
 )
-@pytest.mark.parametrize("reason", ["person_active", "menu_open", "person_pressing", "keyboard_elsewhere"])
 def test_a_press_the_person_at_the_mac_kept_back_sent_nothing(
-    press: Callable[[Operations, dict[str, object]], Receipt], reason: str,
+    press: Callable[[Operations, dict[str, object]], Receipt],
 ) -> None:
-    """A press held back for a menu the person had open reported that it
-    may have acted, though nothing was sent."""
     host, operations = _ops()
     host.toggle_on_press = True
     refusal = MacOSError(
         "Someone is using this Mac's keyboard or mouse",
         code=ErrorCode.TIMEOUT,
-        details={"reason": reason},
+        details={"reason": "person_active"},
     )
     host.press_results.append(refusal)
     host.action_error = refusal
@@ -2707,9 +2701,8 @@ def test_keys_go_nowhere_once_focus_moved_to_another_element(verb: str) -> None:
     assert len(host.key_calls) + len(host.type_calls) == 1
 
 
-@pytest.mark.parametrize("reason", ["person_active", "menu_open"])
 @pytest.mark.parametrize("verb", ["key", "type"])
-def test_keys_go_nowhere_while_the_person_at_the_mac_never_pauses(verb: str, reason: str) -> None:
+def test_keys_go_nowhere_while_the_person_at_the_mac_never_pauses(verb: str) -> None:
     host, operations = _ops()
 
     def send() -> Receipt:
@@ -2720,13 +2713,13 @@ def test_keys_go_nowhere_while_the_person_at_the_mac_never_pauses(verb: str, rea
     host.person_error = MacOSError(
         "Someone is using this Mac's keyboard or mouse",
         code=ErrorCode.TIMEOUT,
-        details={"reason": reason},
+        details={"reason": "person_active"},
     )
     error = _failed(send)
     host.person_error = None
     retry = send()
 
-    assert error.receipt.error["details"]["reason"] == reason
+    assert error.receipt.error["details"]["reason"] == "person_active"
     assert error.receipt.acted is Acted.NO
     assert retry.replayed is False
     assert len(host.key_calls) + len(host.type_calls) == 1

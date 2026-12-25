@@ -452,35 +452,6 @@ follows [Semantic Versioning](https://semver.org/).
   fields since its last look, while the rest around it reads the same.
   A changed heading, text or field value the agent did not type still
   refuses it, as another record behind the same layout would be.
-- Pressing a pop-up button or a web page's `<select>`, or anything else
-  that opens a menu in an app behind the person's window, and a drag that
-  starts a drag session there, leave the person's window key: their
-  typing keeps landing in it while the menu is open, and the menu's items
-  still take a press. The app's window, which a menu lifts over theirs,
-  is put back under it. The person always wins: only what the harness's
-  own input set off, while it is under way or half a second after, is
-  ever undone, and nothing is when the person pressed a mouse button since
-  that input began; a menu the person opens in that app themselves keeps
-  their keys. The person is the app in front as the input begins, read
-  then from WindowServer, from any thread.
-- An app that brings itself forward during an input or half a second
-  after it, as GnuCash does on any click, gives the front back to the app
-  that had it, to the window it had in front, once the HID system's clocks
-  show the person did nothing from a second before the input began, about
-  half a second later; it kept the front until the person took it back.
-  No other app may have been in front between, and none another harness
-  process brings forward is touched: a switch of the person's own is never
-  undone. The input still stops with `FocusChangedError`, whose details
-  say `front_restored`.
-- Input to an app behind the person's window no longer closes a menu they
-  opened there or acts in it, and a click no longer closes Spotlight or a
-  menu open in another app; a click posted to any app closed Spotlight.
-  The input waits until it closes, and fails with `timeout` if it is still
-  open after 2.5 s, having sent nothing; the reason says why:
-  `menu_open` for a menu no agent opened, `person_pressing` while the
-  person presses a mouse button on that app, `keyboard_elsewhere` while
-  Spotlight or another app's menu has the keyboard. A menu any agent's
-  input opened takes input as before, and Escape is never held.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

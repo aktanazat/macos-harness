@@ -364,10 +364,7 @@ class _BusyFormRouteHost(FormRouteHost):
         self.busy = 0
         self.refusals = 0
 
-    def _yield_to_person(
-        self, pid: int | None, operation: str, *, forward: bool = False, press: bool = False,
-        closes_menus: bool = False,
-    ) -> None:
+    def _yield_to_person(self, pid: int | None, operation: str, *, forward: bool = False) -> None:
         if self.refusals < self.busy:
             self.refusals += 1
             self.clock.sleep(2.5)
