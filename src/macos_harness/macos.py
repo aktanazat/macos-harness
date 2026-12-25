@@ -24,7 +24,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -2258,25 +2258,29 @@ class MacOS:
                 },
             )
 
+    @contextmanager
+    def _keeping_front(
+        self, pid: int | None, earlier: dict[str, Any] | None = None, *, menus: bool = False
+    ) -> Iterator[dict[str, Any] | None]:
+        """While input goes to ``pid`` and for a moment after, watch over the
+        app WindowServer has in front as it begins (`_focus.guarding`), with
+        ``menus`` for a press, click or drag that may open a menu. Yields
+        that app, for `_guard_focus` to measure the input against: the
+        person may have switched since ``earlier``, the caller's own read,
+        which is yielded where WindowServer cannot say. An agent's handle
+        names no pid."""
+        if pid is None:
+            yield earlier
+            return
+        with _focus.guarding(pid, menus=menus) as front:
+            app = None if front is None else self._application_with_pid(front)
+            yield earlier if app is None else self._app_info(app)
+
     @staticmethod
     def _since_person() -> float:
         """Seconds since the person at this Mac last pressed a key or
-        used a mouse, trackpad, or tablet. macOS counts an event posted
-        to one process, the only way any harness run sends input, under
-        `kCGAnyInputEventType` but never under its own type (measured on
-        macOS 27), so these clocks of each type leave every harness run's
-        input out."""
-        return min(
-            AS.CGEventSourceSecondsSinceLastEventType(AS.kCGEventSourceStateHIDSystemState, kind)
-            for kind in (
-                AS.kCGEventKeyDown, AS.kCGEventKeyUp, AS.kCGEventFlagsChanged,
-                AS.kCGEventMouseMoved, AS.kCGEventScrollWheel,
-                AS.kCGEventLeftMouseDown, AS.kCGEventLeftMouseUp, AS.kCGEventLeftMouseDragged,
-                AS.kCGEventRightMouseDown, AS.kCGEventRightMouseUp, AS.kCGEventRightMouseDragged,
-                AS.kCGEventOtherMouseDown, AS.kCGEventOtherMouseUp, AS.kCGEventOtherMouseDragged,
-                AS.kCGEventTabletPointer, AS.kCGEventTabletProximity,
-            )
-        )
+        used a mouse, trackpad, or tablet (`_focus.seconds_since_person`)."""
+        return _focus.seconds_since_person()
 
     def _yield_to_person(self, pid: int | None, operation: str, *, forward: bool = False) -> None:
         """Hold ``operation`` for a pause in the input of the person at
@@ -5256,18 +5260,22 @@ class MacOS:
         if attribute in _FOCUS_ATTRIBUTES:
             if attribute == "AXFrontmost":
                 self._require_agents_app(pid, "bringing it forward")
+                _focus.allow_front(pid)
             self._yield_to_person(pid, f"setting {attribute}", forward=attribute == "AXFrontmost")
         if isinstance(value, str):
             self._refuse_secret_input(pid, "set")
         self._hold_before_input(pid)
         self._show_element_pointer(element_index)
         window_id = self._element_window_id(element)
+        keeping = nullcontext() if attribute == "AXFrontmost" else self._keeping_front(pid)
         if not self._is_ax_element(element):
-            element.client.set(element, attribute, value)
+            with keeping:
+                element.client.set(element, attribute, value)
         else:
             if attribute == "AXSelectedTextRange" and isinstance(value, Mapping):
                 value = AS.AXValueCreate(AS.kAXValueCFRangeType, (location, length))
-            error = AS.AXUIElementSetAttributeValue(element, attribute, value)
+            with keeping:
+                error = AS.AXUIElementSetAttributeValue(element, attribute, value)
             if error != _AX_SUCCESS:
                 raise _ax_error(
                     f"Set {attribute} on element {element_index}",
@@ -5330,9 +5338,11 @@ class MacOS:
         def performed() -> dict[str, JSONValue]:
             return {"action": normalized, "pid": pid, "window_id": window_id, "frontmost": self._frontmost_app()}
 
+        keeping = nullcontext() if normalized == "AXScrollToVisible" else self._keeping_front(pid, menus=True)
         if not self._is_ax_element(element):
             marked = self._show_element_pointer(pointer_ref)
-            element.client.perform(element, normalized)
+            with keeping:
+                element.client.perform(element, normalized)
             self._pulse_element_pointer(marked and normalized == "AXPress")
             return performed()
         available = self._actions(element)
@@ -5356,7 +5366,8 @@ class MacOS:
             if self._overlay.identity is not None:
                 pointer_ref = self._remember_element(element)
         marked = self._show_element_pointer(pointer_ref)
-        error = AS.AXUIElementPerformAction(element, normalized)
+        with keeping:
+            error = AS.AXUIElementPerformAction(element, normalized)
         if error == _AX_SUCCESS or self._gone_after_action(element, error):
             self._pulse_element_pointer(marked and normalized == "AXPress")
             return performed()
@@ -7743,6 +7754,7 @@ class MacOS:
         # Sent first, so the agent screen companion takes the activation for
         # the agent's, not for the person typing at the Mac.
         activity.action(self._overlay.agent_id, "activate", app_pid=pid)
+        _focus.allow_front(pid)
         running.activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
         frontmost, activated = self._await_frontmost(pid, timeout)
         via = "appkit" if activated else None
@@ -8545,14 +8557,15 @@ class MacOS:
             self._overlay.move(*point)
             down_type, up_type, _ = _MOUSE_EVENTS[button]
             gesture = _gesture()
-            for click_count in range(1, clicks + 1):
-                for event_type in (down_type, up_type):
-                    self._post_mouse(
-                        pid, window, button, event_type, point, gesture, click_state=click_count,
-                        flags=modifiers,
-                    )
-                    time.sleep(0.03)
-                self._guard_focus(focus_before, pid, "click")
+            with self._keeping_front(pid, focus_before, menus=True) as before:
+                for click_count in range(1, clicks + 1):
+                    for event_type in (down_type, up_type):
+                        self._post_mouse(
+                            pid, window, button, event_type, point, gesture, click_state=click_count,
+                            flags=modifiers,
+                        )
+                        time.sleep(0.03)
+                    self._guard_focus(before, pid, "click")
         self._overlay.click()
         return focus_before is not None and int(focus_before["pid"]) == pid
 
@@ -8672,20 +8685,21 @@ class MacOS:
             def post(event_type: int, point: tuple[float, float]) -> None:
                 self._post_mouse(pid, window, button, event_type, point, gesture, flags=flags)
 
-            post(down_type, start)
-            self._pointer_position = end
-            for index in range(1, max(1, steps) + 1):
-                ratio = index / max(1, steps)
-                post(
-                    drag_type,
-                    (
-                        start[0] + (end[0] - start[0]) * ratio,
-                        start[1] + (end[1] - start[1]) * ratio,
-                    ),
-                )
-                time.sleep(max(0.0, duration) / max(1, steps))
-            post(up_type, end)
-            self._guard_focus(focus_before, pid, "drag")
+            with self._keeping_front(pid, focus_before, menus=True) as before:
+                post(down_type, start)
+                self._pointer_position = end
+                for index in range(1, max(1, steps) + 1):
+                    ratio = index / max(1, steps)
+                    post(
+                        drag_type,
+                        (
+                            start[0] + (end[0] - start[0]) * ratio,
+                            start[1] + (end[1] - start[1]) * ratio,
+                        ),
+                    )
+                    time.sleep(max(0.0, duration) / max(1, steps))
+                post(up_type, end)
+                self._guard_focus(before, pid, "drag")
         activity.action(self._overlay.agent_id, "drag", app_pid=pid, window_id=window.window_id)
         result = self._pointer_result(
             app, pid, window.window_id,
@@ -8884,29 +8898,30 @@ class MacOS:
             target = self._keyboard_window(pid, window_id, in_front)
             packed = in_front and not self._focus_takes_single_keys(pid)
             sent = 0
-            for chunk in _typing_chunks(text, packed=packed):
-                if not in_front and target is not None:
-                    self._guard_keyboard_window(pid, target, sent, len(text))
-                if packed and chunk not in _KEY_ONLY_CHARACTERS:
-                    keycode, flags = 0, 0
-                else:
-                    keycode, flags = _character_key(chunk)
-                down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
-                up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
-                length = len(chunk.encode("utf-16-le")) // 2
-                AS.CGEventKeyboardSetUnicodeString(down, length, chunk)
-                AS.CGEventKeyboardSetUnicodeString(up, length, chunk)
-                AS.CGEventSetFlags(down, flags)
-                AS.CGEventSetFlags(up, flags)
-                self._post(down, pid)
-                self._post(up, pid)
-                sent += len(chunk)
-                if not packed:
-                    time.sleep(0.01)
-                if not in_front:
-                    # A frontmost app took focus already, so the guard that
-                    # stops when the target steals it has nothing to catch.
-                    self._guard_focus(focus_before, pid, "typing")
+            with self._keeping_front(pid, focus_before) as before:
+                for chunk in _typing_chunks(text, packed=packed):
+                    if not in_front and target is not None:
+                        self._guard_keyboard_window(pid, target, sent, len(text))
+                    if packed and chunk not in _KEY_ONLY_CHARACTERS:
+                        keycode, flags = 0, 0
+                    else:
+                        keycode, flags = _character_key(chunk)
+                    down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
+                    up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
+                    length = len(chunk.encode("utf-16-le")) // 2
+                    AS.CGEventKeyboardSetUnicodeString(down, length, chunk)
+                    AS.CGEventKeyboardSetUnicodeString(up, length, chunk)
+                    AS.CGEventSetFlags(down, flags)
+                    AS.CGEventSetFlags(up, flags)
+                    self._post(down, pid)
+                    self._post(up, pid)
+                    sent += len(chunk)
+                    if not packed:
+                        time.sleep(0.01)
+                    if not in_front:
+                        # A frontmost app took focus already, so the guard that
+                        # stops when the target steals it has nothing to catch.
+                        self._guard_focus(before, pid, "typing")
             self._note_typed(pid, target, self._focused_control(pid))
         activity.action(self._overlay.agent_id, "type", app_pid=pid, window_id=target)
         return self._keyboard_result(
@@ -9026,36 +9041,37 @@ class MacOS:
             target = self._keyboard_window(pid, window_id, in_front)
             active_flags = 0
             pressed: list[tuple[int, int]] = []
-            try:
-                for modifier_keycode, modifier_flag in parsed_modifiers:
-                    active_flags |= modifier_flag
-                    event = AS.CGEventCreateKeyboardEvent(
-                        self._event_source, modifier_keycode, True
-                    )
-                    AS.CGEventSetFlags(event, active_flags)
-                    self._post(event, pid)
-                    pressed.append((modifier_keycode, modifier_flag))
-                    time.sleep(0.005)
+            with self._keeping_front(pid, focus_before) as before:
+                try:
+                    for modifier_keycode, modifier_flag in parsed_modifiers:
+                        active_flags |= modifier_flag
+                        event = AS.CGEventCreateKeyboardEvent(
+                            self._event_source, modifier_keycode, True
+                        )
+                        AS.CGEventSetFlags(event, active_flags)
+                        self._post(event, pid)
+                        pressed.append((modifier_keycode, modifier_flag))
+                        time.sleep(0.005)
 
-                for pressing in range(repeat):
-                    if pressing and not in_front:
-                        self._guard_focus(focus_before, pid, f"key {key!r}")
-                    down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
-                    up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
-                    AS.CGEventSetFlags(down, active_flags)
-                    AS.CGEventSetFlags(up, active_flags)
-                    self._post(down, pid)
-                    self._post(up, pid)
-            finally:
-                for modifier_keycode, modifier_flag in reversed(pressed):
-                    active_flags &= ~modifier_flag
-                    event = AS.CGEventCreateKeyboardEvent(
-                        self._event_source, modifier_keycode, False
-                    )
-                    AS.CGEventSetFlags(event, active_flags)
-                    self._post(event, pid)
-            time.sleep(0.01)
-            self._guard_focus(focus_before, pid, f"key {key!r}")
+                    for pressing in range(repeat):
+                        if pressing and not in_front:
+                            self._guard_focus(before, pid, f"key {key!r}")
+                        down = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, True)
+                        up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
+                        AS.CGEventSetFlags(down, active_flags)
+                        AS.CGEventSetFlags(up, active_flags)
+                        self._post(down, pid)
+                        self._post(up, pid)
+                finally:
+                    for modifier_keycode, modifier_flag in reversed(pressed):
+                        active_flags &= ~modifier_flag
+                        event = AS.CGEventCreateKeyboardEvent(
+                            self._event_source, modifier_keycode, False
+                        )
+                        AS.CGEventSetFlags(event, active_flags)
+                        self._post(event, pid)
+                time.sleep(0.01)
+                self._guard_focus(before, pid, f"key {key!r}")
             self._note_typed(pid, target, self._focused_control(pid))
         activity.action(self._overlay.agent_id, "key", app_pid=pid, window_id=target, key=key)
         return self._keyboard_result(
@@ -9072,6 +9088,13 @@ class MacOS:
         app's dialog or a permission prompt."""
         self._script_through_door(source, timeout=timeout)
         self._pictures_acted()
+        if _SCRIPT_FORWARD.search(source):
+            # Bringing a running app it names forward is the agent's doing.
+            for match in _SCRIPT_APPS.finditer(source):
+                with suppress(ApplicationNotFoundError):
+                    app = self._running_copy(self._application_url(match[1] or match[2]))
+                    if app is not None:
+                        _focus.allow_front(int(app.processIdentifier()))
         target = _SCRIPT_APPS.search(source)
         app = (target[1] or target[2]) if target else None
         try:

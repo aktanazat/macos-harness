@@ -27,8 +27,8 @@ def no_secure_input(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def no_window_server_focus(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Tests never post focus records to a real app on the Mac running
-    them: the SkyLight calls behind `_focus` are absent."""
+    """Tests never tap, reorder or hand the front to a real app on the Mac
+    running them: the SkyLight calls behind `_focus` are absent."""
     monkeypatch.setattr(focus_module, "_SKY", None)
 
 

@@ -452,6 +452,17 @@ follows [Semantic Versioning](https://semver.org/).
   fields since its last look, while the rest around it reads the same.
   A changed heading, text or field value the agent did not type still
   refuses it, as another record behind the same layout would be.
+- Pressing a pop-up button or a web page's `<select>`, or anything else
+  that opens a menu in an app behind the person's window, and a drag that
+  starts a drag session there, leave the person's window key: their
+  typing keeps landing in it while the menu is open, and the menu's items
+  still take a press. The app's window, which a menu lifts over theirs,
+  is put back under it. The person always wins: only what the harness's
+  own input set off, while it is under way or half a second after, is
+  ever undone, and nothing is when the person pressed a mouse button since
+  that input began; a menu the person opens in that app themselves keeps
+  their keys. The person is the app in front as the input begins, read
+  then from WindowServer, from any thread.
 - `mac.relaunch` right after an app quit returned the copy that had ended, or
   failed with "a miscellaneous error occurred"; it now waits until macOS lets go
   of it.

@@ -5197,6 +5197,31 @@ def test_an_unknown_role_names_every_close_role() -> None:
     assert suggested.split(", ") == ["AXButton", "AXMenuButton", "AXRadioButton", "AXPopUpButton"]
 
 
+@pytest.mark.parametrize(("source", "noted"), [
+    pytest.param('tell application "Calculator" to activate', [42], id="it brings Calculator forward"),
+    pytest.param('tell application "Calculator" to get name', [], id="it only asks Calculator"),
+    pytest.param("return 1", [], id="it addresses no app"),
+])
+def test_a_script_notes_only_the_app_it_brings_forward(monkeypatch, source: str, noted: list[int]) -> None:
+    """Every script noted every app as one an agent brought forward, and
+    meanwhile the person's typing went into another agent's open menu."""
+    mac = MacOS()
+    calls: list[int] = []
+    monkeypatch.setattr(macos_module._focus, "allow_front", calls.append)
+    monkeypatch.setattr(mac, "_application_url", lambda app: app)
+    monkeypatch.setattr(
+        mac, "_running_copy", lambda url: _RunningApp("com.apple.calculator", "Calculator") if url == "Calculator" else None,
+    )
+    monkeypatch.setattr(
+        macos_module.subprocess, "run",
+        lambda command, **options: subprocess.CompletedProcess(command, 0, stdout="", stderr=""),
+    )
+
+    mac.script(source)
+
+    assert calls == noted
+
+
 def test_a_script_runs_until_it_ends_without_a_timeout(monkeypatch) -> None:
     """`script` stopped every script at 15 s unless the caller passed a
     longer timeout; this one outlasts any timeout it is given."""
