@@ -606,8 +606,7 @@ def test_each_tools_one_line_shows_how_to_call_it_within_what_omp_shows() -> Non
 
 
 @pytest.mark.parametrize(("tool", "option"), [
-    ("mac_tour", "--here"),
-    ("mac_press", "film"), ("mac_steps", "film"),
+    ("mac_see", "--path"), ("mac_see", "--against"), ("mac_tour", "--here"), ("mac_press", "film"), ("mac_steps", "film"),
 ])
 def test_the_new_options_are_found_without_help(tool: str, option: str) -> None:
     from macos_harness.tools import TOOLS

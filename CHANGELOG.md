@@ -33,6 +33,9 @@ follows [Semantic Versioning](https://semver.org/).
   of what scrolls in it, puts it back, and prints every line it said.
 - Actions take `after: film`: what changed, and pictures from before, just
   after and once settled on one sheet; `mac_steps` pictures before and after.
+- `mac_see` with `against`, an earlier picture's absolute path, says where the
+  picture differs from it, another window's or the same one's, and shows each
+  place in both.
 - `mac_who` says which agent session uses which app, which apps are claimed
   for agents, and which apps came forward lately and why.
 - `mac_steps` takes `set` steps, so a whole form is filled in one call, each

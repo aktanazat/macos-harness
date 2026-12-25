@@ -597,13 +597,6 @@ def test_a_picture_goes_where_the_agent_asks() -> None:
     assert taken["path"] == reply["image"] == "/private/var/tmp/shot.png"
 
 
-def test_a_picture_is_never_written_to_a_path_that_is_not_absolute() -> None:
-    """The worker's folder is /: shot.png became /shot.png, shots/shot.png an internal error."""
-    mac = SimpleNamespace(see=lambda app, **how: pytest.fail("pictured"))
-    with pytest.raises(MacOSError, match="absolute path"):
-        worker.read_window(worker.Session(), mac, "Mail", {"path": "shots/shot.png"})
-
-
 def test_who_says_which_session_uses_which_app_and_what_came_forward(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Agents asked by hand which session took the front; the guard, the claims and the service each knew a part."""
     import macos_harness.macos as macos_module
@@ -643,3 +636,10 @@ def test_who_with_nothing_written_yet_says_so(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(client, "agents", list)
     text = worker.who(worker.Session(), SimpleNamespace(status=lambda app: {}), None, {})["text"]
     assert text.count("- none") == 3
+
+
+def test_a_picture_is_never_written_to_a_path_that_is_not_absolute() -> None:
+    """The worker's folder is /: shot.png became /shot.png, shots/shot.png an internal error."""
+    mac = SimpleNamespace(see=lambda app, **how: pytest.fail("pictured"))
+    with pytest.raises(MacOSError, match="absolute path"):
+        worker.read_window(worker.Session(), mac, "Mail", {"path": "shots/shot.png"})

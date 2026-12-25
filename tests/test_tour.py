@@ -702,3 +702,35 @@ def test_a_batch_that_closes_its_window_still_comes_back_with_what_it_did(drawn:
     reply = worker.batch(worker.Session(), drawn, 7, {"steps": [{"op": "press", "title": "Send"}], "after": after})
 
     assert reply["text"].startswith("2 steps done") and "window 1 is gone" in reply["text"]
+
+
+@pytest.mark.parametrize(("mark", "said"), [
+    ((60, 40, 10, 10, 90), "differs from"),
+    (None, "no place differs"),
+])
+def test_a_picture_compared_with_an_earlier_one_says_where_they_differ(tmp_path: Path, mark: tuple[int, ...] | None, said: str) -> None:
+    """Agents pictured two windows back to back and compared them by eye, 65 times since September."""
+    earlier = _picture(tmp_path / "a.png")
+    now = _picture(tmp_path / "b.png", *([mark] if mark else []))
+    mac = SimpleNamespace(see=lambda app, **how: {"path": str(now), "window_id": 3})
+
+    reply = worker.read_window(worker.Session(), mac, "App", {"against": str(earlier)})
+
+    assert said in reply["text"]
+    assert reply["image"] == str(now)  # the picture clicks are measured on, never the sheet
+    if mark is not None:
+        assert "x 56-72, y 40-56" in reply["text"] and "not to click on" in reply["text"]
+
+
+def test_pictures_of_two_sizes_are_shown_side_by_side(tmp_path: Path) -> None:
+    earlier = _picture(tmp_path / "a.png", size=(100, 60))
+    now = _picture(tmp_path / "b.png")
+    mac = SimpleNamespace(see=lambda app, **how: {"path": str(now)})
+
+    assert "different sizes" in worker.read_window(worker.Session(), mac, "App", {"against": str(earlier)})["text"]
+
+
+def test_a_picture_is_never_compared_with_a_path_that_is_not_absolute() -> None:
+    mac = SimpleNamespace(see=lambda app, **how: pytest.fail("pictured"))
+    with pytest.raises(MacOSError, match="absolute path"):
+        worker.read_window(worker.Session(), mac, "App", {"against": "a.png"})

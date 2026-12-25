@@ -367,6 +367,16 @@ def sheets(tiles: Sequence[tuple[str, Path | None, Path, Sequence[Box]]], folder
     return out
 
 
+def compare(first: Path, second: Path, folder: Path) -> tuple[list[Box] | None, list[Path]]:
+    """Where two pictures differ, as boxes in pixels, and sheets showing each
+    place in both; None and both side by side when they are not of one size."""
+    one, other = Picture.of(load(first)), Picture.of(load(second))
+    if (one.width, one.height) != (other.width, other.height):
+        return None, overview([(f"{one.width}x{one.height}", first), (f"{other.width}x{other.height}", second)], folder)
+    places = boxes(differing(one, other))
+    return places, sheets([("compared", first, second, places)], folder) if places else []
+
+
 def _gathered(places: Sequence[Box], width: int) -> list[Box]:
     """``places`` joined where showing them apart would repeat most of a picture."""
     out: list[Box] = []

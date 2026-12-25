@@ -878,11 +878,31 @@ def read_window(session: Session, mac: MacOS, app: str | int | None, values: dic
     crop = values.get("crop")
     if crop is not None:
         values["crop"] = tuple(crop[name] for name in ("x", "y", "width", "height"))
+    against = values.pop("against", None)
     if "path" in values:
         absolute(values["path"], "path")
+    earlier = None if against is None else absolute(against, "against")
     seen = mac.see(app, **values)
     about = {key: seen[key] for key in ("path", "window_id", "title", "width", "height", "on_screen", "warning", "note", "changed") if key in seen}
-    return {"see": seen, "image": seen["path"], "text": f"Pass this path as screenshot for x/y clicks.\n{json.dumps(about, ensure_ascii=False)}"}
+    reply = {"see": seen, "image": seen["path"], "text": f"Pass this path as screenshot for x/y clicks.\n{json.dumps(about, ensure_ascii=False)}"}
+    if against is not None:
+        reply["text"] += "\n" + compared(earlier, Path(seen["path"]))
+    return reply
+
+
+def compared(earlier: Path, now: Path) -> str:
+    """How this picture differs from ``earlier``, and the sheet that shows each
+    place in both; the reply's picture stays the one clicks are measured on.
+    Agents put two pictures side by side by eye."""
+    from .tour import compare
+
+    places, sheets = compare(earlier, now, Path(tempfile.mkdtemp(prefix="macos-harness-compare-")))
+    if places is None:
+        return f"The two pictures are of different sizes, so they are shown side by side: {sheets[0]}."
+    if not places:
+        return f"Same as {earlier}: no place differs by a visible shade."
+    said = "; ".join(f"x {left}-{right}, y {top}-{bottom}" for left, top, right, bottom in places)
+    return f"Where it differs from {earlier} ({len(places)}), in pixels of these pictures: {said}. Each shown in both, a sheet not to click on: {', '.join(map(str, sheets))}."
 
 
 def read_whole(session: Session, mac: MacOS, app: str | int) -> dict[str, object]:

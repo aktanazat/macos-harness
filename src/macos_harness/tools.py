@@ -166,7 +166,7 @@ _STEP: Schema = {
 }
 
 TOOLS: tuple[Tool, ...] = (
-    Tool("see", "See app", "Capture a Mac app window, or a display, without activating it.", {
+    Tool("see", "See app", "Capture a Mac app window, or a display, without activating it; against an earlier picture, say what differs.", {
         "window_index": {"type": "integer", "minimum": 0},
         "window_id": _WINDOW,
         "display": {"type": "integer", "minimum": 0, "description": "Capture this display instead; 0 is the main one."},
@@ -175,6 +175,7 @@ TOOLS: tuple[Tool, ...] = (
         "max_width": {"type": "integer", "exclusiveMinimum": 0},
         "after_change": {"type": "boolean", "description": "Wait until the window changed and held still."},
         "path": {"type": "string", "minLength": 1, "description": "Write the PNG here instead of a temporary file."},
+        "against": {"type": "string", "minLength": 1, "description": "An earlier picture's path: say where this one differs."},
         "timeout": _TIMEOUT,
     }, app="screen"),
     Tool("state", "Read app", "Read Mac app window controls as compact text.", {
@@ -336,7 +337,7 @@ TOOLS: tuple[Tool, ...] = (
 # goes into every session that has the Mac tools, so the rest stay in --help.
 _AFTER_SHOWN = "[--after see|film]"
 SHOWN = {
-    "see": "[--window-id N] [--path ABS] [--display N] [--zoom N]",
+    "see": "[--window-id N] [--path ABS] [--against PNG] [--display N] [--zoom N]",
     "state": "[--query TEXT] [--window-id N] [--no-diff]",
     "query": "[--text TEXT] [--role AXRole] [--limit N]",
     "windows": "[--all-layers]",
