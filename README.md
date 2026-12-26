@@ -767,6 +767,11 @@ role and labels. Typed text, values and script source are never sent. With
 no companion listening, the send fails at once and nothing is kept. Browser
 agents are read from the browser harness daemons' local `/agents.json`.
 
+**Not installed since 2026-12-25.** The guard below ran during two kernel panics
+in one day (`watchdog timeout: no checkins from watchdogd`), and there were none
+in the weeks before it. It is not known to be the cause; do not load it on a Mac
+that matters until it is known not to be.
+
 A second process of it, `agent-screen guard`, gives the front back to you when
 an agent takes it: when an app an agent started comes forward, or an agent
 brings one of yours forward with `open`, AppleScript, a tool inside the app or
@@ -798,7 +803,6 @@ when it ends.
 ```bash
 native/agent-screen/install.sh   # build, sign, install ~/.local/bin/agent-screen
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.aktan.agent-screen.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.aktan.front-guard.plist
 ```
 
 It needs Accessibility and Screen Recording for `~/.local/bin/agent-screen`.

@@ -23,7 +23,7 @@ mkdir -p "$HOME/.agents/skills"
 ln -sfn "$INSTALLED/skill" "$HOME/.agents/skills/macos-harness"
 
 native/agent-screen/install.sh
-for job in dev.aktan.mac-service dev.aktan.agent-screen dev.aktan.front-guard; do
+for job in dev.aktan.mac-service dev.aktan.agent-screen; do
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$job.plist" 2>/dev/null || true
   launchctl kickstart -k "gui/$(id -u)/$job"
 done
