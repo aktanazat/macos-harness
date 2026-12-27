@@ -43,6 +43,7 @@ class Connection:
         self._sock = sock
         self._stream = sock.makefile("rb")
         self._next = 0
+        self._interrupted = False
 
     def __enter__(self) -> Self:
         return self
@@ -56,6 +57,7 @@ class Connection:
 
     def interrupt(self) -> None:
         """End the line while another thread waits on it."""
+        self._interrupted = True
         with contextlib.suppress(OSError):
             self._sock.shutdown(socket.SHUT_RDWR)
 
@@ -147,17 +149,27 @@ def request(verb: str, app: str | None, agent_id: str, args: dict[str, object]) 
 def call(
     verb: str, app: str | None, agent_id: str, args: dict[str, object],
     opened: Callable[[Connection], None] = lambda connection: None, host: int | None = None,
+    *, reach_fn: Callable[[], Connection] | None = None,
 ) -> dict[str, object]:
     """Run one tool and return its reply; `worker.answer` shapes it. ``host``
     is the process that lives as long as the agent does, this one unless given.
     ``opened`` is handed the connection, whose `interrupt` cancels the call."""
     message = {"op": "tool", "host": host or os.getpid(), **request(verb, app, agent_id, args)}
+    retried = False
     while True:
-        with reach() as connection:
+        connect_now = reach if reach_fn is None else reach_fn
+        with connect_now() as connection:
             opened(connection)
             try:
                 reply = connection.ask(message)[0]
             except ConnectionError as exc:
+                if not connection._interrupted and not retried:
+                    from .tools import BY_VERB
+
+                    tool = BY_VERB.get(verb)
+                    if tool is not None and tool.approval == "read":
+                        retried = True
+                        continue
                 raise MacOSError(
                     f"The shared Mac service went away during {verb}. Whether input was sent is unknown; "
                     "read the app before trying again",
@@ -165,6 +177,7 @@ def call(
                 ) from exc
         if reply.get("ok") is True or reply["error"]["code"] != RESTARTING:
             return reply
+        time.sleep(0.05)
 
 
 def failed(reply: dict[str, object]) -> bool:

@@ -318,21 +318,24 @@ class WindowCatalog:
     screen, the frames of its app's on-screen windows, and the displays."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._kept: tuple[int, tuple[object, ...], object] | None = None
 
     def content(self, window_id: int, timeout: float) -> object:
         _require_screencapturekit()
-        layout = _layout(window_id)
-        if self._kept is not None and self._kept[:2] == (window_id, layout):
-            return self._kept[2]
-        content = _shareable_content(timeout)
-        # A window that moved while the list was taken may be listed where
-        # it was or where it went, so that list serves this capture only.
-        self._kept = (window_id, layout, content) if _layout(window_id) == layout else None
-        return content
+        with self._lock:
+            layout = _layout(window_id)
+            if self._kept is not None and self._kept[:2] == (window_id, layout):
+                return self._kept[2]
+            content = _shareable_content(timeout)
+            # A window that moved while the list was taken may be listed where
+            # it was or where it went, so that list serves this capture only.
+            self._kept = (window_id, layout, content) if _layout(window_id) == layout else None
+            return content
 
     def forget(self) -> None:
-        self._kept = None
+        with self._lock:
+            self._kept = None
 
 
 def _layout(window_id: int) -> tuple[object, ...]:

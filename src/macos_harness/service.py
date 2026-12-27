@@ -18,8 +18,11 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import signal
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,9 +40,35 @@ from .tools import TOOLS
 _IDLE_SECONDS = 600.0
 # How long a stopping service still tells late requests that they did not run.
 _LAST_WORDS = 0.5
+_TEMP_SCREENSHOT_AGE = 3600.0
 # asyncio stops at 64 KB a line unless told more; a reply can carry a whole table or window.
 _LINE = sys.maxsize
 _PACKAGE = Path(__file__).parent
+
+
+def _clean_temp_screenshots(temp_dir: Path | None = None, *, max_age_s: float = _TEMP_SCREENSHOT_AGE) -> None:
+    """Remove `$TMPDIR/macos-harness-*` temp screenshot directories and PNGs
+    older than `max_age_s` (default 1 hour), leaving `macos-harness-state`,
+    VM copies, and lock files untouched."""
+    root = temp_dir if temp_dir is not None else Path(tempfile.gettempdir())
+    cutoff = time.time() - max_age_s
+    with contextlib.suppress(OSError):
+        entries = list(root.iterdir())
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("macos-harness-") or name == "macos-harness-state" or name.startswith("macos-harness-copy-"):
+            continue
+        with contextlib.suppress(OSError):
+            if entry.is_symlink():
+                continue
+            if entry.is_dir():
+                if entry.stat().st_mtime >= cutoff:
+                    continue
+                newest = max((child.stat().st_mtime for child in entry.rglob("*")), default=0.0)
+                if newest < cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+            elif entry.is_file() and name.endswith((".png", ".png.json")) and entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
 
 
 def _log(message: str) -> None:
@@ -142,6 +171,7 @@ class Service:
         self.loaded = _stamp()
         self.over = asyncio.Event()
         self.catalogs: dict[int | None, capture.WindowCatalog] = {}
+        self._catalogs_lock = threading.Lock()
 
     # --- workers --------------------------------------------------------
 
@@ -207,7 +237,9 @@ class Service:
                 del self.lanes[key]
                 if lane.worker is not None:
                     await lane.worker.end()
-            self.catalogs.clear()
+            with self._catalogs_lock:
+                self.catalogs.clear()
+            await asyncio.to_thread(_clean_temp_screenshots)
             self.renew()
             self.pictures = {key: held for key, held in self.pictures.items() if held[2] > old}
 
@@ -215,7 +247,8 @@ class Service:
 
     def render(self, request: dict[str, object]) -> tuple[dict[str, object], bytes]:
         """Take one picture; runs on a thread of its own."""
-        catalog = self.catalogs.setdefault(request.get("window_id"), capture.WindowCatalog())
+        with self._catalogs_lock:
+            catalog = self.catalogs.setdefault(request.get("window_id"), capture.WindowCatalog())
         with objc.autorelease_pool():
             return capture.to_wire(capture.render(request, catalog))
 
@@ -290,8 +323,9 @@ class Service:
                 task = asyncio.create_task(respond(request, pixels))
                 number = request.get("id")
                 mine[number] = task
-                self.calls.add(task)
-                task.add_done_callback(self.finished)
+                if not self.over.is_set():
+                    self.calls.add(task)
+                    task.add_done_callback(self.finished)
                 task.add_done_callback(lambda _done, number=number: mine.pop(number, None))
         except (ConnectionError, ValueError, asyncio.IncompleteReadError):
             pass
@@ -334,12 +368,12 @@ class Service:
             loop.add_signal_handler(number, self.over.set)
         _log(f"listening on {path}")
         await self.over.wait()
+        while self.calls:
+            _log(f"finishing {len(self.calls)} calls")
+            await asyncio.wait(list(self.calls))
+        await asyncio.sleep(_LAST_WORDS)
         server.close()
         path.unlink(missing_ok=True)
-        await asyncio.sleep(_LAST_WORDS)
-        if self.calls:
-            _log(f"finishing {len(self.calls)} calls")
-            await asyncio.wait(self.calls)
         idle.cancel()
         workers = [lane.worker for lane in self.lanes.values() if lane.worker is not None]
         if self.spare is not None:
