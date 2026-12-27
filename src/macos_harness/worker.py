@@ -233,10 +233,15 @@ def _direct_still(mac: object, state_id: int, window_id: object, start: AppState
     if target_window is None:
         return None
     mark = start.marks.get(state_id, "")
-    if not (mark == "!" or mark.removeprefix("!").startswith("~")):
+    if not (mark == "!" or mark.startswith("!~")):
         return None
     initial = start._matches.get(state_id)
-    if initial is None or not isinstance(mac, _DirectAXReader) or not mac._is_ax_element(element):
+    if (
+        initial is None
+        or not (initial.get("title") or initial.get("description") or initial.get("identifier"))
+        or not isinstance(mac, _DirectAXReader)
+        or not mac._is_ax_element(element)
+    ):
         return None
     try:
         if mac._element_window_id(element) != target_window:
@@ -373,7 +378,8 @@ def steps(
         if state_id is not None:
             window_id = args.pop("window_id", None)
             match = held(mac, app, state_id, window_id, states)
-            looks.setdefault(index, states[window_id])
+            if index == 0:
+                looks.setdefault(0, states[window_id])
             args["element"] = partial(
                 still, mac, app, state_id, window_id, states[window_id], mac._element(match),
                 partial(looks.__setitem__, index),
@@ -1201,7 +1207,41 @@ def _collect_state_page(
     return headers, notes
 
 
-def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) -> tuple[str, bool]:
+_SCROLL_LINE_ID = re.compile(r"^\[(\d+)\]\s")
+
+
+def _commit_scroll_all_memory(
+    mac: object,
+    app: str | int,
+    restored: AppState,
+    all_lines: Mapping[int, str],
+    all_marks: Mapping[int, str],
+    shown_ids: set[int] | None,
+) -> None:
+    if not isinstance(mac, MacOS):
+        return
+    _, info = mac._resolve_app(app)
+    place = mac._memory_place(int(info["pid"]))
+    root = restored.nodes[0] if restored.nodes else {}
+    window_key = (
+        str(restored.window_id)
+        if restored.window_id is not None
+        else f"{root.get('role')}:{root.get('subrole', '')}:{root.get('title', '')}"
+    )
+    if shown_ids is None:
+        _ = restored.text
+        glance_lines = dict(all_lines)
+    else:
+        glance_lines = {eid: all_lines[eid] for eid in shown_ids if eid in all_lines}
+    if not glance_lines:
+        return
+    from .state import Memory
+
+    with Memory.locked(*place) as memory:
+        memory.glance(window_key, glance_lines, all_marks)
+
+
+def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) -> tuple[str, bool, bool]:
     """Headlessly scroll the window's primary scrollable container from top to
     bottom collecting every unique folded line with zero ScreenCaptureKit
     captures and zero pixel-settle waits, restoring the original `AXScrollBar`
@@ -1211,13 +1251,14 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
     guard = mac._unheld_input(True) if isinstance(mac, MacOS) else contextlib.nullcontext()
     with guard:
         state = mac.state(app, window_id=window_id, diff=False)
+        initial_first = state.first
         target_window = window_id if window_id is not None else state.window_id
         part = _find_scrollable(mac, state)
         if part is None:
             if query is not None:
                 queried = mac.state(app, window_id=window_id, query=str(query))
-                return queried.text, queried.complete
-            return state.text, state.complete
+                return queried.text, queried.complete, queried.first
+            return state.text, state.complete, initial_first
 
         original_bar = part.bar
         original_value = part.bar_value
@@ -1227,7 +1268,9 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
         complete = state.complete
         seen: set[tuple[object, ...]] = set()
         collected: list[tuple[int, str]] = []
-        initial_headers, notes = _collect_state_page(state.text, set(), [])
+        all_lines: dict[int, str] = dict(state.lines)
+        all_marks: dict[int, str] = dict(state.marks)
+        initial_headers, notes = _collect_state_page(state._text, set(), [])
 
         def do_scroll(by: int, spot: tuple[float, float]) -> float | bool | None:
             sent = mac.scroll(
@@ -1242,6 +1285,8 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
                 if _set_scroll_bar(mac, original_bar, 0.0):
                     state = mac.state(app, window_id=target_window, diff=False)
                     complete = complete and state.complete
+                    all_lines.update(state.lines)
+                    all_marks.update(state.marks)
                     part = _find_scrollable(mac, state)
                 up_steps = 0
                 while part is not None and part.above > 0 and up_steps < _MAX_SCROLL_PAGES:
@@ -1250,12 +1295,14 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
                     shift = do_scroll(part.above, part.point)
                     state = mac.state(app, window_id=target_window, diff=False)
                     complete = complete and state.complete
+                    all_lines.update(state.lines)
+                    all_marks.update(state.marks)
                     part = _find_scrollable(mac, state)
                     if shift is False or (shift is None and part is not None and part.above == before.above):
                         break
                     above += before.above
 
-            _, page_notes = _collect_state_page(state.text, seen, collected)
+            _, page_notes = _collect_state_page(state._text, seen, collected)
             for note in page_notes:
                 if note not in notes:
                     notes.append(note)
@@ -1272,8 +1319,10 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
                         shift = next_val
                 state = mac.state(app, window_id=target_window, diff=False)
                 complete = complete and state.complete
+                all_lines.update(state.lines)
+                all_marks.update(state.marks)
                 part = _find_scrollable(mac, state)
-                _, page_notes = _collect_state_page(state.text, seen, collected)
+                _, page_notes = _collect_state_page(state._text, seen, collected)
                 for note in page_notes:
                     if note not in notes:
                         notes.append(note)
@@ -1296,6 +1345,10 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
                     if above:
                         do_scroll(-above, last.point)
 
+        restored_state = mac.state(app, window_id=target_window, diff=False)
+        all_lines.update(restored_state.lines)
+        all_marks.update(restored_state.marks)
+
         if query is not None:
             qstr = str(query)
             synthetic = [
@@ -1303,6 +1356,12 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
                 for index, (depth, raw) in enumerate(collected)
             ]
             shown = project(synthetic, qstr)
+            shown_ids = {
+                int(match.group(1))
+                for line in (shown or ())
+                if (match := _SCROLL_LINE_ID.match(line.text)) is not None
+            }
+            _commit_scroll_all_memory(mac, app, restored_state, all_lines, all_marks, shown_ids)
             label = json.dumps(qstr, ensure_ascii=False)
             body = (
                 [f"Query {label} matched nothing among {len(synthetic)} controls; omit query to see the window."]
@@ -1311,9 +1370,10 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
                  *(line.render() for line in shown)]
             )
         else:
+            _commit_scroll_all_memory(mac, app, restored_state, all_lines, all_marks, None)
             body = [raw for _, raw in collected]
         text = "\n".join([*initial_headers, *body, *notes])
-        return text, complete
+        return text, complete, initial_first
 
 
 def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
@@ -1324,8 +1384,7 @@ def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str
     scroll_all = bool(values.pop("scroll_all", False))
     try:
         if scroll_all:
-            state_text, complete = _scroll_all_controls(mac, app, values)
-            first_look = True
+            state_text, complete, first_look = _scroll_all_controls(mac, app, values)
         else:
             state = mac.state(app, **values)
             state_text, complete, first_look = state.text, state.complete, state.first

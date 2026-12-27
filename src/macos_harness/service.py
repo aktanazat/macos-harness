@@ -46,12 +46,19 @@ _LINE = sys.maxsize
 _PACKAGE = Path(__file__).parent
 
 
+def _child_mtime(path: Path) -> float:
+    with contextlib.suppress(OSError):
+        return path.lstat().st_mtime
+    return 0.0
+
+
 def _clean_temp_screenshots(temp_dir: Path | None = None, *, max_age_s: float = _TEMP_SCREENSHOT_AGE) -> None:
     """Remove `$TMPDIR/macos-harness-*` temp screenshot directories and PNGs
     older than `max_age_s` (default 1 hour), leaving `macos-harness-state`,
     VM copies, and lock files untouched."""
     root = temp_dir if temp_dir is not None else Path(tempfile.gettempdir())
     cutoff = time.time() - max_age_s
+    entries: list[Path] = []
     with contextlib.suppress(OSError):
         entries = list(root.iterdir())
     for entry in entries:
@@ -64,7 +71,7 @@ def _clean_temp_screenshots(temp_dir: Path | None = None, *, max_age_s: float = 
             if entry.is_dir():
                 if entry.stat().st_mtime >= cutoff:
                     continue
-                newest = max((child.stat().st_mtime for child in entry.rglob("*")), default=0.0)
+                newest = max((_child_mtime(child) for child in entry.rglob("*")), default=0.0)
                 if newest < cutoff:
                     shutil.rmtree(entry, ignore_errors=True)
             elif entry.is_file() and name.endswith((".png", ".png.json")) and entry.stat().st_mtime < cutoff:

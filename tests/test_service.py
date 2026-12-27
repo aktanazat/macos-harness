@@ -766,6 +766,16 @@ def test_compound_steps_runs_goto_actions_and_scroll_all_state_in_one_call(tmp_p
     assert 'button "last"' in reply["steps"]["reads"][0]["text"]
     assert bar.value == pytest.approx(0.225)
     assert bar_sets[-1] == pytest.approx(0.225)
+    # Virtualized controls read across scrolled pages must remain valid in Memory.seen.
+    import re
+    scroll_text = reply["steps"]["reads"][0]["text"]
+    first_id = int(re.search(r"\[(\d+)\]\s+button \"first\"", scroll_text).group(1))  # type: ignore[union-attr]
+    last_id = int(re.search(r"\[(\d+)\]\s+button \"last\"", scroll_text).group(1))  # type: ignore[union-attr]
+    mac.now = "tasks"
+    bar.set_value(0.0)
+    assert mac.state("House", diff=False)[first_id]["title"] == "first"
+    bar.set_value(1.0)
+    assert mac.state("House", diff=False)[last_id]["title"] == "last"
 
 
 def test_tier0_bundle_discovery_reports_sdef_url_schemes_app_intents_and_sqlite_stores_on_launch(
@@ -914,6 +924,9 @@ def test_clean_temp_screenshots_removes_expired_screenshot_dirs_and_preserves_st
     expired_dir.mkdir()
     expired_file = expired_dir / "steps-0-before.png"
     expired_file.write_bytes(b"png")
+    dangling = expired_dir / "dangling-link"
+    dangling.symlink_to(tmp_path / "missing-target")
+    os.utime(dangling, (old, old), follow_symlinks=False)
     os.utime(expired_file, (old, old))
     os.utime(expired_dir, (old, old))
 
@@ -940,3 +953,5 @@ def test_clean_temp_screenshots_removes_expired_screenshot_dirs_and_preserves_st
     assert fresh_dir.exists()
     assert state_dir.exists()
     assert lock_file.exists()
+    # Non-existent temp_dir must not raise UnboundLocalError.
+    _clean_temp_screenshots(tmp_path / "does-not-exist", max_age_s=3600.0)

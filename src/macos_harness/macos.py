@@ -5234,7 +5234,7 @@ class MacOS:
         return "click"
 
     def set(
-        self, element_index: ElementRef, value: Any, attribute: str = "AXValue"
+        self, element_index: ElementRef, value: object, attribute: str = "AXValue", *, confirm: bool = False
     ) -> dict[str, JSONValue]:
         """Set ``attribute`` of one element to ``value`` and return what
         it reads now (`_read_back`), with its window and the app in front,
@@ -5276,7 +5276,7 @@ class MacOS:
                     element_index=element_index,
                     attribute=attribute,
                 )
-            if attribute == "AXValue":
+            if attribute == "AXValue" and confirm:
                 self._confirm_value(element)
         if attribute in ("AXValue", "AXSelectedText"):
             self._note_typed(pid, window_id, element)

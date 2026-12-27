@@ -51,6 +51,9 @@ Changelog = "https://github.com/browser-use/macos-harness/blob/main/CHANGELOG.md
 [tool.hatch.version]
 path = "src/macos_harness/_version.py"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/src/macos_harness/bin/macos-harness-agent"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/macos_harness"]
 artifacts = ["src/macos_harness/bin/macos-harness-agent"]
