@@ -152,13 +152,23 @@ def _acting(verb: str, label: str, description: str, properties: Schema, *requir
 _STEP: Schema = {
     "type": "object",
     "properties": {
-        "op": {"enum": ["press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect"]},
+        "op": {"enum": [
+            "press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect", "goto", "state",
+        ]},
         "value": {"type": ["string", "number", "boolean"], "description": "set: as mac_set takes it."},
         **_SELECTORS, **_POINT,
         "state_id": _STATE_ID, "window_id": _WINDOW, "element": _ELEMENT, "button": _BUTTON,
         "clicks": _CLICKS, "modifiers": _MODIFIERS, "key": {"type": "string", "minLength": 1},
         "html": {"type": "string"}, "rtf": {"type": "string"}, "tsv": {"type": "string"},
         "files": _FILES, "timeout": _TIMEOUT,
+        "screen": {"type": "string", "minLength": 1, "description": "goto: target screen name."},
+        "then": {
+            "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
+            "description": "goto: more screens shown in turn.",
+        },
+        "query": {"type": "string", "minLength": 1, "description": "state: only lines mentioning this text."},
+        "diff": {"type": "boolean", "description": "state: default true; false prints the whole window."},
+        "scroll_all": {"type": "boolean", "description": "state: headlessly scroll top to bottom and restore."},
         "expect": _condition("Holds after this step; an expect step waits for it."),
     },
     "required": ["op"],
@@ -182,6 +192,7 @@ TOOLS: tuple[Tool, ...] = (
         "query": {"type": "string", "minLength": 1, "description": "Only lines mentioning this text, with their ancestors."},
         "window_id": _WINDOW,
         "diff": {"type": "boolean", "description": "Default true; false prints the whole window, as after context loss."},
+        "scroll_all": {"type": "boolean", "description": "Headlessly scroll top to bottom, read every unique line, and restore scroll."},
     }),
     Tool("query", "Find controls", "Query native Accessibility controls in a Mac app.", {
         **_SELECTORS,
@@ -250,7 +261,7 @@ TOOLS: tuple[Tool, ...] = (
     _acting("open_files", "Open files", "Open files in a running Mac app without activating it.", {
         "files": _FILES, "timeout": _TIMEOUT,
     }, "files"),
-    Tool("steps", "Run steps", "Run an ordered batch of mac_* actions; stop on failure.", {
+    Tool("steps", "Run steps", "Run an ordered batch of mac_* actions, goto, and state; stop on failure.", {
         "steps": {"type": "array", "items": _STEP, "minItems": 1}, "after": _AFTER,
     }, ("steps",), approval="write"),
     Tool("goto", "Go to screen", "Show a screen of a Mac app by its name, in one call.", {
@@ -338,7 +349,7 @@ TOOLS: tuple[Tool, ...] = (
 _AFTER_SHOWN = "[--after see|film]"
 SHOWN = {
     "see": "[--window-id N] [--path ABS] [--against PNG] [--display N] [--zoom N]",
-    "state": "[--query TEXT] [--window-id N] [--no-diff]",
+    "state": "[--query TEXT] [--window-id N] [--no-diff] [--scroll-all]",
     "query": "[--text TEXT] [--role AXRole] [--limit N]",
     "windows": "[--all-layers]",
     "launch": "[--no-window]",

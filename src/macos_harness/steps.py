@@ -48,6 +48,10 @@ _SCOPES = ("app", "apps", "all_apps")
 # A picture fits this many pixels a side: a sheet or dialog coming or
 # going still shows, and one window renders in about 35 ms.
 _PICTURE = 320
+_UNSETTABLE = (
+    "This field took no keyboard focus, so fill typed nothing, and setting its value through Accessibility did "
+    "not take either. Typing into it needs the app in front"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,10 +135,12 @@ def run_steps(ops: Operations, steps: Sequence[Mapping[str, object]], *, app: st
     stop: tuple[int, MacOSError, WindowCapture | str] | None = None
     with ops._dispatch_lock:
         first = read_state(host, app)
+        before = _picture(host, app)
+        last = len(calls) - 1
         for index, call in enumerate(calls):
-            before = _picture(host, app)
             try:
-                receipts.append(call())
+                with host._unheld_input(index < last):
+                    receipts.append(call())
             except OperationError as exc:
                 receipts.append(exc.receipt)
                 stop = index, exc, before
@@ -197,10 +203,31 @@ def _call(ops: Operations, index: int, step: Mapping[str, object], app: str | in
             details={"step": index},
         ) from None
     element = arguments.get("element")
+    if op == "fill" and "once" not in arguments:
+        return lambda: _fill_or_set(ops, verb, arguments, element)
     if callable(element):
         # Found on this step's turn: the steps before it may have moved it.
         return lambda: verb(**{**arguments, "element": element()})
     return partial(verb, **arguments)
+
+
+def _fill_or_set(
+    ops: Operations, fill: Callable[..., Receipt], arguments: Mapping[str, object], element: object,
+) -> Receipt:
+    """Fill a field, falling back to `ops.set` when an unfocused field takes no keyboard focus."""
+    resolved = {**arguments, "element": element()} if callable(element) else dict(arguments)
+    try:
+        return fill(**resolved)
+    except MacOSError as exc:
+        if exc.details.get("stage") != "field focus" or exc.details.get("reason") != "nothing_typed":
+            raise
+    try:
+        return ops.set(**resolved)
+    except MacOSError as exc:
+        message = f"{str(exc).rstrip('.')}. {_UNSETTABLE}"
+        if isinstance(exc, OperationError):
+            raise OperationError(message, receipt=exc.receipt, code=exc.code, details=exc.details) from exc
+        raise MacOSError(message, code=exc.code, details=exc.details) from exc
 
 
 def read_state(host: _Host, app: str | int) -> AppState | MacOSError:

@@ -2373,6 +2373,29 @@ def test_set_on_a_secure_field_never_reads_its_value_back(monkeypatch) -> None:
     assert "value" not in result and "AXValue" not in mac.reads
 
 
+def test_set_performs_axconfirm_when_setting_axvalue_on_a_confirmable_control(monkeypatch) -> None:
+    """AppKit/SwiftUI text fields expose AXConfirm and commit bindings/formatters only when confirmed."""
+    performed: list[str] = []
+    values: dict[str, object] = {"AXRole": "AXTextField", "AXValue": "0"}
+
+    class _ConfirmableField(_Controls):
+        def _actions(self, element: object) -> list[str]:
+            return ["AXConfirm"]
+
+        def _confirm_value(self, element: object) -> None:
+            if "AXConfirm" in self._actions(element):
+                performed.append("AXConfirm")
+                self.values["AXValue"] = f"${self.values['AXValue']}.00"
+
+    mac = _ConfirmableField(monkeypatch, values)
+
+    committed = mac.set(0, "42", "AXValue")
+    mac.set(0, True, "AXFocused")
+
+    assert performed == ["AXConfirm"]
+    assert committed["value"] == "$42.00"
+
+
 def test_perform_returns_the_action_its_window_and_the_app_in_front(monkeypatch) -> None:
     mac = _Controls(monkeypatch, {"AXRole": "AXButton"})
 

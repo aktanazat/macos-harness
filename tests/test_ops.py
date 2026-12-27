@@ -280,6 +280,10 @@ class FakeHost:
         del checked
         return contextlib.nullcontext()
 
+    def _unheld_input(self, unheld: bool) -> contextlib.AbstractContextManager[None]:
+        del unheld
+        return contextlib.nullcontext()
+
     def _element(self, element_index: int | Mapping[str, object]) -> object:
         if isinstance(element_index, Mapping):
             element_index = int(element_index["element_index"])
@@ -4076,3 +4080,52 @@ def test_paste_under_secure_input_elsewhere_never_touches_the_clipboard(
     assert clipboard.stringForType_("public.utf8-plain-text") == "the user's clipboard"
     with pytest.raises(MacOSError, match="Unknown once token 'p'"):
         operations.recall("p")
+
+
+def test_unfocused_fill_fails_fast_within_three_focus_checks() -> None:
+    """An app behind others ignores AXFocused; fill fails in <=0.15s (3 checks) instead of 5.0s."""
+    clock = _SleepClock()
+    host = FormHost()
+    host.focusable = False
+
+    def set_without_focus(index: int, value: object, attribute: str = "AXValue") -> None:
+        if attribute == "AXFocused":
+            return
+        FormHost.set(host, index, value, attribute)
+
+    host.set = set_without_focus  # type: ignore[method-assign]
+    host._frontmost_app = lambda: {"name": "Other", "pid": 999}  # type: ignore[method-assign]
+    focus_reads = 0
+    orig_get = host.get
+
+    def counted_get(index: int, attribute: str = "AXValue", *, missing_ok: bool = False) -> object:
+        nonlocal focus_reads
+        if attribute == "AXFocused":
+            focus_reads += 1
+            return False
+        return orig_get(index, attribute, missing_ok=missing_ok)
+
+    host.get = counted_get  # type: ignore[method-assign]
+    operations = Operations(host, _monotonic=clock.monotonic, _sleep=clock.sleep)
+
+    error = _failed(lambda: operations.fill("replacement", app="Demo", timeout=5.0, interval=0.05))
+
+    assert error.code == ErrorCode.TIMEOUT
+    assert error.details["stage"] == "field focus"
+    assert error.details["reason"] == "nothing_typed"
+    assert focus_reads == 3
+    assert error.receipt.duration_s <= 0.15
+
+
+def test_set_fails_fast_when_axvalue_never_moves_from_initial_reading() -> None:
+    """WebKit accepts AXValue with kAXErrorSuccess and keeps its old text; set stops at 0.25s instead of 5.0s."""
+    clock = _SleepClock()
+    host, operations = _ops(monotonic=clock.monotonic, sleep=clock.sleep)
+    host.get_results.extend(["old"] * 20)
+
+    error = _failed(lambda: operations.set("new", app="Demo", text="Field", timeout=5.0, interval=0.05))
+
+    assert error.receipt.acted is Acted.YES
+    assert error.receipt.changed is False
+    assert error.receipt.duration_s == pytest.approx(0.25)
+    assert host.set_calls == 1

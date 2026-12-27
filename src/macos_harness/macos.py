@@ -1682,6 +1682,7 @@ class MacOS:
         # The thread whose `mac.do` input is checked: its inputs take no
         # picture, while plain inputs from other threads still do.
         self._checked_thread: int | None = None
+        self._unheld_thread: int | None = None
         self._event_source = _event_source(AS.kCGEventSourceStatePrivate)
         # Mouse events come from the HID system's state (`_CG_EVENT_GESTURE`).
         self._pointer_source = _event_source(AS.kCGEventSourceStateHIDSystemState)
@@ -5275,12 +5276,18 @@ class MacOS:
                     element_index=element_index,
                     attribute=attribute,
                 )
+            if attribute == "AXValue":
+                self._confirm_value(element)
         if attribute in ("AXValue", "AXSelectedText"):
             self._note_typed(pid, window_id, element)
         return {
             "attribute": attribute, **self._read_back(element_index, attribute),
             "pid": pid, "window_id": window_id, "frontmost": self._frontmost_app(),
         }
+
+    def _confirm_value(self, element: object) -> None:
+        if "AXConfirm" in self._actions(element):
+            AS.AXUIElementPerformAction(element, "AXConfirm")
 
     def _read_back(self, element_index: ElementRef, attribute: str) -> dict[str, JSONValue]:
         """``attribute`` as one element reads after a set: ``value``, or
@@ -7072,6 +7079,11 @@ class MacOS:
                     held.acted = held.checked = True
             self._unpictured.add(pid)
             return
+        if self._unheld_thread == threading.get_ident():
+            for held in (self._last_capture, self._before_input):
+                if held is not None and held.owner == pid:
+                    held.acted = True
+            return
         self._unpictured.discard(pid)
         try:
             first_of = None
@@ -7144,6 +7156,18 @@ class MacOS:
             yield
         finally:
             self._checked_thread = outer
+
+    @contextmanager
+    def _unheld_input(self, unheld: bool) -> Iterator[None]:
+        """Suppress `_hold_before_input` captures during intermediate batch
+        steps or headless reads while still marking held pictures as acted."""
+        outer = self._unheld_thread
+        if unheld:
+            self._unheld_thread = threading.get_ident()
+        try:
+            yield
+        finally:
+            self._unheld_thread = outer
 
     def _input_pid(self, app: str | int | None, window_id: int | None, what: str) -> int:
         """The pid pointer input goes to: ``app``'s, else the owner's of

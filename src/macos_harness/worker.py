@@ -19,14 +19,17 @@ import os
 import plistlib
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from . import client
 from ._ax_changes import AppChanges
@@ -40,8 +43,8 @@ from .receipts import (
     gone,
     present,
 )
-from .routes import _Recorder
-from .state import AppState, Memory
+from .routes import _area, _Recorder
+from .state import AppState, Line, Memory, project
 from .steps import change_text
 from .tools import BY_VERB, EVERYTHING, SELECTORS
 from .watch import RouteWatch, locate
@@ -56,7 +59,8 @@ DATA = {
     "query_sqlite": {"path", "sql", "params", "immutable"},
     "wait_file": {"path", "contains", "since", "timeout"},
 }
-STEP_OPS = {"press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect"}
+ACTION_STEP_OPS = {"press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect"}
+STEP_OPS = ACTION_STEP_OPS | {"goto", "state"}
 SCRIPTABLE = "This app is scriptable: prefer one mac_script to a series of clicks"
 # An input's first visible effect came within 62 ms in 360 trials (`ops`), and a
 # sheet or view that animates in follows within a quarter second. An app that
@@ -204,13 +208,63 @@ def repick(before: AppState | MacOSError) -> str | None:
     return f"Nothing was sent. The window now; pick again from it:\n{before.text}"
 
 
+@runtime_checkable
+class _DirectAXReader(Protocol):
+    _elements: dict[int, object]
+
+    def _is_ax_element(self, value: object) -> bool: ...
+    def _element_window_id(self, element: object) -> int | None: ...
+    def _copy_attributes(
+        self, element: object, attributes: Sequence[str], *, checked: bool = False,
+    ) -> Mapping[str, object]: ...
+
+
+@runtime_checkable
+class _ScrollBar(Protocol):
+    value: float
+
+    def set_value(self, value: float) -> None: ...
+
+
+def _direct_still(mac: object, state_id: int, window_id: object, start: AppState, element: object) -> object | None:
+    """Verify a held `AXUIElementRef`'s direct identity attributes in <1ms when
+    its `window_id` still exists, skipping a full-window `mac.state()` walk."""
+    target_window = window_id if window_id is not None else start.window_id
+    if target_window is None:
+        return None
+    mark = start.marks.get(state_id, "")
+    if not (mark == "!" or mark.removeprefix("!").startswith("~")):
+        return None
+    initial = start._matches.get(state_id)
+    if initial is None or not isinstance(mac, _DirectAXReader) or not mac._is_ax_element(element):
+        return None
+    try:
+        if mac._element_window_id(element) != target_window:
+            return None
+        attrs = mac._copy_attributes(element, ("AXRole", "AXTitle", "AXDescription", "AXIdentifier", "AXEnabled"))
+    except MacOSError:
+        return None
+    failures = attrs.failures if hasattr(attrs, "failures") else ()
+    if "AXRole" in failures or attrs.get("AXRole") != initial.get("role") or attrs.get("AXEnabled") is False:
+        return None
+    for ax_key, match_key in (("AXTitle", "title"), ("AXDescription", "description"), ("AXIdentifier", "identifier")):
+        if ax_key in failures or (attrs.get(ax_key) or None) != (initial.get(match_key) or None):
+            return None
+    if initial.get("element_index") is not None:
+        mac._elements.setdefault(int(initial["element_index"]), element)
+    return initial
+
+
 def still(
     mac: MacOS, app: str | int, state_id: int, window_id: object, start: AppState, element: object,
     seen: Callable[[AppState], None] = lambda _state: None,
 ) -> object:
-    """The control a batch's step names, on that step's turn: by the rule for
-    any id, or as the very ``element`` it named when the batch began. A keypad's
-    display changes with each key, which leaves its other keys what they were."""
+    """The control a batch's step names, on that step's turn: by a direct <1ms
+    attribute check on `element` when its window still exists, else by a full
+    `mac.state` walk."""
+    fast = _direct_still(mac, state_id, window_id, start, element)
+    if fast is not None:
+        return fast
     now = mac.state(app, window_id=window_id)
     seen(now)
     try:
@@ -267,30 +321,59 @@ def targeted(mac: MacOS, app: str | int, values: dict[str, object], states: dict
         values["element"] = labelled(mac, app, values)
 
 
+def _validate_step(index: int, step: object) -> tuple[str, dict[str, object], object]:
+    """Validate one `mac_steps` step dictionary before any step runs."""
+    op = step.get("op") if isinstance(step, dict) else None
+    if op not in STEP_OPS:
+        raise MacOSError(
+            f"steps[{index}] needs op, one of {', '.join(sorted(STEP_OPS))}", code=ErrorCode.BAD_REQUEST
+        )
+    expect = step.get("expect")
+    if op == "expect":
+        if expect is None:
+            raise MacOSError(f"steps[{index}] is an expect step with no expect", code=ErrorCode.BAD_REQUEST)
+        unknown = set(step) - {"op", "expect"}
+        if unknown:
+            raise MacOSError(
+                f"steps[{index}] expect takes no {', '.join(sorted(unknown))}", code=ErrorCode.BAD_REQUEST
+            )
+        postcondition(expect)
+        return op, {}, expect
+    if op in ("goto", "state") and expect is not None:
+        raise MacOSError(f"steps[{index}] {op} takes no expect", code=ErrorCode.BAD_REQUEST)
+    allowed = (BY_VERB[op].arguments - {"after"}) if op == "goto" else (BY_VERB[op].arguments if op in BY_VERB else set())
+    args = arguments({key: value for key, value in step.items() if key not in ("op", "expect")}, allowed)
+    if op == "goto" and "screen" not in args:
+        raise MacOSError(f"steps[{index}] goto needs screen", code=ErrorCode.BAD_REQUEST)
+    if op == "set" and "value" not in args:
+        raise MacOSError(f"steps[{index}] sets no value; nothing was sent", code=ErrorCode.BAD_REQUEST)
+    if expect is not None:
+        postcondition(expect)
+    return op, args, expect
+
+
 def steps(
     mac: MacOS, app: str | int, values: dict[str, object], looks: dict[int, AppState],
 ) -> dict[str, object]:
     """Send a batch; ``looks`` gets the window as each step that names a
     control found it."""
     calls = []
+    fills: set[int] = set()
     states: dict = {}
     for index, step in enumerate(values["steps"]):
-        op = step.get("op") if isinstance(step, dict) else None
-        if op not in STEP_OPS:
+        op, args, expect = _validate_step(index, step)
+        if op not in ACTION_STEP_OPS:
             raise MacOSError(
-                f"steps[{index}] needs op, one of {', '.join(sorted(STEP_OPS))}", code=ErrorCode.BAD_REQUEST
+                f"steps[{index}] ({op}) runs through worker.batch", code=ErrorCode.BAD_REQUEST
             )
-        expect = step.get("expect")
         if op == "expect":
-            if expect is None:
-                raise MacOSError(f"steps[{index}] is an expect step with no expect", code=ErrorCode.BAD_REQUEST)
             calls.append({"op": "expect", "condition": postcondition(expect)})
             continue
-        args = arguments({key: value for key, value in step.items() if key not in ("op", "expect")}, BY_VERB[op].arguments if op in BY_VERB else set())
         state_id = args.pop("state_id", None)
         if state_id is not None:
             window_id = args.pop("window_id", None)
             match = held(mac, app, state_id, window_id, states)
+            looks.setdefault(index, states[window_id])
             args["element"] = partial(
                 still, mac, app, state_id, window_id, states[window_id], mac._element(match),
                 partial(looks.__setitem__, index),
@@ -303,16 +386,21 @@ def steps(
             args["postcondition"] = postcondition(expect)
         if op == "set":
             # A form's fields in one call, each read back as `act` sets one.
-            if "value" not in args:
-                raise MacOSError(f"steps[{index}] sets no value; nothing was sent", code=ErrorCode.BAD_REQUEST)
             value = args.pop("value")
             op, key = {bool: ("toggle", "desired"), str: ("fill", "value")}.get(type(value), ("set", "value"))
             if op == "fill" and "\n" in value:
                 op = "set"
+            if op == "fill":
+                fills.add(index)
             args[key] = value
         calls.append({"op": "menu_search" if op == "menu" else op, **args})
     result = mac.do.steps(calls, app=app)
-    return {"steps": result.to_json(), "summary": str(result)}
+    payload = result.to_json()
+    summary = str(result)
+    receipts = payload.get("receipts") or ()
+    if any(idx < len(receipts) and isinstance(receipts[idx], Mapping) and receipts[idx].get("op") == "set" for idx in fills):
+        summary = f"{_UNFOCUSED} {summary}"
+    return {"steps": payload, "summary": summary}
 
 
 def plain(value: object) -> object:
@@ -556,9 +644,22 @@ def act(
     do = getattr(mac.do, VERBS.get(verb, verb), None)
     if verb == "set":
         do = {bool: mac.do.toggle, str: mac.do.fill}.get(type(values["value"]), mac.do.set)
-        if isinstance(values["value"], str) and "\n" in values["value"] and _is_text_area(values.get("element")):
-            # Lines go in as the area's value: typed, each would press Return, which sends in a chat.
-            do = mac.do.set
+        if isinstance(values["value"], str) and "\n" in values["value"]:
+            target = values.get("element")
+            if target is None and not _role_is_text_area(values.get("role")) and hasattr(mac, "ax"):
+                chosen = {key: values[key] for key in SELECTORS & values.keys()}
+                if chosen:
+                    target = mac.ax.wait(
+                        app=app, window_id=values.get("window_id"),
+                        timeout=float(values.get("timeout") or 5.0), **chosen,
+                    )
+            if _is_text_area(target) or _role_is_text_area(values.get("role")):
+                # Lines go in as the area's value: typed, each would press Return, which sends in a chat.
+                do = mac.do.set
+                if values.get("element") is None and target is not None:
+                    for key in (*SELECTORS, "window_id"):
+                        values.pop(key, None)
+                    values["element"] = target
         value = values.pop("value")
         if expect is not None:
             values["postcondition"] = postcondition(expect)
@@ -594,7 +695,11 @@ def received(receipt: Receipt, *, checked: bool) -> dict[str, object]:
 
 
 def _is_text_area(element: object) -> bool:
-    return isinstance(element, dict) and element.get("role") == "AXTextArea"
+    return isinstance(element, Mapping) and element.get("role") == "AXTextArea"
+
+
+def _role_is_text_area(role: object) -> bool:
+    return isinstance(role, str) and role.casefold().replace(" ", "") in ("axtextarea", "textarea")
 
 
 _UNSETTABLE = (
@@ -936,23 +1041,304 @@ def read_whole(session: Session, mac: MacOS, app: str | int) -> dict[str, object
     return {"sheets": [str(each) for each in sheets], "image": str(sheets[0]), "text": text}
 
 
+_SCROLL_ROLES = ("AXScrollArea", "AXTable", "AXOutline", "AXList")
+_SCROLL_OVERLAP = 0.1
+_MAX_SCROLL_PAGES = 80
+_STATE_LINE = re.compile(r"^( *)(\[\d+\] )(.*)$")
+
+
+@dataclass(frozen=True)
+class _Scrollable:
+    point: tuple[float, float]
+    above: int
+    below: int
+    step: int
+    bar: object | None
+    bar_value: float | None
+
+
+def _bar_value(mac: object, element: object | None, bar: object | None) -> float | None:
+    if isinstance(bar, _ScrollBar) and isinstance(bar.value, (int, float)) and not isinstance(bar.value, bool):
+        return float(bar.value)
+    if isinstance(mac, MacOS):
+        if bar is not None and mac._is_ax_element(bar):
+            raw = mac._copy_attribute(bar, "AXValue")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+        if element is not None:
+            pos = mac._scroll_position(element)
+            if isinstance(pos, Mapping):
+                vertical = pos.get("vertical")
+                if isinstance(vertical, (int, float)) and not isinstance(vertical, bool):
+                    return float(vertical)
+    return None
+
+
+def _set_scroll_bar(mac: object, bar: object | None, value: float) -> bool:
+    """Set `AXScrollBar` `AXValue` directly when supported; True if it took."""
+    if bar is None:
+        return False
+    clamped = min(1.0, max(0.0, float(value)))
+    if isinstance(bar, _ScrollBar):
+        bar.set_value(clamped)
+        return True
+    if isinstance(mac, MacOS) and mac._is_ax_element(bar):
+        import ApplicationServices as AS
+
+        if AS.AXUIElementSetAttributeValue(bar, "AXValue", clamped) != 0:
+            return False
+        read_back = mac._copy_attribute(bar, "AXValue")
+        return isinstance(read_back, (int, float)) and abs(float(read_back) - clamped) <= 0.05
+    return False
+
+
+def _find_scrollable(mac: object, state: AppState) -> _Scrollable | None:
+    """Locate the window's primary scrollable container (`AXScrollArea`,
+    `AXTable`, `AXOutline`, `AXList`) and its vertical `AXScrollBar`."""
+    nodes = state.nodes
+    elements = mac._elements if isinstance(mac, MacOS) else {}
+    best: tuple[float, _Scrollable | None] | None = None
+    scroll_ancestors: list[int] = []
+    for at, node in enumerate(nodes):
+        depth = int(node["depth"])
+        while scroll_ancestors and scroll_ancestors[-1] >= depth:
+            scroll_ancestors.pop()
+        role = node.get("role")
+        frame = node.get("frame")
+        if role not in _SCROLL_ROLES or not _area(frame):
+            continue
+        if role != "AXScrollArea" and scroll_ancestors:
+            continue
+        if role == "AXScrollArea":
+            scroll_ancestors.append(depth)
+        top, shown, width = float(frame["y"]), float(frame["height"]), float(frame["width"])
+        element = elements.get(node.get("element_index"))
+        bar = None
+        if isinstance(mac, MacOS) and element is not None and mac._is_ax_element(element):
+            bar = mac._copy_attribute(element, "AXVerticalScrollBar")
+        tops, bottoms, inner = [], [], []
+        inside = None
+        for index in range(at + 1, len(nodes)):
+            child = nodes[index]
+            child_depth = int(child["depth"])
+            if child_depth <= depth:
+                break
+            if bar is None and child.get("role") == "AXScrollBar":
+                cframe = child.get("frame")
+                vertical = (
+                    child.get("orientation") == "AXVerticalOrientation"
+                    or (isinstance(cframe, Mapping) and float(cframe.get("height", 0)) >= float(cframe.get("width", 0)))
+                    or cframe is None
+                )
+                if vertical:
+                    bar = elements.get(child.get("element_index"))
+            if inside is not None and child_depth > inside:
+                continue
+            inside = child_depth if child.get("role") == "AXScrollArea" else None
+            cframe = child.get("frame")
+            if child.get("role") in ("AXScrollBar", "AXValueIndicator") or not _area(cframe):
+                continue
+            tops.append(float(cframe["y"]))
+            bottoms.append(float(cframe["y"]) + float(cframe["height"]))
+            if inside is not None:
+                inner.append(cframe)
+        size = shown * width
+        if best is not None and size <= best[0]:
+            continue
+        above = round(top - min(tops, default=top))
+        below = round(max(bottoms, default=top) - top - shown)
+        above = above if above > 4 else 0
+        below = below if below > 4 else 0
+        page = max(1, int(shown * (1 - _SCROLL_OVERLAP)))
+        stands = _bar_value(mac, element, bar)
+        if not above and stands is not None and stands > 0.005:
+            above = page
+        if not below and stands is not None and stands < 0.995:
+            below = page
+        if not above and not below:
+            best = size, None
+            continue
+        middle = top + shown / 2
+        spots = [(float(frame["x"]) + width - inset, middle) for inset in (8.0, 24.0, width / 2)]
+        spot = next(
+            (s for s in spots if not any(
+                h["x"] <= s[0] < h["x"] + h["width"] and h["y"] <= s[1] < h["y"] + h["height"] for h in inner
+            )),
+            spots[0],
+        )
+        best = size, _Scrollable(spot, above, below, 0 if not below else page, bar, stands)
+    return None if best is None else best[1]
+
+
+def _collect_state_page(
+    text: str, seen: set[tuple[object, ...]], collected: list[tuple[int, str]],
+) -> tuple[list[str], list[str]]:
+    """Extract headers, unique folded control lines, and incomplete-tree notes."""
+    headers: list[str] = []
+    notes: list[str] = []
+    ancestors: list[str] = []
+    page_counts: Counter[tuple[str, ...]] = Counter()
+    for index, raw in enumerate(text.splitlines()):
+        match = _STATE_LINE.match(raw)
+        if match is None:
+            if index == 0 or raw.startswith("Focused: "):
+                headers.append(raw)
+            elif raw.startswith("[Tree incomplete:"):
+                notes.append(raw)
+            continue
+        depth = len(match[1]) // 2
+        body = match[3]
+        del ancestors[depth:]
+        key_part = "scrollBar" if body.startswith("scrollBar") else body
+        ancestors.append(key_part)
+        path = tuple(ancestors)
+        occurrence = page_counts[path]
+        page_counts[path] += 1
+        dedup_key = (*path, occurrence)
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            collected.append((depth, raw))
+    return headers, notes
+
+
+def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) -> tuple[str, bool]:
+    """Headlessly scroll the window's primary scrollable container from top to
+    bottom collecting every unique folded line with zero ScreenCaptureKit
+    captures and zero pixel-settle waits, restoring the original `AXScrollBar`
+    `AXValue` in `finally:`."""
+    window_id = values.get("window_id")
+    query = values.get("query")
+    guard = mac._unheld_input(True) if isinstance(mac, MacOS) else contextlib.nullcontext()
+    with guard:
+        state = mac.state(app, window_id=window_id, diff=False)
+        target_window = window_id if window_id is not None else state.window_id
+        part = _find_scrollable(mac, state)
+        if part is None:
+            if query is not None:
+                queried = mac.state(app, window_id=window_id, query=str(query))
+                return queried.text, queried.complete
+            return state.text, state.complete
+
+        original_bar = part.bar
+        original_value = part.bar_value
+        last = part
+        above = 0
+        down = 0
+        complete = state.complete
+        seen: set[tuple[object, ...]] = set()
+        collected: list[tuple[int, str]] = []
+        initial_headers, notes = _collect_state_page(state.text, set(), [])
+
+        def do_scroll(by: int, spot: tuple[float, float]) -> float | bool | None:
+            sent = mac.scroll(
+                by, app=app, window_id=target_window, x=spot[0], y=spot[1], coordinate_space="screen",
+            )
+            if not sent.get("scrolled"):
+                return sent.get("scrolled")
+            return float((sent.get("scroll_position") or {}).get("vertical", 0.0))
+
+        try:
+            if (original_value is not None and original_value > 0.005) or part.above > 0:
+                if _set_scroll_bar(mac, original_bar, 0.0):
+                    state = mac.state(app, window_id=target_window, diff=False)
+                    complete = complete and state.complete
+                    part = _find_scrollable(mac, state)
+                up_steps = 0
+                while part is not None and part.above > 0 and up_steps < _MAX_SCROLL_PAGES:
+                    up_steps += 1
+                    before, last = part, part
+                    shift = do_scroll(part.above, part.point)
+                    state = mac.state(app, window_id=target_window, diff=False)
+                    complete = complete and state.complete
+                    part = _find_scrollable(mac, state)
+                    if shift is False or (shift is None and part is not None and part.above == before.above):
+                        break
+                    above += before.above
+
+            _, page_notes = _collect_state_page(state.text, seen, collected)
+            for note in page_notes:
+                if note not in notes:
+                    notes.append(note)
+
+            whole = 0.0 if part is None else float(part.below)
+            pages = 0
+            while part is not None and part.step > 0 and pages < _MAX_SCROLL_PAGES:
+                pages += 1
+                before, last = part, part
+                shift = do_scroll(-part.step, part.point)
+                if shift is False and original_bar is not None and before.bar_value is not None and before.bar_value < 0.995:
+                    next_val = min(1.0, before.bar_value + 0.25)
+                    if _set_scroll_bar(mac, original_bar, next_val):
+                        shift = next_val
+                state = mac.state(app, window_id=target_window, diff=False)
+                complete = complete and state.complete
+                part = _find_scrollable(mac, state)
+                _, page_notes = _collect_state_page(state.text, seen, collected)
+                for note in page_notes:
+                    if note not in notes:
+                        notes.append(note)
+                if shift is False or (shift is None and (part is None or part.above == before.above)):
+                    break
+                down += before.step
+                if isinstance(shift, float) and down == before.step and shift > 0:
+                    whole = max(whole, down / shift)
+                bar_now = None if part is None else part.bar_value
+                if down >= whole and (bar_now is None or bar_now >= 0.995):
+                    break
+        finally:
+            restored = False
+            if original_bar is not None and original_value is not None:
+                with contextlib.suppress(MacOSError):
+                    restored = _set_scroll_bar(mac, original_bar, original_value)
+            if not restored and last is not None and (above or down):
+                with contextlib.suppress(MacOSError):
+                    do_scroll(above + down + last.step, last.point)
+                    if above:
+                        do_scroll(-above, last.point)
+
+        if query is not None:
+            qstr = str(query)
+            synthetic = [
+                Line(index, depth, raw.lstrip(), raw.lower(), {}, "")
+                for index, (depth, raw) in enumerate(collected)
+            ]
+            shown = project(synthetic, qstr)
+            label = json.dumps(qstr, ensure_ascii=False)
+            body = (
+                [f"Query {label} matched nothing among {len(synthetic)} controls; omit query to see the window."]
+                if shown is None else
+                [f"Query {label}: {len(shown)} of {len(synthetic)} lines (matches, their ancestors, small subtrees).",
+                 *(line.render() for line in shown)]
+            )
+        else:
+            body = [raw for _, raw in collected]
+        text = "\n".join([*initial_headers, *body, *notes])
+        return text, complete
+
+
 def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
     about = mac.status(app)["app"]
     # Both are said once: an agent that read them does not need them on every look.
     if (first := (mac, app) not in session.scriptable):
         session.scriptable[mac, app] = scriptable(about["path"])
+    scroll_all = bool(values.pop("scroll_all", False))
     try:
-        state = mac.state(app, **values)
+        if scroll_all:
+            state_text, complete = _scroll_all_controls(mac, app, values)
+            first_look = True
+        else:
+            state = mac.state(app, **values)
+            state_text, complete, first_look = state.text, state.complete, state.first
     except MacOSError as exc:
         hint = [f"{SCRIPTABLE}."] if session.scriptable[mac, app] else []
         if notes := [*hint, *flows(session, mac, about)]:
             raise annotated(exc, "\n".join(notes)) from exc
         raise
     said = []
-    if not session.single or state.first:
+    if not session.single or first_look:
         said = [f"{SCRIPTABLE}."] if first and session.scriptable[mac, app] else []
         said += flows(session, mac, about)
-    return {"text": "\n".join([state.text, *said]), "complete": state.complete}
+    return {"text": "\n".join([state_text, *said]), "complete": complete}
 
 
 def find(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
@@ -976,13 +1362,157 @@ def launch(session: Session, mac: MacOS, app: str, values: dict[str, object]) ->
     return {"launch": plain(started), "text": "\n".join([text, *flows(session, mac, started["app"])])}
 
 
+_TIER0_CACHE: dict[tuple[str, int], dict[str, object]] = {}
+_SQLITE_SUFFIXES = (".sqlite", ".sqlite3", ".db")
+_PRIVATE_BUNDLES = ("com.agilebits.", "com.1password.", "com.bitwarden.", "com.lastpass.", "org.keepassxc.", "com.apple.passwords")
+
+
+def _extract_app_intents(bundle_dir: Path) -> list[str]:
+    path = bundle_dir / "Contents/Resources/Metadata.appintents/extract.actionsdata"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    actions = payload.get("actions") if isinstance(payload, Mapping) else None
+    items = actions.values() if isinstance(actions, Mapping) else (actions if isinstance(actions, Sequence) else ())
+    intents: list[str] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        identifier = str(item.get("identifier") or "").strip()
+        raw_title = item.get("title")
+        title = ""
+        match raw_title:
+            case str():
+                title = raw_title.strip()
+            case Mapping():
+                for key in ("defaultValue", "value", "key"):
+                    candidate = raw_title.get(key)
+                    if isinstance(candidate, str) and candidate.strip() and not candidate.endswith("_Title"):
+                        title = candidate.strip()
+                        break
+        if identifier and title and title != identifier:
+            intents.append(f"{identifier} ({title})")
+        elif identifier or title:
+            intents.append(identifier or title)
+    return sorted(dict.fromkeys(intents))
+
+
+def _find_sqlite_stores(roots: Sequence[Path], *, max_depth: int = 4, limit: int = 6) -> list[str]:
+    home = str(Path.home())
+    found: list[str] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        base_parts = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            if len(current.parts) - base_parts >= max_depth:
+                dirnames.clear()
+            else:
+                dirnames[:] = sorted(
+                    d for d in dirnames if d not in ("Caches", "Cache", "Logs", " GPUCache", "Code Cache")
+                )
+            for filename in sorted(filenames):
+                if filename.lower().endswith(_SQLITE_SUFFIXES):
+                    full = str(current / filename)
+                    shown = "~" + full[len(home):] if full.startswith(home + "/") else full
+                    if shown not in found:
+                        found.append(shown)
+                        if len(found) >= limit:
+                            return found
+    return found
+
+
+def tier0_capabilities(about: Mapping[str, object]) -> list[str]:
+    """Compact 1-2 line Tier-0 capabilities summary for an app bundle, cached
+    by `(bundle_path, mtime)`."""
+    bundle = about.get("bundle_id")
+    bundle_path = about.get("path")
+    if not isinstance(bundle, str) or bundle.casefold().startswith(_PRIVATE_BUNDLES):
+        return []
+    schemes: list[str] = []
+    has_sdef = False
+    intents: list[str] = []
+    has_bundle = isinstance(bundle_path, str) and bool(bundle_path)
+    if has_bundle:
+        bdir = Path(bundle_path)
+        info_plist = bdir / "Contents/Info.plist"
+        try:
+            mtime = info_plist.stat().st_mtime_ns if info_plist.exists() else bdir.stat().st_mtime_ns
+        except OSError:
+            mtime = -1
+        key = (str(bdir), mtime)
+        cached = _TIER0_CACHE.get(key)
+        if cached is None and mtime >= 0:
+            info: dict[str, object] = {}
+            with (
+                contextlib.suppress(OSError, ValueError, plistlib.InvalidFileException),
+                info_plist.open("rb") as handle,
+            ):
+                loaded = plistlib.load(handle)
+                if isinstance(loaded, dict):
+                    info = loaded
+            raw_schemes = [
+                str(scheme).strip()
+                for entry in (info.get("CFBundleURLTypes") or ()) if isinstance(entry, Mapping)
+                for scheme in (entry.get("CFBundleURLSchemes") or ())
+                if isinstance(scheme, str) and scheme.strip()
+            ]
+            schemes = list(dict.fromkeys(raw_schemes))
+            has_sdef = (
+                bool(info.get("OSAScriptingDefinition"))
+                or str(info.get("NSAppleScriptEnabled")).lower() in ("1", "true", "yes")
+                or any((bdir / "Contents/Resources").glob("*.sdef"))
+            )
+            intents = _extract_app_intents(bdir)
+            cached = {"schemes": schemes, "has_sdef": has_sdef, "intents": intents}
+            _TIER0_CACHE[key] = cached
+        elif cached is not None:
+            schemes = list(cached["schemes"])
+            has_sdef = bool(cached["has_sdef"])
+            intents = list(cached["intents"])
+
+    home = Path.home()
+    roots = [
+        home / "Library/Containers" / bundle / "Data/Library/Application Support",
+        home / "Library/Application Support" / bundle,
+    ]
+    app_name = about.get("name")
+    if has_bundle and isinstance(app_name, str) and app_name.strip():
+        roots.append(home / "Library/Application Support" / app_name.strip())
+    stores = _find_sqlite_stores(roots)
+
+    parts: list[str] = []
+    if has_sdef:
+        parts.append("sdef (mac_sdef / mac_script)")
+    if schemes:
+        shown_schemes = ", ".join(f"{s}://" for s in schemes[:5])
+        if len(schemes) > 5:
+            shown_schemes += f" (+{len(schemes) - 5} more)"
+        parts.append(f"URL schemes: {shown_schemes}")
+    if intents:
+        shown_intents = ", ".join(intents[:4])
+        if len(intents) > 4:
+            shown_intents += f" (+{len(intents) - 4} more)"
+        parts.append(f"AppIntents ({len(intents)}): {shown_intents}")
+
+    lines: list[str] = []
+    if parts:
+        lines.append(f"Tier-0 capabilities: {'; '.join(parts)}.")
+    if stores:
+        lines.append(f"SQLite stores (mac_data query_sqlite): {', '.join(stores)}.")
+    return lines
+
+
 def flows(session: Session, mac: MacOS, about: Mapping[str, object]) -> list[str]:
-    """Lines naming the known screens and saved flows of the app ``about``
-    tells of, once to each agent: one nobody names is one no agent looks for."""
+    """Lines naming the Tier-0 capabilities, known screens, and saved flows of
+    the app ``about`` tells of, once to each agent."""
     bundle = about.get("bundle_id")
     if not isinstance(bundle, str) or (mac, bundle) in session.told:
         return []
     session.told.add((mac, bundle))
+    tier0 = tier0_capabilities(about)
     saved = [
         f"- {flow['name']}: {', '.join(flow['steps'])}" for flow in mac.route.list(app=bundle) if "error" not in flow
     ]
@@ -994,6 +1524,7 @@ def flows(session: Session, mac: MacOS, about: Mapping[str, object]) -> list[str
     else:
         said = [f'mac_goto shows any of these screens in one call, by its "screen": {screens}.'] if screens else []
     return [
+        *tier0,
         *said,
         *(["Saved flows. mac_route run --name NAME does one whole and checks every step:", *saved] if saved else []),
     ]
@@ -1090,8 +1621,19 @@ def windows(session: Session, mac: MacOS, app: str | int | None, values: dict[st
     return reply
 
 
-# Newest moves to the front `who` tells of.
+# Newest moves to the front `who` tells of, and how old before marked stale.
 _FRONT_MOVES = 10
+_STALE_FOCUS_SECONDS = 3600.0
+
+
+def _front_guard_running(display_dir: Path) -> bool:
+    if (display_dir / "front-guard-off").exists():
+        return False
+    probe = subprocess.run(
+        ["/bin/launchctl", "print", f"gui/{os.getuid()}/dev.aktan.front-guard"],
+        capture_output=True, text=True, check=False,
+    )
+    return probe.returncode == 0 and "state = running" in probe.stdout
 
 
 def session_label(agent_id: str) -> str:
@@ -1101,19 +1643,31 @@ def session_label(agent_id: str) -> str:
     return f"{name}, session {session[-8:]}" if name else agent_id
 
 
-def who(session: Session, mac: MacOS, app: None, values: dict[str, object]) -> dict[str, object]:
+def who(
+    session: Session,
+    mac: MacOS,
+    app: None,
+    values: dict[str, object],
+    *,
+    display_dir: Path | None = None,
+    guard_running: Callable[[Path], bool] | None = None,
+    active_agents: Callable[[], list[dict[str, object]]] | None = None,
+) -> dict[str, object]:
     """Which agent session uses which app, which apps agent-display claimed
     for agents, and the newest apps that came forward and why, from the
     service's workers, agent-display's claims and the front guard's ledger;
     a file that is not there says nothing."""
     from .macos import _AGENT_DISPLAY
 
+    folder = _AGENT_DISPLAY if display_dir is None else display_dir
+    agents_fn = client.agents if active_agents is None else active_agents
+    guard_fn = _front_guard_running if guard_running is None else guard_running
     lines = ["Agents with a warm worker on an app (agent, session: app):"]
-    lines += sorted({f"- {session_label(str(each['agent']))}: {each['app']}" for each in client.agents()}) or ["- none"]
+    lines += sorted({f"- {session_label(str(each['agent']))}: {each['app']}" for each in agents_fn()}) or ["- none"]
     lines.append("Apps claimed for agents (app, pid, owner processes):")
     claimed = []
     with contextlib.suppress(OSError):
-        for row in (_AGENT_DISPLAY / "claims").read_text(encoding="utf-8").splitlines():
+        for row in (folder / "claims").read_text(encoding="utf-8").splitlines():
             fields = row.split()
             if len(fields) != 6 or not fields[0].isdecimal():
                 continue
@@ -1124,15 +1678,21 @@ def who(session: Session, mac: MacOS, app: None, values: dict[str, object]) -> d
             claimed.append(f"- {name}, pid {fields[0]}, {'quitting' if fields[2] == 'quitting' else 'owners ' + fields[2]}")
     lines += claimed or ["- none"]
     moves = []
+    ledger = folder / "focus.jsonl"
+    raw_rows: list[str] = []
     with contextlib.suppress(OSError):
-        for row in (_AGENT_DISPLAY / "focus.jsonl").read_text(encoding="utf-8").splitlines()[-_FRONT_MOVES:]:
-            with contextlib.suppress(ValueError, KeyError, TypeError):
-                event = json.loads(row)
-                ago = time.time() - float(event["time"])
-                by = f" by {event['session']}" if event.get("session") else ""
-                # Only the program: a command line can carry a sign-in link or a script's text.
-                command = f" ({Path(str(event['command']).split()[0]).name})" if str(event.get("command") or "").split() else ""
-                moves.append(f"- {ago:.0f}s ago: {event['app']} {event['kind'].replace('_', ' ')}{by}{command}")
+        raw_rows = ledger.read_text(encoding="utf-8").splitlines()[-_FRONT_MOVES:]
+    guard_live = guard_fn(folder) if raw_rows else True
+    now = time.time()
+    for row in raw_rows:
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            event = json.loads(row)
+            ago = now - float(event["time"])
+            by = f" by {event['session']}" if event.get("session") else ""
+            # Only the program: a command line can carry a sign-in link or a script's text.
+            command = f" ({Path(str(event['command']).split()[0]).name})" if str(event.get("command") or "").split() else ""
+            tag = " (historical; front-guard not running)" if (not guard_live or ago > _STALE_FOCUS_SECONDS) else ""
+            moves.append(f"- {ago:.0f}s ago: {event['app']} {event['kind'].replace('_', ' ')}{by}{command}{tag}")
     lines.append("Newest apps that came forward, newest last:")
     lines += moves or ["- none recorded"]
     return {"text": "\n".join(lines)}
@@ -1156,7 +1716,145 @@ def shortcut(session: Session, mac: MacOS, app: str | int | None, values: dict[s
     return listed({"data": plain(mac.data.run_shortcut(**values))})
 
 
+def _compound_batch(
+    session: Session, mac: MacOS, app: str | int, raw_steps: Sequence[Mapping[str, object]], after: str | None,
+) -> dict[str, object]:
+    """Execute a multi-screen compound plan mixing `goto`, `state`, and action
+    sub-batches in one call, validating every step before sending the first and
+    stopping at the first failure."""
+    parsed = [_validate_step(index, step) for index, step in enumerate(raw_steps)]
+    started = time.monotonic()
+    before = look(mac, app, None)
+    filming = Filming.of(mac, None, before) if after == "film" else None
+    if filming is not None:
+        filming.take("before")
+
+    receipts: list[object] = []
+    reads: list[dict[str, object]] = []
+    arrivals: list[object] = []
+    sections: list[str] = []
+    stopped_at: int | None = None
+    error: dict[str, object] | None = None
+    strip: object = ()
+    last_changes = ""
+
+    index = 0
+    total = len(raw_steps)
+    while index < total:
+        op, args, _expect = parsed[index]
+        if op == "goto":
+            try:
+                moved = go(session, mac, app, dict(args))
+            except MacOSError as exc:
+                stopped_at, error = index, exc.to_json()
+                sections.append(f"steps[{index}] goto: {exc}")
+                break
+            arrivals.extend(moved.get("arrivals") or ())
+            sections.append(f"steps[{index}] goto:\n{moved['text']}")
+            if moved.get("failed"):
+                why = next((str(a.get("why") or "failed") for a in (moved.get("arrivals") or ()) if not a.get("ok")), "goto failed")
+                stopped_at = index
+                error = MacOSError(why, code=ErrorCode.ELEMENT_UNKNOWN).to_json()
+                break
+            index += 1
+        elif op == "state":
+            try:
+                read_reply = read_controls(session, mac, app, dict(args))
+            except MacOSError as exc:
+                stopped_at, error = index, exc.to_json()
+                sections.append(f"steps[{index}] state: {exc}")
+                break
+            reads.append({"step": index, "text": read_reply["text"], "complete": read_reply["complete"]})
+            sections.append(f"steps[{index}] state:\n{read_reply['text']}")
+            index += 1
+        else:
+            end = index + 1
+            while end < total and parsed[end][0] in ACTION_STEP_OPS:
+                end += 1
+            seg_before = look(mac, app, None)
+            looks: dict[int, AppState] = {}
+            try:
+                seg = steps(mac, app, {"steps": list(raw_steps[index:end])}, looks)
+            except Unpicked as exc:
+                named = exc.details.get("window_id")
+                exc.changes = repick(seg_before if named is None else look(mac, app, named))
+                if index == 0:
+                    raise
+                stopped_at = index
+                error = exc.to_json()
+                sections.append(f"steps[{index}]: {exc}" + (f"\n{exc.changes}" if exc.changes else ""))
+                break
+            except MacOSError as exc:
+                stopped_at = index
+                error = exc.to_json()
+                sections.append(f"steps[{index}]: {exc}")
+                break
+            seg_state = look(mac, app, None)
+            seg_receipts = seg["steps"]["receipts"]
+            receipts.extend(seg_receipts)
+            if isinstance(seg_state, AppState):
+                looks[len(seg_receipts)] = seg_state
+            for rel, receipt in enumerate(seg_receipts):
+                if rel in looks and rel + 1 in looks:
+                    learned(session, mac, app, looks[rel], {"receipt": receipt}, looks[rel + 1], sure=False)
+            if isinstance(seg_state, AppState) and seg_state.window_id is not None and looked(mac, app, seg_state.window_id):
+                str(seg_state)
+            else:
+                glance(mac, app, seg_state, seg["steps"]["changes"])
+            last_changes = seg["steps"]["changes"]
+            sections.append(f"steps[{index}:{end}]:\n{brief(seg['summary'], seg_before)}")
+            if seg["steps"]["status"] != "done":
+                rel_stop = int(seg["steps"]["stopped_at"] or 0)
+                stopped_at = index + rel_stop
+                error = seg["steps"]["error"]
+                strip = seg["steps"].get("strip", ())
+                break
+            index = end
+
+    elapsed = time.monotonic() - started
+    failed = stopped_at is not None
+    if not failed:
+        headline = f"{total} steps done in {elapsed:.2f}s."
+    else:
+        rest = stopped_at + 1
+        headline = (
+            f"Stopped at steps[{stopped_at}] of {total} after {elapsed:.2f}s"
+            + (f"; steps[{rest}:] were not sent." if rest < total else ".")
+        )
+    summary = headline if (after == "none" and not failed and not reads) else "\n\n".join([headline, *sections])
+    text = "\n".join([summary, *(prompts() if failed else ())])
+    steps_payload: dict[str, object] = {
+        "status": "stopped" if failed else "done",
+        "steps": total,
+        "stopped_at": stopped_at,
+        "error": error,
+        "receipts": receipts,
+        "reads": reads,
+        "arrivals": arrivals,
+        "changes": last_changes,
+        "strip": strip,
+        "duration_s": elapsed,
+    }
+    reply: dict[str, object] = {"steps": steps_payload, "summary": headline, "failed": failed, "text": text}
+    if after == "see" and not failed:
+        picture, why = sent_picture(mac, app)
+        reply["text"] = "\n".join(part for part in (reply["text"], why) if part)
+        if picture is not None:
+            reply["image"] = picture
+    if filming is not None:
+        filming.take("after")
+        if (sheet := filming.sheet()) is not None:
+            reply["image"] = sheet
+        reply["text"] += f"\n{filming.told('Before and after', sheet)}"
+    return reply
+
+
 def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object]) -> dict[str, object]:
+    raw_steps = values.get("steps")
+    if isinstance(raw_steps, Sequence) and not isinstance(raw_steps, (str, bytes)) and any(
+        isinstance(step, Mapping) and step.get("op") in ("goto", "state") for step in raw_steps
+    ):
+        return _compound_batch(session, mac, app, raw_steps, values.get("after"))
     after = values.pop("after", None)
     before = look(mac, app, None)
     filming = Filming.of(mac, None, before) if after == "film" else None

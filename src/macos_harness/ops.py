@@ -318,6 +318,11 @@ def _value_summary(value: JSONValue) -> dict[str, JSONValue]:
     }
 
 
+_BACKGROUND_FOCUS_SECONDS = 0.15
+_BACKGROUND_FOCUS_CHECKS = 3
+_UNMOVED_SET_SECONDS = 0.25
+
+
 class _Deadline:
     """One cooperative budget shared across operation phases; a ``None``
     timeout is no budget, one that never runs out."""
@@ -1413,6 +1418,7 @@ class _Host(Protocol):
     ) -> None: ...
     def _yield_to_person(self, pid: int | None, operation: str, *, forward: bool = False) -> None: ...
     def _checked_input(self, checked: bool) -> contextlib.AbstractContextManager[None]: ...
+    def _unheld_input(self, unheld: bool) -> contextlib.AbstractContextManager[None]: ...
     def _element(self, element_index: int | Mapping[str, JSONValue]) -> object: ...
     def _element_pid(self, element: int | Mapping[str, JSONValue]) -> int | None: ...
     def _remember_element(self, element: object) -> int: ...
@@ -2589,12 +2595,19 @@ class Operations:
                 )
 
             try:
-                after, converged = self._read_until(
-                    deadline,
-                    interval,
-                    lambda: host.get(element_index, attribute),
-                    lambda reading: canonicalize(reading) == canonical_value,
-                )
+                unmoved_deadline = _Deadline(min(deadline.remaining(), _UNMOVED_SET_SECONDS), self._monotonic)
+                moved = attribute != "AXValue"
+                while True:
+                    after = host.get(element_index, attribute)
+                    current = canonicalize(after)
+                    if current == canonical_value:
+                        converged = True
+                        break
+                    if not moved and current != canonical_before:
+                        moved = True
+                    if not self._sleep_within(deadline if moved else unmoved_deadline, interval):
+                        converged = False
+                        break
             except MacOSError as exc:
                 return self._finish(
                     builder.build(
@@ -3386,11 +3399,36 @@ class Operations:
             nonlocal before
             assert element_index is not None
             frontmost = host._frontmost_app()
+            in_front = frontmost is not None and frontmost.get("pid") == pid
             if deadline.exhausted():
                 raise MacOSError("fill deadline expired before focus", code=ErrorCode.TIMEOUT)
             host.set(element_index, True, "AXFocused")
             host._guard_focus(frontmost, pid, "fill")
-            require(deadline, lambda: host.get(element_index, "AXFocused"), True, "field focus")
+            if in_front:
+                require(deadline, lambda: host.get(element_index, "AXFocused"), True, "field focus")
+            else:
+                focus_deadline = _Deadline(min(deadline.remaining(), _BACKGROUND_FOCUS_SECONDS), self._monotonic)
+                checks = 0
+                while True:
+                    checks += 1
+                    read_back = host.get(element_index, "AXFocused")
+                    if read_back is True:
+                        break
+                    if checks >= _BACKGROUND_FOCUS_CHECKS or not self._sleep_within(focus_deadline, interval):
+                        raise MacOSError(
+                            "fill could not confirm field focus within its deadline",
+                            code=ErrorCode.TIMEOUT,
+                            details={
+                                "stage": "field focus",
+                                "read": _value_summary(read_back) if isinstance(read_back, str) else read_back,
+                            },
+                        )
+                if deadline.exhausted():
+                    raise MacOSError(
+                        "fill could not confirm field focus within its deadline",
+                        code=ErrorCode.TIMEOUT,
+                        details={"stage": "field focus", "read": True},
+                    )
             before = host.get(element_index)
             if not isinstance(before, str):
                 raise MacOSError("fill requires a string AXValue", code=ErrorCode.UNSUPPORTED_OP)
