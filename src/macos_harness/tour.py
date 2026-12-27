@@ -829,8 +829,14 @@ def run(
     mac, path = guide.mac, guide.path
     if not guide.known or path is None:
         raise MacOSError(f"No screens are kept of {guide.app_name}", code=ErrorCode.UNSUPPORTED_OP)
-    wanted = list(screens or guide.names())
+    wanted = list(screens) if screens else guide.tour_names()
     if not wanted:
+        if not screens and guide.names():
+            raise MacOSError(
+                f"No structural navigation screens of {guide.app_name} are known yet "
+                f"(heuristic screens {', '.join(guide.names())} require explicit screens=[...])",
+                code=ErrorCode.BAD_REQUEST,
+            )
         raise MacOSError(
             f"No screens of {guide.app_name} are known yet. Go to each by hand once, or name them in the app's screens.json",
             code=ErrorCode.BAD_REQUEST,

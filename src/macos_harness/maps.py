@@ -57,10 +57,24 @@ _PLACES = frozenset({
 })
 _WAYS = frozenset({"AXButton", "AXLink", "AXRow", "AXCell"})
 _TABS = frozenset({"AXTabGroup", "AXToolbar"})
+_STRUCTURAL = ("AXToolbar", "AXTabGroup", "AXOutline")
 # Words of a label that does something, whatever screen shows after it. A label
 # with one is never a way, even when a screen of that very name opened (`leads`).
 _DEEDS = frozenset(
-    ["accept", "activate", "add", "agree", "allow", "apply", "approve", "archive", "authorize", "block", "buy", "call", "cancel", "check", "clear", "compose", "confirm", "connect", "copy", "create", "cut", "deactivate", "decline", "delete", "deny", "disable", "discard", "disconnect", "download", "duplicate", "empty", "enable", "erase", "export", "forward", "grant", "import", "install", "invite", "join", "leave", "log", "login", "logout", "mark", "merge", "move", "mute", "new", "order", "paste", "pause", "pay", "pin", "play", "post", "print", "publish", "purchase", "quit", "record", "redo", "remove", "rename", "reply", "report", "reset", "restart", "revoke", "run", "save", "send", "share", "shut", "sign", "start", "stop", "submit", "subscribe", "test", "trash", "undo", "uninstall", "unpair", "unsubscribe", "upload"]
+    [
+        "accept", "activate", "add", "agree", "allow", "apply", "approve", "archive", "authorize",
+        "block", "book", "buy", "call", "cancel", "charge", "check", "checkout", "claim", "clean",
+        "clear", "complete", "compose", "confirm", "connect", "copy", "create", "cut", "deactivate",
+        "decline", "delete", "deny", "deploy", "disable", "discard", "disconnect", "download",
+        "duplicate", "empty", "enable", "enroll", "erase", "execute", "export", "finish", "forward",
+        "grant", "import", "install", "invite", "join", "leave", "log", "login", "logout", "mark",
+        "merge", "move", "mute", "new", "order", "paste", "pause", "pay", "pin", "play", "post",
+        "print", "proceed", "publish", "purchase", "quit", "rebuild", "record", "redeem", "redo",
+        "refund", "register", "remove", "rename", "reply", "report", "reserve", "reset", "restart",
+        "restore", "revert", "revoke", "run", "save", "send", "share", "shut", "sign", "start",
+        "stop", "submit", "subscribe", "sync", "test", "transfer", "trash", "trigger", "undo",
+        "uninstall", "unpair", "unsubscribe", "update", "upgrade", "upload", "wipe",
+    ]
 )
 # A step in a map is one of these: anything else would be sent as it stands.
 _VERBS = frozenset({"press", "click", "menu", "link"})
@@ -215,12 +229,17 @@ class Look:
 
     def is_way(self, at: int) -> bool:
         """Whether the control is of a kind that can lead somewhere: a button,
-        a link, a tab or a sidebar's row, and no row of data, whose label is a
-        message or a person's name."""
-        role = self.nodes[at].get("role")
+        a link, a tab or a sidebar's row, and no row of data or non-tab list
+        item, whose label is a message, card or person's name."""
+        node = self.nodes[at]
+        role = node.get("role")
+        place = self.places[at]
+        is_tab = any(f"/{tabs}:" in place for tabs in _TABS) or node.get("subrole") == "AXTabButton"
+        if "/AXList:" in place and not is_tab:
+            return False
         if role == "AXRadioButton":
-            return any(f"/{tabs}:" in self.places[at] for tabs in _TABS)
-        return role in _WAYS and (not self.rows[at] or ("/AXOutline:" in self.places[at] and "/AXTable:" not in self.places[at]))
+            return is_tab
+        return role in _WAYS and (not self.rows[at] or ("/AXOutline:" in place and "/AXTable:" not in place))
 
 
 def _differ(one: frozenset[str], other: frozenset[str]) -> float:
@@ -248,6 +267,30 @@ def _words(label: str) -> set[str]:
     return set(re.findall(r"[^\W\d_]+", label.casefold()))
 
 
+def _is_deed(word: str) -> bool:
+    """Whether `word` (or its `-s`/`-ed`/`-ing` verb stem) names a mutating action."""
+    if word in _DEEDS:
+        return True
+    candidates: list[str] = []
+    if word.endswith("ies") and len(word) > 4:
+        candidates.append(word[:-3] + "y")
+    if word.endswith("es") and len(word) > 3:
+        candidates.append(word[:-2])
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+        candidates.append(word[:-1])
+    if word.endswith("ied") and len(word) > 4:
+        candidates.append(word[:-3] + "y")
+    if word.endswith("ed") and len(word) > 3:
+        candidates.extend((word[:-2], word[:-1]))
+        if len(word) >= 5 and word[-3] == word[-4]:
+            candidates.append(word[:-3])
+    if word.endswith("ing") and len(word) > 4:
+        candidates.extend((word[:-3], word[:-3] + "e"))
+        if len(word) >= 6 and word[-4] == word[-5]:
+            candidates.append(word[:-4])
+    return any(stem in _DEEDS for stem in candidates)
+
+
 def leads(before: View, after: View, label: str) -> str | None:
     """How ``label``'s press shows that all it did was go somewhere: ``named``
     when the screen now says its name and did not before; ``chosen`` when it is
@@ -257,13 +300,13 @@ def leads(before: View, after: View, label: str) -> str | None:
     None for everything else, and for a label with a word that does something:
     no list of such words is whole, so none of the three rests on that alone."""
     words, name = _words(label), said(label)
-    if not words or words & _DEEDS:
+    if not words or any(_is_deed(word) for word in words):
         return None
     moved = before.title != after.title or before.window_id != after.window_id
-    if name in after.names - before.names:
-        return "named"
     if moved_groups(before, after, name) and (moved or _differ(before.marks, after.marks) >= _ELSEWHERE):
         return "chosen"
+    if name in after.names - before.names:
+        return "named"
     return "opened" if before.window_id != after.window_id and label.rstrip().endswith(("…", "...")) else None
 
 
@@ -295,10 +338,22 @@ class Hop:
     failed: int = 0
     # The group its control is in, as `Look.group` gives it.
     group: str = ""
+    # How this step was recognized: chosen, opened, named, link, or menu.
+    how: str = ""
+    # Whether this step lives in structural navigation (chosen, menu, link, or toolbar/tabs/outline).
+    structural: bool = False
 
     def __post_init__(self) -> None:
         if self.verb not in _VERBS:
             raise ValueError(f"no step is a {self.verb!r}")
+        if not self.how and self.verb in ("link", "menu"):
+            self.how = self.verb
+        if self.how in ("chosen", "menu", "link") or self.verb in ("menu", "link"):
+            self.structural = True
+
+    @property
+    def is_structural(self) -> bool:
+        return self.structural or self.how in ("chosen", "menu", "link") or self.verb in ("menu", "link")
 
     def told(self) -> str:
         return f"{'open' if self.verb == 'link' else self.verb} {json.dumps(self.label, ensure_ascii=False)}"
@@ -402,9 +457,14 @@ class Map:
         if verb in ("press", "click") and (not before.is_way(what) or before.at(before.mark(what)) != what):
             return False
         # An app's own link to a screen does nothing but go there.
-        how = "named" if verb == "link" else leads(before.view, after.view, label)
+        how = "link" if verb == "link" else leads(before.view, after.view, label)
         if how is None or (how == "opened" and not sure):
             return False
+        hop_how = "menu" if verb == "menu" else how
+        is_structural = (
+            hop_how in ("chosen", "menu", "link")
+            or (verb in ("press", "click") and any(f"/{kind}:" in before.places[what] for kind in _STRUCTURAL))
+        )
         self.groups |= moved_groups(before.view, after.view, None if verb == "link" else said(label))
         key = before.mark(what) if verb in ("press", "click") else str(what)
         if verb == "link":
@@ -418,10 +478,18 @@ class Map:
                 if hop.to != goal.id:
                     hop.to, hop.sources = goal.id, []
                 hop.failed = 0
+                hop.how = hop_how
+                hop.structural = hop.structural or is_structural
                 if source.id not in hop.sources:
                     hop.sources.append(source.id)
                 return True
-        self.hops.append(Hop(verb, key, label, goal.id, [source.id], group=before.group(what) if verb in ("press", "click") else ""))
+        self.hops.append(
+            Hop(
+                verb, key, label, goal.id, [source.id],
+                group=before.group(what) if verb in ("press", "click") else "",
+                how=hop_how, structural=is_structural,
+            )
+        )
         return True
 
     def arrived(self, hop: Hop, before: Look, after: Look) -> None:
@@ -452,7 +520,7 @@ class Map:
             if link in known:
                 known[link].label = label
             else:
-                self.hops.append(Hop("link", link, label, None))
+                self.hops.append(Hop("link", link, label, None, how="link", structural=True))
 
     # --- finding the way --------------------------------------------------
 
@@ -461,6 +529,16 @@ class Map:
         links = [hop.label for hop in self.hops if hop.verb == "link"]
         led = {hop.to for hop in self.hops if hop.verb != "link"} - {hop.to for hop in self.hops if hop.verb == "link"}
         return sorted({*links, *(self.name(self.screens[each]) for each in led)} - {""})
+
+    def structural_listing(self) -> list[str]:
+        """Screens reached via structural navigation (`chosen`, `menu`, `link`,
+        or `AXToolbar`/`AXTabGroup`/`AXOutline`), excluding heuristic `named`
+        content buttons."""
+        links = [hop.label for hop in self.hops if hop.verb == "link"]
+        led = {
+            hop.to for hop in self.hops if hop.verb != "link" and hop.to is not None and hop.is_structural
+        } - {hop.to for hop in self.hops if hop.verb == "link"}
+        return sorted({*links, *(self.name(self.screens[each]) for each in led if each in self.screens)} - {""})
 
     def name(self, screen: Screen) -> str:
         """What `listing` calls ``screen``: its name, after that of a screen it is
@@ -687,6 +765,10 @@ class Guide:
     def names(self) -> list[str]:
         """The screens `go` can reach, as an agent names them."""
         return self._current().listing() if self.known else []
+
+    def tour_names(self) -> list[str]:
+        """Structural navigation screens safe for an unparameterized `mac_tour`."""
+        return self._current().structural_listing() if self.known else []
 
     def _current(self) -> Map:
         held = load(self.family)

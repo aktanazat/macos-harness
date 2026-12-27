@@ -540,3 +540,33 @@ def test_a_password_managers_windows_are_never_kept(tmp_path: Path) -> None:
 
     assert guide.names() == []
     assert not (maps.config_dir() / "maps").exists()
+
+
+def test_non_tab_axlist_children_are_never_ways_while_tab_group_list_tabs_are() -> None:
+    """User data cards rendered as AXButton/AXLink inside AXList must never be saved in maps/*.json."""
+    cards = Look([
+        {"depth": 0, "role": "AXWindow", "title": "Notes"},
+        {"depth": 1, "role": "AXList"},
+        {"depth": 2, "role": "AXButton", "title": "Dana: Q4 salary review"},
+    ])
+    tabs = Look([
+        {"depth": 0, "role": "AXWindow", "title": "Settings"},
+        {"depth": 1, "role": "AXTabGroup"},
+        {"depth": 2, "role": "AXList"},
+        {"depth": 3, "role": "AXButton", "title": "General"},
+    ])
+
+    assert cards.is_way(2) is False
+    assert tabs.is_way(3) is True
+
+
+@pytest.mark.parametrize("label", [
+    "Checkout", "Deploy", "Deploying", "Deployed", "Deploys",
+    "Syncing", "Refund", "Transfer", "Redeem", "Claiming",
+    "Book", "Reserve", "Enroll", "Register", "Complete",
+    "Finishes", "Proceed", "Executing", "Trigger", "Clean",
+    "Wiping", "Restored", "Revert", "Rebuilding", "Upgrades",
+    "Updating", "Charged", "Stopped",
+])
+def test_mutating_deed_verbs_and_their_ing_ed_s_inflections_are_never_ways(label: str) -> None:
+    assert leads(_look("Home"), _look(label, window=2), label) is None

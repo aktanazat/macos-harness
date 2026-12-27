@@ -734,3 +734,47 @@ def test_a_picture_is_never_compared_with_a_path_that_is_not_absolute() -> None:
     mac = SimpleNamespace(see=lambda app, **how: pytest.fail("pictured"))
     with pytest.raises(MacOSError, match="absolute path"):
         worker.read_window(worker.Session(), mac, "App", {"against": "a.png"})
+
+
+def test_unparameterized_tour_visits_only_structural_screens_never_heuristic_named_content_buttons(
+    drawn: _Drawn,
+) -> None:
+    """Heuristic 'named' content buttons in a page body stay reachable by mac_goto,
+    but unparameterized mac_tour only auto-tours structural navigation."""
+    (drawn.bundle / "Contents/Resources/screens.json").write_text(json.dumps({"screens": []}))
+
+    def tree(root: int, **how: object) -> _TreeSnapshot:
+        frame = {"x": 0.0, "y": 0.0, "width": 80.0, "height": 20.0}
+        chosen = {"home": "Home", "tasks": "Tasks"}.get(drawn.now, "")
+        heading = drawn.now.capitalize()
+        nodes: list[dict[str, object]] = [
+            {"depth": 0, "role": "AXWindow", "title": "App"},
+            {"depth": 1, "role": "AXToolbar"},
+            {"depth": 2, "role": "AXButton", "title": "Home", "selected": chosen == "Home", "frame": frame},
+            {"depth": 2, "role": "AXButton", "title": "Tasks", "selected": chosen == "Tasks", "frame": frame},
+            {"depth": 1, "role": "AXGroup"},
+            {"depth": 2, "role": "AXHeading", "description": heading, "frame": frame},
+            *({"depth": 2, "role": "AXButton", "title": f"{heading} item {n}", "frame": frame} for n in range(4)),
+        ]
+        if drawn.now == "home":
+            nodes.append({"depth": 2, "role": "AXButton", "title": "Rules", "frame": frame})
+        return _TreeSnapshot(
+            [{**node, "element_index": drawn._remember_element(object())} for node in nodes],
+            node_cut=False, depth_cut=False, read_cut=False,
+        )
+
+    drawn._snapshot_tree = tree  # type: ignore[method-assign]
+    drawn.doors["Rules"] = "rules"
+    guide = Guide(drawn, "House")
+    drawn.do_by_hand(guide, "Tasks")
+    drawn.now = "home"
+    drawn.do_by_hand(guide, "Rules")
+    drawn.now = "home"
+    drawn.pressed.clear()
+
+    assert guide.names() == ["Rules", "Tasks"]
+    assert guide.tour_names() == ["Tasks"]
+
+    reply = tour.run(guide)
+    assert reply["screens"] == 1
+    assert drawn.pressed == ["Tasks"]
