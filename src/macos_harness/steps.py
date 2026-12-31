@@ -21,6 +21,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from . import picker
 from .errors import ErrorCode, MacOSError
 from .receipts import (
     Equals,
@@ -41,8 +42,8 @@ if TYPE_CHECKING:
 # The verbs a step may name. Each acts on the run's app; an expect step's
 # condition is scoped to it when the condition names no app itself.
 OPS = (
-    "press", "set", "toggle", "click", "key", "type", "fill", "paste", "open_files", "menu", "menu_search",
-    "status_item", "window", "reveal", "expect",
+    "press", "set", "toggle", "click", "key", "type", "fill", "paste", "open_files", "choose_files", "menu",
+    "menu_search", "status_item", "window", "reveal", "expect",
 )
 _SCOPES = ("app", "apps", "all_apps")
 # A picture fits this many pixels a side: a sheet or dialog coming or
@@ -258,10 +259,13 @@ def change_text(before: AppState | MacOSError, after: AppState | MacOSError, sin
     ``since`` names the moment of the first, as ``steps[0]``."""
     if isinstance(after, MacOSError):
         return f"No window to read now: {after}"
-    now = list(after.lines.values())
+    now = _in_view(after)
     if isinstance(before, MacOSError):
         return "\n".join([f"No window to read before {since}: {before}. Now:", *now])
     if before.window_id != after.window_id:
+        if (hint := picker_hint(after)) is not None:
+            # Its rows are the person's files, a hundred lines nobody asked for.
+            return hint
         return "\n".join([f"Another window is in front now (window_id {after.window_id}):", *now])
     old, new = list(before.lines.items()), list(after.lines.items())
     cut = ""
@@ -275,6 +279,24 @@ def change_text(before: AppState | MacOSError, after: AppState | MacOSError, sin
     if not moved:
         return f"No change from before {since}{cut}."
     return "\n".join([f"Changed from before {since} (~ changed, + added){cut}:", *moved])
+
+
+def _in_view(state: AppState) -> list[str]:
+    """The window's lines but for those scrolled out of it, which are counted."""
+    lines = [line for element_id, line in state.lines.items() if element_id not in state.outside]
+    return lines if not state.outside else [
+        *lines, f"{len(state.outside)} more controls lie outside the window; scroll, or pass query= to find them.",
+    ]
+
+
+def picker_hint(state: AppState) -> str | None:
+    """What to do with the window read, when it is a panel to choose files in."""
+    if not state.nodes or state.nodes[0].get("identifier") != picker.OPEN:
+        return None
+    return (
+        f"A file picker is open (window_id {state.window_id}). mac_choose_files selects files in it by their paths, "
+        "wherever it is now, and presses its Open; pressing Cancel closes it"
+    )
 
 
 def _strip(

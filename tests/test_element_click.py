@@ -539,6 +539,40 @@ def test_a_press_on_a_control_without_axpress_clicks_its_center(press: Callable[
         assert "via=click" in str(result)
 
 
+class _SelectableRow(_NoPress):
+    """A table's row with no AXPress, of an app that takes a selection (``takes``) or not."""
+
+    front = 1
+
+    def _settable(self, element: object, attribute: str) -> bool:
+        return attribute == "AXSelected"
+
+    def _copy_attribute(self, element: object, attribute: str, *, checked: bool = False) -> object:
+        if element is self.row and attribute in ("AXRole", "AXSelected"):
+            return "AXRow" if attribute == "AXRole" else self.on
+        return super()._copy_attribute(element, attribute, checked=checked)
+
+    def _frontmost_app(self) -> dict[str, object]:
+        return {**super()._frontmost_app(), "pid": self.front}
+
+
+@pytest.mark.parametrize(("front", "takes", "clicked"), [(1, True, False), (1, False, True), (_SONA, True, True)],
+                         ids=["behind", "behind, not taking it", "in front"])
+def test_a_row_of_an_app_behind_others_is_selected_where_a_click_is_dropped(
+    monkeypatch: pytest.MonkeyPatch, front: int, takes: bool, clicked: bool,
+) -> None:
+    """Two clicks on a file picker's rows in Signal did nothing; setting the selection worked at once."""
+    mac = _SelectableRow(lambda row, window: row)
+    mac.front = front
+    monkeypatch.setattr(
+        macos_module.AS, "AXUIElementSetAttributeValue", lambda element, name, value: setattr(mac, "on", takes) or 0,
+    )
+
+    mac.do.press(app="Sona", element=_EARLIER)
+
+    assert (bool(mac.posted), mac.on) == (clicked, True)
+
+
 def test_a_press_falling_back_to_a_covered_click_sends_nothing() -> None:
     mac = _NoPress(lambda row, window: _Node(_Node()))
 

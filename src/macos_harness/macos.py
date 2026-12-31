@@ -31,7 +31,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, Self, TypeVar
 
-from . import _focus, activity, client
+from . import _focus, activity, client, picker
 from ._input_lock import app_input
 from ._paths import config_dir, user_temp_dir
 from ._pool import pooled_methods
@@ -63,6 +63,7 @@ from .state import (
     build_lines,
     field_key,
     project,
+    queried,
 )
 from .state import diff as state_diff
 from .text import (
@@ -389,6 +390,8 @@ _STATE_ATTRIBUTES = (
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXIdentifier", "AXValue",
     "AXPlaceholderValue", "AXEnabled", "AXFocused", "AXSelected", "AXFrame",
 )
+# What a list names its parts in view by, for the files a picker lists.
+_VISIBLE_PARTS = {"AXOutline": "AXVisibleRows", "AXTable": "AXVisibleRows", "AXList": "AXVisibleChildren"}
 _AX_CROSS_APP_MESSAGING_TIMEOUT = 0.5
 # How many apps a broad sweep asks at once whether they can answer
 # Accessibility (`MacOS._silent_pids`): enough that the few that never
@@ -2860,7 +2863,7 @@ class MacOS:
         include_actions: bool = True,
         include_settable: bool = True,
         reset_elements: bool = True,
-        skip_closed_menus: bool = False,
+        skip_unseen: bool = False,
     ) -> _TreeSnapshot:
         if reset_elements:
             self._elements = {}
@@ -2891,9 +2894,9 @@ class MacOS:
 
         # Depth-first in document order, on an explicit stack so a tree of
         # any depth walks without running out of Python's recursion.
-        pending: list[tuple[Any, int]] = [(root, 0)]
+        pending: list[tuple[Any, int, bool]] = [(root, 0, False)]
         while pending:
-            element, depth = pending.pop()
+            element, depth, in_picker = pending.pop()
             if element in seen:
                 continue
             if max_depth is not None and depth > max_depth:
@@ -2922,7 +2925,7 @@ class MacOS:
                 continue
             # AppKit keeps a closed menu in the tree, items and all, though
             # none of it is on screen.
-            if skip_closed_menus and role == "AXMenu" and self._closed_menu(element):
+            if skip_unseen and role == "AXMenu" and self._closed_menu(element):
                 continue
             index = self._remember_element(element)
             non_finite: list[str] = []
@@ -2966,8 +2969,16 @@ class MacOS:
             if isinstance(children, Iterable) and not isinstance(
                 children, (str, bytes, dict)
             ):
+                in_picker = in_picker or skip_unseen and role in ("AXWindow", "AXSheet") and (
+                    self._copy_attribute(element, "AXIdentifier") in (picker.OPEN, picker.SAVE)
+                )
+                if in_picker and role in _VISIBLE_PARTS:
+                    # Every file of its folder is in there, and reading each of
+                    # ten thousand took over a minute; None where it cannot say.
+                    shown = self._copy_attribute(element, _VISIBLE_PARTS[role])
+                    children = children if shown is None else shown
                 elements = [child for child in children if self._is_ax_element(child)]
-                pending.extend((child, depth + 1) for child in reversed(elements))
+                pending.extend((child, depth + 1, in_picker) for child in reversed(elements))
 
         return _TreeSnapshot(nodes, node_cut, depth_cut, read_cut, read_failure, tuple(unread))
 
@@ -3111,7 +3122,7 @@ class MacOS:
         snapshot = self._snapshot_tree(
             window, max_depth=None, max_nodes=max_nodes, include_menu_bar=False,
             attributes=_STATE_ATTRIBUTES, include_actions=False, include_settable=False,
-            skip_closed_menus=True,
+            skip_unseen=True,
         )
         self._last_app = info
         place = self._memory_place(pid)
@@ -3119,6 +3130,8 @@ class MacOS:
         number = self._ax_window_id(window)
         root = snapshot.nodes[0] if snapshot.nodes else {}
         title = root.get("title", "")
+        # A sheet has no title: a file picker on one is described as "open".
+        shown_title = title or root.get("description", "")
         # Without a window server number, only the title tells two windows apart.
         window_key = str(number) if number is not None else f"{root.get('role')}:{root.get('subrole', '')}:{title}"
         # A label that did not read shortens one line; children that did
@@ -3133,7 +3146,7 @@ class MacOS:
             )
             previous = held.look
             seen, known, typed = memory.seen(window_key), held.marks, frozenset(held.typed)
-        header = f"{info['name']} window {json.dumps(title, ensure_ascii=False)}" + (
+        header = f"{info['name']} window {json.dumps(shown_title, ensure_ascii=False)}" + (
             f" (window_id {number})" if number is not None else ""
         )
         focused = self._copy_attribute(self._application_element(pid), "AXFocusedUIElement")
@@ -3160,8 +3173,7 @@ class MacOS:
             body = (
                 [f"Query {label} matched nothing among {len(lines)} controls; omit query to see the window."]
                 if shown is None else
-                [f"Query {label}: {len(shown)} of {len(lines)} lines (matches, their ancestors, small subtrees).",
-                 *(line.render() for line in shown)]
+                [queried(query, shown, len(lines)), *(line.render() for line in shown)]
             )
         else:
             visible = [(element_id, text) for element_id, text, out in look if not out]
@@ -3203,6 +3215,7 @@ class MacOS:
             seen=seen, shows=shows, on_show=remember, owner=owner,
             latest=self._state_reads.latest((pid, window_key), Read(read, marks, complete)), window_id=number,
             marks=marks, known=known, nodes=snapshot.nodes, typed=typed,
+            outside=frozenset(element_id for element_id, _, out in look if out),
         )
 
     def _match(self, node: Mapping[str, JSONValue], pid: int, window_id: int | None) -> _OwnedMatch:
@@ -3217,9 +3230,9 @@ class MacOS:
         """The AX window `state` reads: ``window_id``'s, or else the
         focused, main, or first window of ``pid``."""
         if window_id is not None:
-            for window in self._ax_windows(pid):
-                if self._ax_window_id(window) == window_id:
-                    return window
+            window = self._numbered_window(pid, window_id)
+            if window is not None:
+                return window
             raise MacOSError(
                 f"Process {pid} shows no Accessibility window {window_id} on this Space",
                 code=ErrorCode.BAD_REQUEST, details={"pid": pid, "window_id": window_id},
@@ -4130,7 +4143,7 @@ class MacOS:
                 attributes=traversal_attributes,
                 include_actions=False,
                 include_settable=False,
-                skip_closed_menus=_on_screen_only(visible_only, search_key),
+                skip_unseen=_on_screen_only(visible_only, search_key),
             )
             walked = self._elements
         finally:
@@ -5218,7 +5231,9 @@ class MacOS:
     def _press_or_click(self, element: ElementRef, pid: int) -> str:
         """Press ``element`` in process ``pid``: by ``AXPress`` ("press"),
         or, for one that exposes no ``AXPress`` -- refused before anything
-        was sent -- by a `click` at its center ("click"), with every guard
+        was sent -- by selecting it, for a row of an app behind the person's
+        that takes it ("select": macOS drops most clicks there), else
+        by a `click` at its center ("click"), with every guard
         a click keeps: the person's pause, an element still moving or
         covered, a point outside the app's windows. A press that returned
         an AX error is never clicked too: it may have run (`perform_action`
@@ -5230,8 +5245,25 @@ class MacOS:
                 raise
         else:
             return "press"
+        if self._select_row(element, pid):
+            return "select"
         self.click(element=element, app=pid)
         return "click"
+
+    def _select_row(self, element: ElementRef, pid: int) -> bool:
+        """Select ``element``, a list's or table's row, as a click on it would,
+        when ``pid`` is behind the person's app; whether it reads selected."""
+        front = self._frontmost_app()
+        row = self._element(element)
+        if (
+            (front is not None and int(front["pid"]) == pid)
+            or not self._is_ax_element(row)
+            or self._copy_attribute(row, "AXRole") != "AXRow"
+            or not self._settable(row, "AXSelected")
+        ):
+            return False
+        AS.AXUIElementSetAttributeValue(row, "AXSelected", True)
+        return self._copy_attribute(row, "AXSelected") is True
 
     def set(
         self, element_index: ElementRef, value: object, attribute: str = "AXValue", *, confirm: bool = False
@@ -5999,6 +6031,65 @@ class MacOS:
         """The AX elements of ``pid``'s windows on this Space."""
         root = self._application_element(pid, enhance=False)
         return list(self._copy_attribute(root, "AXWindows", checked=True) or ())
+
+    def _numbered_window(self, pid: int, window_id: int) -> object | None:
+        """``pid``'s window that `windows` lists as ``window_id``: one of its
+        windows, or a sheet on one, which the app's own list leaves out."""
+        level = self._ax_windows(pid)
+        while level:
+            for window in level:
+                if self._ax_window_id(window) == window_id:
+                    return window
+            level = [
+                child for window in level for child in self._copy_attribute(window, "AXChildren") or ()
+                if self._copy_attribute(child, "AXRole") == "AXSheet"
+            ]
+        return None
+
+    def _picker(self, pid: int) -> object | None:
+        """The open or save panel ``pid``'s keys go to, itself or through a
+        sheet of its own such as Go to Folder; None when they go elsewhere."""
+        window = self._copy_attribute(self._application_element(pid, enhance=False), "AXFocusedWindow")
+        while window is not None:
+            role, identifier = (self._copy_attribute(window, name) for name in ("AXRole", "AXIdentifier"))
+            if identifier in (picker.OPEN, picker.SAVE):
+                return window
+            window = self._copy_attribute(window, "AXParent") if role == "AXSheet" else None
+        return None
+
+    def _open_panel(self, pid: int) -> object | None:
+        """The panel ``pid`` shows to choose files in, if it shows one."""
+        panel = self._picker(pid)
+        return panel if panel is not None and self._copy_attribute(panel, "AXIdentifier") == picker.OPEN else None
+
+    def _still_there(self, element: object) -> bool:
+        """Whether ``element`` still answers for its role, as every live one does."""
+        return self._copy_attribute(element, "AXRole") is not None
+
+    def _choose_files(self, pid: int, panel: object, files: Sequence[Path], remaining: Callable[[], float]) -> None:
+        """Choose ``files`` in the open ``panel`` of ``pid`` (`picker.choose`)."""
+
+        def write(element: object, attribute: str, value: object) -> None:
+            error = AS.AXUIElementSetAttributeValue(element, attribute, value)
+            if error != _AX_SUCCESS:
+                raise _ax_error(f"Set {attribute} in the file picker", error, attribute=attribute)
+
+        def press(button: object) -> None:
+            error = AS.AXUIElementPerformAction(button, "AXPress")
+            if error != _AX_SUCCESS and not self._gone_after_action(button, error):
+                raise _ax_error("Press Open in the file picker", error)
+
+        with self._unheld_input(True):
+            picker.choose(panel, files, picker.Hands(
+                read=self._copy_attribute, write=write, press=press,
+                key=lambda key: self.key(key, app=pid) and None,
+                remaining=remaining, pause=self._pause,
+            ))
+
+    def _keys_taken_by(self, pid: int) -> int:
+        """The process that sees keys meant for ``pid``: the one that draws
+        its open or save panel while the keys go to that, else ``pid``."""
+        return (picker.helper(pid) if self._picker(pid) is not None else None) or pid
 
     def _window_geometry(self, window: object) -> tuple[dict[str, float] | None, bool]:
         """``window``'s frame in screen points, None when it reports none,
@@ -6990,7 +7081,7 @@ class MacOS:
                 self._application_element(pid, enhance=False),
                 max_depth=None, max_nodes=None, include_menu_bar=False,
                 attributes=_AX_LOOK_ATTRIBUTES, include_actions=False,
-                include_settable=False, skip_closed_menus=True,
+                include_settable=False, skip_unseen=True,
             )
         finally:
             self._elements = held
@@ -7275,10 +7366,7 @@ class MacOS:
         person sees what takes their keys, or where the records are not
         there, it is made main and raised among the app's own windows."""
         if not records:
-            window = next(
-                (item for item in self._ax_windows(pid) if self._ax_window_id(item) == window_id),
-                None,
-            )
+            window = self._numbered_window(pid, window_id)
             if window is not None:
                 AS.AXUIElementSetAttributeValue(window, "AXMain", True)
                 AS.AXUIElementPerformAction(window, "AXRaise")
@@ -7301,10 +7389,7 @@ class MacOS:
             and settled(_KEY_WINDOW_SECONDS)
             for attempt in range(2)
         ):
-            window = next(
-                (item for item in self._ax_windows(pid) if self._ax_window_id(item) == window_id),
-                None,
-            )
+            window = self._numbered_window(pid, window_id)
             if window is not None:
                 AS.AXUIElementSetAttributeValue(
                     self._application_element(pid, enhance=False), "AXFocusedWindow", window
@@ -8907,6 +8992,7 @@ class MacOS:
             in_front = focus_before is not None and int(focus_before["pid"]) == pid
             target = self._keyboard_window(pid, window_id, in_front)
             packed = in_front and not self._focus_takes_single_keys(pid)
+            taker = self._keys_taken_by(pid)
             sent = 0
             for chunk in _typing_chunks(text, packed=packed):
                 if not in_front and target is not None:
@@ -8922,8 +9008,8 @@ class MacOS:
                 AS.CGEventKeyboardSetUnicodeString(up, length, chunk)
                 AS.CGEventSetFlags(down, flags)
                 AS.CGEventSetFlags(up, flags)
-                self._post(down, pid)
-                self._post(up, pid)
+                self._post(down, taker)
+                self._post(up, taker)
                 sent += len(chunk)
                 if not packed:
                     time.sleep(0.01)
@@ -9048,6 +9134,7 @@ class MacOS:
             focus_before = self._frontmost_app()
             in_front = focus_before is not None and int(focus_before["pid"]) == pid
             target = self._keyboard_window(pid, window_id, in_front)
+            taker = self._keys_taken_by(pid)
             active_flags = 0
             pressed: list[tuple[int, int]] = []
             try:
@@ -9057,7 +9144,7 @@ class MacOS:
                         self._event_source, modifier_keycode, True
                     )
                     AS.CGEventSetFlags(event, active_flags)
-                    self._post(event, pid)
+                    self._post(event, taker)
                     pressed.append((modifier_keycode, modifier_flag))
                     time.sleep(0.005)
 
@@ -9068,8 +9155,8 @@ class MacOS:
                     up = AS.CGEventCreateKeyboardEvent(self._event_source, keycode, False)
                     AS.CGEventSetFlags(down, active_flags)
                     AS.CGEventSetFlags(up, active_flags)
-                    self._post(down, pid)
-                    self._post(up, pid)
+                    self._post(down, taker)
+                    self._post(up, taker)
             finally:
                 for modifier_keycode, modifier_flag in reversed(pressed):
                     active_flags &= ~modifier_flag
@@ -9077,7 +9164,7 @@ class MacOS:
                         self._event_source, modifier_keycode, False
                     )
                     AS.CGEventSetFlags(event, active_flags)
-                    self._post(event, pid)
+                    self._post(event, taker)
             time.sleep(0.01)
             self._guard_focus(focus_before, pid, f"key {key!r}")
             self._note_typed(pid, target, self._focused_control(pid))

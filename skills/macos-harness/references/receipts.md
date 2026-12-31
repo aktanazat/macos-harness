@@ -17,6 +17,7 @@ receipt = mac.do.type("hello", app="TextEdit", postcondition=equals(role="text a
 - `type`, `key`, `fill`, `paste`, text `set` refuse while any app holds secure keyboard entry (`secure_input_in_app`, `secure_input_elsewhere`) or for sign-in prompts and password managers (`secret_keeper_app`): ask the person. `mac.script` and `mac.do.run` are not guarded.
 - `paste(text, app=)` (also `html=`, `rtf=`, `tsv=`, `files=`) needs the app in front (`target_in_background` otherwise), restores the clipboard, and reports `observed["input"]["pasteboard"]`.
 - `open_files(files, app=)` hands files over without activating and waits for each window's `AXDocument`; use a postcondition for apps that name no document (Preview).
+- `choose_files(files, app=)` waits for the app's file picker, selects exactly those files (of one folder, hidden ones too) and presses its Open, in the background. In list view the app gets them in the order given; in icon or column view, by name. A kind of file the picker does not take fails with nothing chosen. A save panel takes `key("cmd+shift+g")`, `type(folder)`, `key("return")`, then its name field and Save.
 - `steps([...], app=)`: first failure ends the run; nothing is retried.
 
 ## Errors

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -635,6 +636,27 @@ def test_an_action_whose_only_effect_is_pixels_is_told_so_filmed_or_not(drawn: _
     if after == "film":
         sheet = reply["text"].rpartition("on one sheet: ")[2].rstrip(".")
         assert Path(sheet).exists() and len(list(Path(sheet).parent.glob("[0-9].png"))) == 3
+
+
+@pytest.mark.parametrize("draws", [True, False])
+def test_a_picture_after_an_action_waits_for_the_window_to_draw_it(drawn: _Drawn, tmp_path: Path, draws: bool) -> None:
+    """Signal's controls said five photos were sent; the picture beside them still showed them waiting to be."""
+    _seeing(drawn)
+    before = Path(drawn.see(7)["path"])
+    painting = threading.Timer(0.4, lambda: drawn.paint.__setitem__(("home, syncing", ""), (60, 40, 30, 30, 40)))
+
+    def send(states: dict) -> dict[str, object]:
+        drawn._hold_before_input(7)
+        drawn.now = "home, syncing"
+        if draws:
+            painting.start()
+        return {"summary": "key sent", "receipt": {"op": "key", "target": {"app": {"pid": 7}}, "request": {}}}
+
+    reply = worker.observed(drawn, 7, None, "see", send)
+
+    places, _ = tour.compare(before, Path(reply["image"]), tmp_path)
+    assert bool(places) == draws
+    assert ("trust mac_state over this picture" in reply["text"]) != draws
 
 
 def test_a_filmed_batch_comes_back_with_before_and_after_on_one_sheet(drawn: _Drawn, monkeypatch: pytest.MonkeyPatch) -> None:

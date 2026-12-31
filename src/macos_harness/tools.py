@@ -78,7 +78,7 @@ _MODIFIERS: Schema = {
 _EXPECT = _condition("Checked in the app after the action.")
 _AFTER: Schema = {
     "enum": ["changes", "see", "film", "none"],
-    "description": "What comes back: what changed (default), a picture, what changed and a sheet of before, during and after, or nothing.",
+    "description": "What comes back: what changed (default), a picture once the window has drawn it, what changed and a sheet of before, during and after, or nothing.",
 }
 _BOX: Schema = {
     "type": "object",
@@ -153,7 +153,8 @@ _STEP: Schema = {
     "type": "object",
     "properties": {
         "op": {"enum": [
-            "press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect", "goto", "state",
+            "press", "click", "type", "key", "set", "menu", "paste", "open_files", "choose_files", "expect", "goto",
+            "state",
         ]},
         "value": {"type": ["string", "number", "boolean"], "description": "set: as mac_set takes it."},
         **_SELECTORS, **_POINT,
@@ -261,6 +262,9 @@ TOOLS: tuple[Tool, ...] = (
     _acting("open_files", "Open files", "Open files in a running Mac app without activating it.", {
         "files": _FILES, "timeout": _TIMEOUT,
     }, "files"),
+    _acting("choose_files", "Choose files", "Choose files, of one folder, in the file picker a Mac app shows, and press its Open.", {
+        "files": _FILES, "timeout": _TIMEOUT,
+    }, "files"),
     Tool("steps", "Run steps", "Run an ordered batch of mac_* actions, goto, and state; stop on failure.", {
         "steps": {"type": "array", "items": _STEP, "minItems": 1}, "after": _AFTER,
     }, ("steps",), approval="write"),
@@ -366,6 +370,7 @@ SHOWN = {
     "menu": _AFTER_SHOWN,
     "paste": "[--text TEXT] [--tsv TEXT]",
     "open_files": "",
+    "choose_files": "",
     "steps": _AFTER_SHOWN,
     "goto": "[--then SCREEN]... [--after see]",
     "tour": "[--screens NAME]... [--looks NAME]... [--here]",

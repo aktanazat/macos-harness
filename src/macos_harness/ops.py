@@ -725,7 +725,7 @@ def _press_guarded(
     operation: str, before: dict[str, JSONValue] | None,
 ) -> str:
     """`_perform_guarded` for a press that clicks a control exposing no
-    ``AXPress`` (`MacOS._press_or_click`): "press" or "click", as it went."""
+    ``AXPress`` (`MacOS._press_or_click`): "press", "select" or "click", as it went."""
     via = host._press_or_click(element_index, target_pid)
     host._guard_focus(before, target_pid, operation)
     return via
@@ -1557,6 +1557,11 @@ class _Host(Protocol):
     def _require_agents_app(self, pid: int, doing: str) -> None: ...
     def _script_through_door(self, source: str, *, timeout: float | None) -> None: ...
     def _window_documents(self, pid: int) -> list[str]: ...
+    def _open_panel(self, pid: int) -> object | None: ...
+    def _still_there(self, element: object) -> bool: ...
+    def _choose_files(
+        self, pid: int, panel: object, files: Sequence[Path], remaining: Callable[[], float]
+    ) -> None: ...
     def _general_pasteboard(self) -> pasteboard.Board: ...
 
 
@@ -3785,6 +3790,83 @@ class Operations:
             dispatch=dispatch,
             settle=settle,
             executor=Executor.PYTHON,
+        )
+
+    def choose_files(
+        self,
+        files: Sequence[str | Path],
+        *,
+        app: str | int,
+        timeout: float = 10.0,
+        postcondition: Postcondition | None = None,
+        once: str | None = None,
+        dry_run: bool = False,
+    ) -> Receipt:
+        """Choose ``files`` in the open panel ``app`` shows, as Signal's
+        Photos & videos or a web page's upload button opens, and press its
+        Open, with ``app`` left where it is.
+
+        Waits for the panel first, so it can follow the press that opens it.
+        The files, folders too, lie in one folder, which may be hidden; the
+        panel must show exactly them selected before Open is pressed. It is
+        done once the panel is gone, with the files under
+        ``observed["input"]["chosen"]``. A kind of file the panel does not
+        take, or several where it takes one, fails with nothing chosen and
+        the panel still open.
+        """
+        documents = _document_paths(files)
+        if not documents:
+            raise MacOSError(
+                "choose_files needs at least one file", code=ErrorCode.BAD_REQUEST,
+                details={"parameter": "files"},
+            )
+        folders = sorted({str(path.parent) for path in documents})
+        if len(folders) > 1:
+            raise MacOSError(
+                f"A file picker selects files of one folder at a time, and these lie in {len(folders)}: "
+                f"{', '.join(folders)}. Copy them into one folder first (cp -c copies at once) and pass those",
+                code=ErrorCode.BAD_REQUEST,
+                details={"parameter": "files", "folders": folders},
+            )
+        panel: object | None = None
+
+        def prepare(host: _Host, pid: int, deadline: _Deadline) -> None:
+            nonlocal panel
+            while (panel := host._open_panel(pid)) is None:
+                pause = min(_EFFECT_POLL_SECONDS, deadline.remaining())
+                if pause <= 0:
+                    raise MacOSError(
+                        "The app shows no file picker to choose files in: press the control that opens one first",
+                        code=ErrorCode.TIMEOUT, details={"reason": "no_file_picker"},
+                    )
+                self._sleep(pause)
+
+        def dispatch(host: _Host, pid: int, deadline: _Deadline) -> None:
+            host._yield_to_person(pid, "choosing files in the app in front")
+            deadline.check_dispatch()
+            host._choose_files(pid, panel, documents, deadline.remaining)
+
+        def settle(host: _Host, pid: int, deadline: _Deadline) -> dict[str, JSONValue]:
+            chosen: dict[str, JSONValue] = {"chosen": [str(path) for path in documents]}
+            if self._await_effect(deadline, lambda: not host._still_there(panel), chosen) is None:
+                raise _BlockedEffect(
+                    "The files were selected and Open was pressed, but the picker is still open: "
+                    "it may take only files, not folders, or be asking something",
+                    code=ErrorCode.TIMEOUT, details={"reason": "picker_still_open"},
+                )
+            return chosen
+
+        return self._input_verb(
+            op="choose_files",
+            app=app,
+            request={"files": [str(path) for path in documents]},
+            timeout=timeout,
+            postcondition=postcondition,
+            once=once,
+            dry_run=dry_run,
+            prepare=prepare,
+            dispatch=dispatch,
+            settle=settle,
         )
 
     def menu(

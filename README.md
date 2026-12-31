@@ -111,6 +111,10 @@ PY
   document. Preview names one of several files a window shows: pass a
   postcondition for it. On a Mac with an Agents display it refuses an app
   agent-display did not claim for agents, whose windows are on your screen.
+- Use `choose_files(files, app=...)` when an app shows a file picker, as an
+  attach or upload button opens: it goes to the files' folder, selects
+  exactly those files and presses Open, with the app left behind whatever is
+  in front. It fails with nothing chosen when the picker does not take them.
 - `expect_any({"saved": present(app=app, identifier="saved"),
   "error": present(app=app, identifier="error")}, timeout=5)` waits for the
   first observation pass with a satisfied condition. Read

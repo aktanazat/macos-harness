@@ -108,6 +108,7 @@ mac.do.key(key, *, app, window_id=None, repeat=1, timeout=5.0, postcondition=Non
 mac.do.type(text, *, app, window_id=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.paste(text=None, *, app, html=None, rtf=None, tsv=None, files=(), window_id=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.open_files(files, *, app, timeout=10.0, postcondition=None, once=None, dry_run=False)
+mac.do.choose_files(files, *, app, timeout=10.0, postcondition=None, once=None, dry_run=False)
 mac.do.click(x=None, y=None, *, element=None, app, window_id=None, screenshot=None, button="left", clicks=1, coordinate_space="screenshot", modifiers=None, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.menu(path, *, app, timeout=5.0, postcondition=None, once=None, dry_run=False)
 mac.do.menu_search(text, *, app, timeout=5.0, postcondition=None, once=None, dry_run=False)

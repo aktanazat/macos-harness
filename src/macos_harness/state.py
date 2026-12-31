@@ -114,13 +114,14 @@ class AppState:
     which may have found an id's line changed since this one. ``window_id``
     is the window's id, None where Accessibility gives it none. ``marks``
     are the lines' marks (`Line.mark`), and ``known`` the mark each id had
-    when this agent last saw it. ``nodes`` is the walk it was made from, and
+    when this agent last saw it. ``outside`` are the ids of controls scrolled
+    out of the window. ``nodes`` is the walk it was made from, and
     ``typed`` the text fields this agent typed into or set since its last
     look (`field_key`)."""
 
     __slots__ = (
         "_known", "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_text",
-        "_typed", "complete", "marks", "nodes", "window_id",
+        "_typed", "complete", "marks", "nodes", "outside", "window_id",
     )
 
     def __init__(
@@ -140,8 +141,10 @@ class AppState:
         known: Mapping[int, str],
         nodes: Sequence[Node] = (),
         typed: Container[str] = frozenset(),
+        outside: frozenset[int] = frozenset(),
     ) -> None:
         self.marks = marks
+        self.outside = outside
         self._typed = typed
         self.nodes = nodes
         self._known = known
@@ -680,14 +683,24 @@ def _ranges(ids: Sequence[int]) -> str:
 
 def matching(haystacks: Sequence[str], query: str) -> list[int]:
     """The indexes of the lowercase ``haystacks`` that match ``query``:
-    those holding the whole phrase, else any of its words of three or
-    more letters."""
+    those holding the whole phrase, else all of its words of three or
+    more letters, else any of them."""
     phrase = query.strip().lower()
     matched = [i for i, haystack in enumerate(haystacks) if phrase and phrase in haystack]
-    if not matched:
-        words = [word for word in re.split(r"\W+", phrase) if len(word) >= 3]
-        matched = [i for i, haystack in enumerate(haystacks) if any(word in haystack for word in words)]
+    words = [word for word in re.split(r"\W+", phrase) if len(word) >= 3]
+    for enough in (all, any) if words else ():
+        matched = matched or [i for i, haystack in enumerate(haystacks) if enough(word in haystack for word in words)]
     return matched
+
+
+def queried(query: str, shown: Sequence[Line], total: int) -> str:
+    """What heads the ``shown`` lines of ``total`` a ``query`` found: one that
+    no line holds whole says so, as its words alone find much else."""
+    whole = any(query.strip().lower() in line.haystack for line in shown)
+    return (
+        f"Query {json.dumps(query, ensure_ascii=False)}{'' if whole else ' is in no line whole; some of its words are'}: "
+        f"{len(shown)} of {total} lines (matches, their ancestors, small subtrees)."
+    )
 
 
 def project(lines: Sequence[Line], query: str) -> list[Line] | None:

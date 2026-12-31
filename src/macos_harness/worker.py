@@ -45,7 +45,7 @@ from .receipts import (
 )
 from .routes import _area, _Recorder
 from .state import AppState, Line, Memory, project
-from .steps import change_text
+from .steps import change_text, picker_hint
 from .tools import BY_VERB, EVERYTHING, SELECTORS
 from .watch import RouteWatch, locate
 
@@ -59,7 +59,7 @@ DATA = {
     "query_sqlite": {"path", "sql", "params", "immutable"},
     "wait_file": {"path", "contains", "since", "timeout"},
 }
-ACTION_STEP_OPS = {"press", "click", "type", "key", "set", "menu", "paste", "open_files", "expect"}
+ACTION_STEP_OPS = {"press", "click", "type", "key", "set", "menu", "paste", "open_files", "choose_files", "expect"}
 STEP_OPS = ACTION_STEP_OPS | {"goto", "state"}
 SCRIPTABLE = "This app is scriptable: prefer one mac_script to a series of clicks"
 # An input's first visible effect came within 62 ms in 360 trials (`ops`), and a
@@ -764,8 +764,11 @@ def observed(
             filming.take("just after")
         settle(changes)
     if after == "see":
-        picture, text = sent_picture(mac, app)
         now = look(mac, app, None)
+        same = unchanged(before, now)
+        picture, text = sent_picture(mac, app, moved=not same)
+        if not same and isinstance(now, AppState) and (hint := picker_hint(now)) is not None:
+            text = "\n".join(part for part in (f"{hint}.", text) if part)
     else:
         text, picture, now = report(mac, app, window_id, before)
     if filming is not None:
@@ -798,6 +801,14 @@ def _ignored(mac: MacOS, reply: Mapping[str, object]) -> str:
     if (receipt["target"]["app"] or {}).get("pid") == (mac.frontmost() or {}).get("pid"):
         return ""
     return _DROPPED if receipt["op"] == "click" else f"{_NO_COMMANDS}."
+
+
+def unchanged(before: AppState | MacOSError, after: AppState | MacOSError) -> bool:
+    """Whether two looks at the app show one window with every line alike."""
+    return (
+        isinstance(before, AppState) and isinstance(after, AppState)
+        and before.window_id == after.window_id and dict(before.lines) == dict(after.lines)
+    )
 
 
 def look(mac: MacOS, app: str | int, window_id: int | None, *, diff: bool = True) -> AppState | MacOSError:
@@ -915,13 +926,31 @@ def see(mac: MacOS, app: str | int) -> str:
     return mac.see(app)["path"]
 
 
-def sent_picture(mac: MacOS, app: str | int) -> tuple[str | None, str]:
-    """A picture after input was sent, or why there is none: an action that
-    closed its window leaves none, and its receipt must still come back."""
+def sent_picture(mac: MacOS, app: str | int, *, moved: bool) -> tuple[str | None, str]:
+    """A picture after input was sent, once the window drew what it did, with
+    what to know about it, or why there is none: an action that closed its
+    window leaves none, and its receipt must still come back.
+
+    An app's controls change before its pixels do: a picture taken as Signal's
+    controls showed five photos sent still had them waiting to be sent. So
+    where the controls ``moved`` the picture waits longer for the window to
+    look different, and says so when it never did."""
+    drew = True
     try:
-        return see(mac, app), ""
+        mac.wait_change(app, timeout=_BUSY if moved else _FIRST_CHANGE, settle=_QUIET)
+    except MacOSError as exc:
+        # Measured from a picture taken before the input, or it proves nothing.
+        drew = exc.code != ErrorCode.TIMEOUT.value or "baseline_reason" in exc.details
+    try:
+        picture = see(mac, app)
     except MacOSError as exc:
         return None, f"No picture after it: {str(exc).rstrip('.')}."
+    if drew:
+        return picture, ""
+    return picture, (
+        "Its controls changed, but the window looks as before: trust mac_state over this picture." if moved
+        else "No change from before this action."
+    )
 
 
 @dataclass
@@ -1388,6 +1417,8 @@ def read_controls(session: Session, mac: MacOS, app: str | int, values: dict[str
         else:
             state = mac.state(app, **values)
             state_text, complete, first_look = state.text, state.complete, state.first
+            if (hint := picker_hint(state)) is not None:
+                state_text += f"\n{hint}."
     except MacOSError as exc:
         hint = [f"{SCRIPTABLE}."] if session.scriptable[mac, app] else []
         if notes := [*hint, *flows(session, mac, about)]:
@@ -1896,7 +1927,7 @@ def _compound_batch(
     }
     reply: dict[str, object] = {"steps": steps_payload, "summary": headline, "failed": failed, "text": text}
     if after == "see" and not failed:
-        picture, why = sent_picture(mac, app)
+        picture, why = sent_picture(mac, app, moved=not unchanged(before, look(mac, app, None)))
         reply["text"] = "\n".join(part for part in (reply["text"], why) if part)
         if picture is not None:
             reply["image"] = picture
@@ -1946,7 +1977,7 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     text = "\n".join([summary, *(prompts() if failed else ())])
     reply = {**result, "failed": failed, "text": text}
     if after == "see" and not failed:
-        picture, why = sent_picture(mac, app)
+        picture, why = sent_picture(mac, app, moved=not unchanged(before, state))
         reply["text"] = "\n".join(part for part in (reply["text"], why) if part)
         if picture is not None:
             reply["image"] = picture

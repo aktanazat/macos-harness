@@ -7,6 +7,17 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `mac_choose_files` (`mac.do.choose_files`, and a `mac_steps` step) chooses
+  files in the picker an app shows and presses its Open, with the app left in
+  the background: attaching five photos in Signal takes one call of about
+  five seconds.
+- Keys and typing reach an app's open and save panels while it is behind
+  others: `cmd+shift+g` and the rest did nothing there. A press that opens a
+  file picker says how to choose files in it instead of listing the folder.
+- A sheet's `window_id`, as `mac_windows` lists it, works in every call.
+- Pressing a row selects it in an app behind others, where the click it was
+  given was dropped.
+- `macos-harness -` runs the program on stdin.
 - `mac_goto` shows any known screen of an app in one call and checks that it
   got there. Agents' own presses teach it the ways, kept only when the next
   screen shows that going there is all the press did; an app can also list its
@@ -448,6 +459,15 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A picture asked for after an action waits until the window has drawn it.
+  One taken as Signal's controls showed five photos sent still had them
+  waiting to be sent. A window that never draws it is said so.
+- Reading an open or save panel leaves out the files not on screen: a folder
+  of ten thousand took over a minute at every action.
+- An action that brings another window forward prints it as far as it is in
+  view, not every row scrolled out of it.
+- A `mac_state` query that no line holds whole says so, and lines with all of
+  its words come before lines with any of them.
 - A click, hover or drag sent to an app behind the person's window no
   longer brings its window over theirs; AppKit, Electron and LibreOffice
   windows rose on every click (measured against Cua's BenchSentinel in a
