@@ -24,6 +24,7 @@ from macos_harness.capture import (
     _window_configuration,
     capture_window,
     gray_print,
+    slid,
 )
 from macos_harness.errors import AccessibilityPermissionError, ErrorCode, MacOSError
 
@@ -361,3 +362,28 @@ def test_displays_lists_every_active_display(monkeypatch: pytest.MonkeyPatch) ->
     )
 
     assert [display for display, _ in capture_module.displays()] == active
+
+
+def _list_picture(*rows: str) -> object:
+    """A picture of a 300 x 400 list, 40 pixels a row, each drawing its name as bars of its own."""
+    context = Quartz.CGBitmapContextCreate(
+        None, 300, 400, 8, 300, Quartz.CGColorSpaceCreateDeviceGray(), Quartz.kCGImageAlphaNone,
+    )
+    Quartz.CGContextSetGrayFillColor(context, 1, 1)
+    Quartz.CGContextFillRect(context, Quartz.CGRectMake(0, 0, 300, 400))
+    for row, name in enumerate(rows):
+        for at, letter in enumerate(name):
+            Quartz.CGContextSetGrayFillColor(context, (ord(letter) % 7) / 8, 1)
+            Quartz.CGContextFillRect(context, Quartz.CGRectMake(20 + at * 14, 400 - row * 40 - 28, 10, 8 + ord(letter) % 9))
+    return Quartz.CGBitmapContextCreateImage(context)
+
+
+@pytest.mark.parametrize(("now", "moved"), [
+    pytest.param(("Family", "Mom", "Dad"), 40, id="another chat went on top"),
+    pytest.param(("Mom", "Family", "Dad"), None, id="nothing moved"),
+    pytest.param(("Mom!", "Dad", "Eva"), None, id="it changed where it was"),
+    pytest.param(("Family", "Mom", "Mom"), None, id="two places show it"),
+    pytest.param(("Family", "Dad", "Eva"), None, id="it is gone"),
+])
+def test_a_picture_tells_where_a_row_it_showed_went(now: tuple[str, ...], moved: int | None) -> None:
+    assert slid(_list_picture("Mom", "Family", "Dad"), _list_picture(*now), 50, 20) == moved

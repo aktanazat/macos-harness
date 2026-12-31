@@ -26,7 +26,8 @@ around it reads the same but for the values of text fields this agent typed
 into or set since its last look (`field_key`): a web page in Electron nests
 every field in some, and typing into one changed what was around all the
 others, while a heading, a text or a value someone else changed still
-refuses.
+refuses. A text that only says how long ago something was, as a chat's "2m",
+turns by itself and counts as unchanged.
 """
 
 from __future__ import annotations
@@ -88,6 +89,12 @@ _LEAF_ROLES = frozenset({"AXScrollBar"})
 # A query match's subtree is shown with it when it is at most this many lines.
 _SMALL_SUBTREE = 8
 _WHOLE = "diff=False prints the whole window"
+# A text that is only an age, as a chat list or a feed writes it: it turns by
+# itself every minute.
+_AGE = re.compile(
+    r"(?:just )?now|\d+\s?(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?)(?: ago)?",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -560,6 +567,15 @@ def build_lines(
     return lines, offscreen, next_id, slots
 
 
+def _ageless(node: Node, ages: Container[str]) -> Node:
+    """``node`` without the age it shows, one of ``ages``, nor the one its
+    label ends in, as a web page's group is labelled with all it holds."""
+    if node.get("role") == "AXStaticText":
+        return {"role": "AXStaticText"} if _label(node) in ages else node
+    said, _, last = _label(node).rpartition(" ")
+    return {**node, "title": said, "description": said} if said and last in ages else node
+
+
 def _region(control: _Control, siblings: Mapping[tuple[str, str], int]) -> tuple[int, tuple[int, ...] | None]:
     """The holder whose contents tell ``control`` from its like, and the parts
     of the window's frame on the way to it, or None where every part inside
@@ -609,6 +625,10 @@ class _Contents:
         at, end = holder, self._after(holder)
         if self._cut and end == len(self._nodes):
             return ""
+        ages = {
+            _label(node) for node in self._nodes[holder:end]
+            if node.get("role") == "AXStaticText" and _AGE.fullmatch(_label(node).strip())
+        }
         while at < end:
             node = self._nodes[at]
             role, depth = node.get("role"), int(node["depth"]) - top
@@ -627,7 +647,7 @@ class _Contents:
                 values.append(f"{field_key(str(role), _label(node))}={digest.hexdigest()}")
                 node = {name: value for name, value in node.items() if name != "value"}
             if not bare and role not in _RESTLESS and role != "AXWindow":
-                total.update(f"{depth} {_line_text(node, 0)}\n".encode("utf-8", "replace"))
+                total.update(f"{depth} {_line_text(_ageless(node, ages) if ages else node, 0)}\n".encode("utf-8", "replace"))
             at += 1
         found = ("" if frames is None else _ONLY_PLACE) + total.hexdigest()
         return found if typed else found + _VALUES + ";".join(sorted(values))

@@ -27,7 +27,7 @@ Launch names screens `mac_goto` knows. Changing an app's UI? `mac_tour` it befor
 
 Send known steps as one `mac_steps`, with ids from one `mac_state`. Actions take `--after see` for a picture, and `expect`. Other shells: `macos-harness call press App '{"text":"Save"}'`; in a virtual Mac `macos-harness --vm NAME call goto App '{"screen":"Home","then":["Tasks"],"after":"see"}'`: same tools, arguments as JSON. No secrets in arguments unless he allows it: `credentials`.
 
-Python only for what these lack (`skill signatures`): `macos-harness -c 'print(mac.do.status_item("Open App", app="App"))'` (a menu bar icon), `run flow.py`, or a heredoc; `mac` is preloaded.
+Python for what these lack (`skill signatures`): `macos-harness -c 'print(mac.do.status_item("Open App", app="App"))'` (menu bar icon), `run flow.py`, or a heredoc; `mac` is preloaded.
 
 ## Receipts
 
@@ -51,7 +51,7 @@ Touch ID, a code off his card or device, or an approval only he can give: print 
 - `ax-search`: roles, scopes, matching, waits
 - `invariants`: cleanup, focus, input, windows
 - `routes`: screens an app knows, tours, saved navigation
-- `data-first`: app data; prove saves
+- `data-first`: app data, photos; prove saves
 - `diagnostics`: failures
 - `handoff`: the call
 - `credentials`: logins

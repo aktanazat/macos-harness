@@ -18,6 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from operator import sub
 from pathlib import Path
 from typing import Any
 
@@ -824,6 +825,48 @@ def changed_area(before: GrayPrint, after: GrayPrint) -> float:
         return math.inf
     moved = sum(abs(old - new) for old, new in zip(before.pixels, after.pixels, strict=True))
     return moved / 255 * before.point_area
+
+
+# What a click aims at in a picture: a label's width and a line's height around
+# the point, in picture pixels.
+_AIM_WIDTH = 120
+_AIM_HEIGHT = 20
+# How far two drawings of one text may differ, against all that stands out from
+# the ground there: 0 for the same pixels, about half where it moved by part of a
+# pixel, and 0.7 to 1.3 for another chat's row in a list, its words half the same.
+_SAME = 0.5
+
+
+def slid(before: object, after: object, x: float, y: float) -> int | None:
+    """How many rows what the picture ``before`` shows around ``x``, ``y`` moved
+    down in ``after``, a later one of its size, as a list that sorts itself
+    anew moves its rows. None where it did not move, or no one place shows it
+    now: a flat area, a button of many alike, or something that changed."""
+    width, height = (int(Quartz.CGImageGetWidth(before)), int(Quartz.CGImageGetHeight(before)))
+    if (width, height) != (int(Quartz.CGImageGetWidth(after)), int(Quartz.CGImageGetHeight(after))):
+        return None
+    wide, tall = min(_AIM_WIDTH, width), min(_AIM_HEIGHT, height)
+    left = min(max(int(x) - wide // 2, 0), width - wide)
+    top = min(max(int(y) - tall // 2, 0), height - tall)
+    crop = (left, 0, wide, height)
+    was, now = (
+        gray_print(image, width=wide, height=height, points=(wide, height), crop=crop).pixels
+        for image in (before, after)
+    )
+    aimed = was[top * wide:(top + tall) * wide]
+    ground = max(set(aimed), key=aimed.count)
+    drawn = sum(abs(shade - ground) for shade in aimed)
+
+    def differs(row: int) -> float:
+        shown = now[row * wide:(row + tall) * wide]
+        return sum(map(abs, map(sub, aimed, shown))) / drawn
+
+    if drawn < len(aimed) or differs(top) <= _SAME:
+        return None
+    alike = [row for row in range(height - tall + 1) if differs(row) <= _SAME]
+    if not alike or alike[-1] - alike[0] >= tall:
+        return None
+    return min(alike, key=differs) - top
 
 
 def changing_cells(

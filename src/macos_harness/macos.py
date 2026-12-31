@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import cached_property
@@ -512,6 +512,10 @@ _SENSITIVE_ATTRIBUTES = frozenset({"AXValue", "AXSelectedText", "AXSelectedTextR
 _SETTABLE_CANDIDATES = ("AXValue", "AXFocused", "AXSelected")
 _FOCUS_ATTRIBUTES = frozenset({"AXFocused", "AXMain", "AXFrontmost"})
 _MENU_ROLES = frozenset({"AXMenuBarItem", "AXMenuButton", "AXPopUpButton"})
+# Roles whose value is what they read as, and the fields whose value a person
+# reads there too.
+_VALUE_LABELLED = frozenset({"AXStaticText"})
+_READABLE_FIELDS = frozenset({"AXTextField", "AXTextArea", "AXComboBox"})
 _ACTION_ALIASES = {
     "press": "AXPress",
     "show menu": "AXShowMenu",
@@ -1663,6 +1667,9 @@ class MacOS:
     # Set by a host that keeps pictures across calls (`BeforeInputStore`);
     # without one, a wait holds only what this instance pictured.
     before_input_store: BeforeInputStore | None = None
+
+    # Whether `state` prints a window whole unless asked for changes only.
+    whole_looks: bool = False
 
     def __init__(self, *, backend: str | None = None, agent_id: str | None = None) -> None:
         _require_macos()
@@ -3082,7 +3089,7 @@ class MacOS:
         *,
         query: str | None = None,
         window_id: int | None = None,
-        diff: bool = True,
+        diff: bool | None = None,
         max_nodes: int | None = None,
     ) -> AppState:
         """One window of ``app`` as compact text, a line per control:
@@ -3103,9 +3110,10 @@ class MacOS:
         role or label changed since that look, an unlabeled one whose line
         changed at all, or one no read of this window showed, until this
         state is read; a labeled control whose value, selection or enabled
-        flag alone changed is handed out. With a named agent, ``diff=True`` then
-        returns only what changed since the last look (``~`` changed, ``+``
-        added, removed ids), or the whole window when that is shorter.
+        flag alone changed is handed out. With a named agent, ``diff=True``, its
+        default there unless ``whole_looks`` is set, then returns only what
+        changed since the last look (``~`` changed, ``+`` added, removed ids),
+        or the whole window when that is shorter.
         ``query`` shows only the lines that mention it, their ancestors, and
         small subtrees, from the whole window, scrolled out or not; it
         leaves the last look as it was, and only the ids it shows count as
@@ -3183,7 +3191,8 @@ class MacOS:
             if hidden:
                 notes.append(f"{hidden} more controls lie outside the window; scroll, or pass query= to find them.")
             # Without a name, another agent's look could be the baseline.
-            if diff and agent_id and complete and previous is not None:
+            wants_changes = not self.whole_looks if diff is None else diff
+            if wants_changes and agent_id and complete and previous is not None:
                 changes = state_diff(
                     [(element_id, text) for element_id, text, out in previous if not out],
                     visible, {element_id for element_id, _, _ in look},
@@ -3825,10 +3834,13 @@ class MacOS:
         reset_elements: bool = True,
         messaging_timeout: float | None = None,
         enhance: bool = True,
+        field_text: bool = False,
     ) -> SearchMatches:
         """Search a Chromium/WebKit AX subtree, including virtualized nodes.
 
-        ``text`` is the app's own substring search. ``title``,
+        ``text`` is the app's own substring search; with ``field_text`` it
+        also finds a native text field by what it holds, as `state` prints
+        it. ``title``,
         ``identifier`` and ``description`` are exact: a match must carry
         that attribute with exactly that value. With any of them set the
         app's search is asked for every candidate, or up to ``max_nodes``
@@ -3970,6 +3982,7 @@ class MacOS:
                 attributes=attributes,
                 include_actions=include_actions,
                 max_nodes=max_nodes,
+                labelled_by_value=_VALUE_LABELLED | _READABLE_FIELDS if field_text else _VALUE_LABELLED,
             ), search_key), pid, self)
         if error != _AX_SUCCESS:
             raise _ax_error("AXUIElementsForSearchPredicate", error, element_index=element_index)
@@ -4091,13 +4104,15 @@ class MacOS:
         attributes: Iterable[str],
         include_actions: bool,
         max_nodes: int | None,
+        labelled_by_value: Container[str] = _VALUE_LABELLED,
     ) -> SearchMatches:
         """Search a small ordinary AX tree when optimized search is unavailable.
 
         The walk reads only what judging a node takes -- its role, whether
         it is hidden, and the requested attributes a match can rest on.
-        A static text's value is its label, so a text search reads it when
-        needed even if the returned attributes omit values. Each match is
+        A control of a role in ``labelled_by_value``, as a static text, reads
+        as its value, so a text search reads that when needed even if the
+        returned attributes omit values; a secure field's never. Each match is
         described afresh, so the remaining attributes cost nothing per node.
         A search for what is on screen (`_on_screen_only`) leaves out
         what closed menus hold. The walk numbers nodes into a table of its
@@ -4169,9 +4184,12 @@ class MacOS:
                 for value in values
                 if value not in (None, "")
             )
-            if not text_matches and read_static_labels and node.get("role") == "AXStaticText":
-                reading = self._copy_attributes(walked[int(node["element_index"])], ("AXValue",))
-                read_complete = read_complete and reading.conclusive
+            if not text_matches and read_static_labels and node.get("role") in labelled_by_value:
+                reading, unread = self._read_guarded(
+                    walked[int(node["element_index"])],
+                    () if node.get("role") in _VALUE_LABELLED else ("AXRole", "AXSubrole"), ("AXValue",),
+                )
+                read_complete = read_complete and reading.conclusive and not unread
                 value = reading.get("AXValue")
                 text_matches = needle is not None and value not in (None, "") and needle in str(value).casefold()
             if not text_matches:
@@ -4622,11 +4640,17 @@ class MacOS:
         none is, wins next: a sheet can keep disabled twins of its "Done"
         button, and a press on one does nothing. The label decides first,
         so a disabled "Allow" is never traded for an enabled "Don't
-        Allow". Anything else stays ambiguous.
+        Allow". A title of the menu bar never competes with a control for an
+        action: "File" in the menu a page opened is not the app's File menu,
+        which `menu` opens. Anything else stays ambiguous.
         """
         if (limit is not None and len(matches) >= limit) or (strict and not matches.complete):
             return None
         candidates = list(matches)
+        if actionable:
+            candidates = [match for match in candidates if match.get("role") != "AXMenuBarItem"] or candidates
+            if len(candidates) == 1:
+                return candidates[0]
         if text:
             labelled = [
                 match
@@ -4663,11 +4687,16 @@ class MacOS:
         timeout: float = 5.0,
         interval: float = 0.1,
         actionable: bool = False,
+        several: bool = False,
         explain: bool = True,
         window_id: int | None = None,
         within: ElementRef | None = None,
     ) -> dict[str, Any]:
         """Wait for exactly one AX match and fail closed on ambiguity.
+
+        ``several`` only asks whether anything matches: the first of
+        several is returned, and ``text`` also finds a field by what it
+        holds, as `state` prints it.
 
         ``window_id`` searches only that window of the app, and ``within``
         only under that element, as a sheet: identical buttons in two
@@ -4765,6 +4794,7 @@ class MacOS:
                             include_actions=include_actions,
                             max_nodes=max_nodes,
                             enhance=enhance,
+                            field_text=several,
                         )
                         if scope is not None:
                             matches = self._scoped(matches, scope[1], window_id)
@@ -4772,6 +4802,8 @@ class MacOS:
                     if not _did_not_answer(exc):
                         raise
                     matches = _unanswered_search()
+                if several and matches:
+                    return matches[0]
                 if len(matches) == 1 and (matches.complete or not exact.active):
                     return matches[0]
                 if len(matches) > 1:
@@ -4968,6 +5000,7 @@ class MacOS:
         within: ElementRef | None = None,
     ) -> None:
         """Wait for an AX match to be absent in two consecutive polls.
+        ``text`` counts a field that holds it as a match, as `state` prints it.
 
         ``window_id`` and ``within`` look only in that window or under that
         element, as `ax_wait` does; once it is gone, so is the match.
@@ -5045,6 +5078,7 @@ class MacOS:
                             attributes=attributes,
                             max_nodes=max_nodes,
                             enhance=enhance,
+                            field_text=True,
                         )
                         if scope is not None:
                             matches = self._scoped(matches, scope[1], window_id)
@@ -5358,6 +5392,7 @@ class MacOS:
             normalized == "AXPress"
             and self._is_ax_element(element)
             and self._copy_attribute(element, "AXRole") in _MENU_ROLES
+            and not self._page_draws_menu(element)
         ):
             self._await_person_pause("opening a menu")
         elif normalized != "AXScrollToVisible":
@@ -7451,6 +7486,34 @@ class MacOS:
             )
         }
 
+    def _pieces(self, pid: int, window_id: int | None) -> int | None:
+        """How many buttons and images a window of ``pid`` holds, or None when
+        it did not read: a file pasted into a chat or a note shows up as one."""
+        held = self._elements
+        try:
+            snapshot = self._snapshot_tree(
+                self._state_window(pid, window_id), max_depth=None, max_nodes=None, include_menu_bar=False,
+                attributes=("AXRole",), include_actions=False, include_settable=False, skip_unseen=True,
+            )
+        except MacOSError:
+            return None
+        finally:
+            self._elements = held
+        return sum(node.get("role") in ("AXButton", "AXImage") for node in snapshot.nodes)
+
+    def _page_draws_menu(self, element: object) -> bool:
+        """Whether ``element`` opens a menu a web page draws inside its own
+        window, which takes no keyboard focus: a pop up button in a page that
+        holds no value. One that does is a ``<select>``, whose menu is macOS's."""
+        if self._copy_attribute(element, "AXValue") not in (None, ""):
+            return False
+        node = element
+        while node is not None:
+            if self._copy_attribute(node, "AXRole") == "AXWebArea":
+                return True
+            node = self._copy_attribute(node, "AXParent")
+        return False
+
     def _within(self, element: object, ancestor: object) -> bool:
         """Whether ``element`` is ``ancestor`` or lies inside it."""
         node = element
@@ -7564,7 +7627,7 @@ class MacOS:
         becomes the one a call without ``app`` targets."""
         if screenshot is None:
             return
-        record = _capture_record(screenshot)
+        record = {**_capture_record(screenshot), "path": str(Path(screenshot).expanduser())}
         self._last_screenshot = record
         if record["app"] is not None:
             self._last_app = record["app"]
@@ -7911,7 +7974,8 @@ class MacOS:
         self, app: str, *, timeout: float = _LAUNCH_SECONDS, window: bool = True,
         arguments: Sequence[str] = (),
     ) -> dict[str, JSONValue]:
-        """Start ``app`` without bringing it forward; return once it shows a window.
+        """Start ``app`` without bringing it forward; return once it shows a
+        window, and an Electron app the page in it.
 
         ``app`` is a name, bundle ID, or ``.app`` path. A copy already
         running from that bundle is used, not started again.
@@ -7944,6 +8008,8 @@ class MacOS:
         try:
             if window and launched:
                 windows = self._wait_for_windows(info, timeout=timeout, deadline=deadline)
+                if _runs_electron(int(info["pid"])):
+                    self._await_page(int(info["pid"]), deadline)
             elif window:
                 windows = self._ready_windows(running, info, timeout=timeout, deadline=deadline)
         except MacOSError as exc:
@@ -7963,6 +8029,26 @@ class MacOS:
             "frontmost": self._mark_owned(self._frontmost_app()),
             "elapsed_ms": round((self._now() - started) * 1000),
         }
+
+    def _await_page(self, pid: int, deadline: float) -> None:
+        """Rest until the page of a starting Electron app holds something, or
+        ``deadline``: its window comes seconds before, empty but for the title
+        bar, and a chat read then had no chats."""
+        while self._now() < deadline:
+            held = self._elements
+            try:
+                nodes = self._snapshot_tree(
+                    self._state_window(pid, None), max_depth=None, max_nodes=None, include_menu_bar=False,
+                    attributes=("AXRole",), include_actions=False, include_settable=False, skip_unseen=True,
+                ).nodes
+            except MacOSError:
+                nodes = []  # it is still starting
+            finally:
+                self._elements = held
+            page = next((at for at, node in enumerate(nodes) if node.get("role") == "AXWebArea"), None)
+            if page is not None and page + 1 < len(nodes) and int(nodes[page + 1]["depth"]) > int(nodes[page]["depth"]):
+                return
+            self._pause(0.1)
 
     def quit(
         self, app: str | int, *, timeout: float = 10.0, force: bool = False
@@ -8373,6 +8459,34 @@ class MacOS:
             )
         return own or window_id
 
+    def _require_in_place(self, x: float, y: float, coordinate_space: str) -> None:
+        """Refuse a click at ``x``, ``y`` of the last picture where what it shows
+        there has moved up or down in the window since: a chat list that put
+        another chat on top opened the wrong one."""
+        shot = self._last_screenshot
+        if coordinate_space != "screenshot" or shot is None or shot["window_id"] is None or not Path(str(shot.get("path"))).is_file():
+            return
+        from .capture import slid
+        from .tour import load
+
+        try:
+            earlier = load(Path(str(shot["path"])))
+            now = self._window_image(
+                int(shot["window_id"]), max_width=int(shot["width"]), max_height=int(shot["height"])
+            )
+        except MacOSError:
+            return
+        # A cut or zoomed picture is of another part or size than the window's.
+        if now.bounds != shot["bounds"]:
+            return
+        if moved := slid(earlier, now.image, x, y):
+            raise MacOSError(
+                f"What that picture shows at ({x:g}, {y:g}) has moved to ({x:g}, {y + moved:g}) since, so "
+                "nothing was clicked; look again, or press it by its label",
+                code=ErrorCode.WINDOW_CHANGED,
+                details={"reason": "moved_since_picture", "x": x, "y": y + moved},
+            )
+
     def _aimed_window(
         self, pid: int, point: tuple[float, float] | None, element: ElementRef | None, window_id: int | None
     ) -> tuple[tuple[float, float], _TargetWindow]:
@@ -8420,6 +8534,8 @@ class MacOS:
         control that ignores ``AXPress``, as a SwiftUI row can. An element
         still moving after half a second, or one where accessibility finds
         another element over its center, is refused and nothing is clicked.
+        So is a point of a picture whose place now shows something else while
+        what was there stands further up or down (`_require_in_place`).
         A line `text` read aims at the center of its box once that box,
         captured again, still reads the line in the same window, unmoved;
         otherwise nothing is clicked. ``modifiers`` (``"cmd"``,
@@ -8442,6 +8558,8 @@ class MacOS:
         )
         with app_input(pid, _INPUT_WAIT):
             self._yield_to_person(pid, "a click in the app in front")
+            if element is None:
+                self._require_in_place(x, y, coordinate_space)
             point, window = self._aimed_window(pid, aimed, element, window_id)
             in_front = self._post_click(
                 pid, point, window, button=button, clicks=clicks, modifiers=flags

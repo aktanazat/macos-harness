@@ -231,6 +231,9 @@ class FakeHost:
             return float(x), float(y)
         return float(x) + 100.0, float(y) + 200.0
 
+    def _require_in_place(self, x: float, y: float, coordinate_space: str) -> None:
+        return None
+
     def _pictured_window(self, window_id: int | None, coordinate_space: str) -> int | None:
         return window_id
 
@@ -3871,6 +3874,55 @@ def test_a_paste_the_app_showed_puts_the_clipboard_back_though_it_stopped_answer
 
     assert error.receipt.error["details"]["reason"] == "paste_not_seen"
     assert error.receipt.error["details"]["pasteboard"]["restored"] is True
+    assert clipboard.stringForType_("public.utf8-plain-text") == "the user's clipboard"
+
+
+class _ChatHost(_PasteHost):
+    """A chat whose message box stays empty when files are pasted, and whose
+    window shows ``attached`` more buttons and images for them."""
+
+    def __init__(self, board: object, attached: int) -> None:
+        super().__init__(board)
+        self.pieces, self.attached = 12, attached
+
+    def _pieces(self, pid: int, window_id: int | None) -> int:
+        return self.pieces
+
+    def key(
+        self, key: str, *, app: str | int | None = None, window_id: int | None = None, repeat: int = 1
+    ) -> None:
+        super().key(key, app=app, window_id=window_id)
+        self.pieces += self.attached
+
+
+def test_pasted_files_are_done_once_the_window_shows_them_beside_an_unchanged_box(clipboard, tmp_path) -> None:
+    """Pasting photos into a chat waited out its whole 90 seconds and then failed, with every photo attached."""
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"jpeg")
+    host = _ChatHost(clipboard, attached=3)
+    host.keyboard_focus.extend([7, 7, 7])
+    clock = _SleepClock()
+    operations = Operations(host, _monotonic=clock.monotonic, _sleep=clock.sleep)
+
+    receipt = operations.paste(files=[photo], app="Demo", timeout=90.0)
+
+    assert receipt.observed["input"]["pasteboard"]["restored"] is True
+    assert sum(clock.sleeps) < 2
+    assert clipboard.stringForType_("public.utf8-plain-text") == "the user's clipboard"
+
+
+def test_pasted_files_no_window_shows_fail_and_name_the_picker(clipboard, tmp_path) -> None:
+    letter = tmp_path / "letter.pdf"
+    letter.write_bytes(b"pdf")
+    host = _ChatHost(clipboard, attached=0)
+    host.keyboard_focus.extend([7, 7, 7])
+    clock = _SleepClock()
+    operations = Operations(host, _monotonic=clock.monotonic, _sleep=clock.sleep)
+
+    error = _failed(lambda: operations.paste(files=[letter], app="Demo", timeout=2.0))
+
+    assert error.receipt.error["details"]["reason"] == "paste_not_seen"
+    assert "choose_files" in error.receipt.error["message"]
     assert clipboard.stringForType_("public.utf8-plain-text") == "the user's clipboard"
 
 

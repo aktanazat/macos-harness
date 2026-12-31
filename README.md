@@ -230,7 +230,7 @@ A failed check raises `OperationError` with the original verification error.
 Its receipt says which kind of failure it was under `observed`: `state` is
 `Observation.UNMET` when a completed search or comparison showed the condition
 false, and `Observation.UNOBSERVABLE` when the check established nothing — a
-truncated tree walk, an ambiguous match, a refused reading, an exhausted
+truncated tree walk, several matches for an `Equals`, a refused reading, an exhausted
 deadline, or a disappearance no second poll confirmed. `reason` names the
 specific case. Only `UNMET` is evidence about the app; treat `UNOBSERVABLE`
 as "look again", never as "the condition is false".
@@ -439,6 +439,13 @@ settings, which macOS hides in its container; `query_sqlite` opens a store
 `wait_value` poll the file or a reader after a save and raise `timeout` when
 the data never changed, whatever the window says. The CLI has `files`,
 `file-info`, and `shortcuts`.
+
+`macos-harness photos --since 2026-12-29 --until 2026-12-30` lists what the
+Photos library holds from those days, with the people Photos knows in each,
+in a tenth of a second and without opening Photos. `--person NAME` and names
+such as `IMG_4284` narrow it, `--sheet who.png` pictures them eight to a PNG,
+and `--export DIR --jpeg` copies them into a folder, downloading what iCloud
+alone holds. The first line says when this Mac last synced.
 
 ### Diagnostics
 
@@ -831,8 +838,8 @@ macos-harness vm delete t1
 `--vm` runs the same verbs inside the guest, and pictures they save come
 back to this Mac. `vm put t1 MyApp.app` copies an app or file in. Snapshots
 keep the guest's memory, so a reset returns to open apps in seconds, and
-`vm start t1 --source CHECKOUT` runs a harness checkout live inside the
-guest. Preparing the base and the limits are in `macos-harness skill vm`.
+the guest runs this Mac's harness; `vm start t1 --source CHECKOUT` runs a
+checkout there instead. Preparing the base and the limits are in `macos-harness skill vm`.
 
 ## Native backend
 

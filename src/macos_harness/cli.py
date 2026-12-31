@@ -10,10 +10,40 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 from ._version import __version__
 from .errors import ErrorCode, MacOSError
+
+if TYPE_CHECKING:
+    from .macos import MacOS
+
+
+def _omp_agent() -> str | None:
+    """The name omp's Mac tools give the agent whose shell this is, so its
+    programs share the control ids those tools printed; None outside omp."""
+    import os
+
+    session, kept = os.environ.get("PI_SESSION_ID"), os.environ.get("PI_SESSION_FILE")
+    if not session or not kept:
+        return None
+    # A helper's session is kept in a file of its name, the main one's in a dated one.
+    name = Path(kept).stem
+    return f"{'Main' if name.endswith(session) else name[:27]}:{session}"
+
+
+@contextmanager
+def _mac(agent_id: str | None) -> Iterator[MacOS]:
+    """A `MacOS` for one command. Unnamed inside omp it goes by the agent's
+    own name there; its programs read what `state` returns, so that stays whole."""
+    import os
+
+    from .macos import MacOS
+
+    named = agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID")
+    with MacOS(agent_id=named or _omp_agent()) as mac:
+        mac.whole_looks = not named
+        yield mac
 
 
 @contextmanager
@@ -23,10 +53,10 @@ def _namespace(
     import subprocess
 
     from .browser import BrowserHarness
-    from .macos import MacOS, ServicePictures
+    from .macos import ServicePictures
     from .receipts import equals, gone, present
 
-    with MacOS(agent_id=agent_id) as mac:
+    with _mac(agent_id) as mac:
         mac.before_input_store = ServicePictures()
         yield {
             "__name__": "__macos_harness__",
@@ -296,7 +326,7 @@ def _run_vm(args: argparse.Namespace) -> int:
 
 def _tool_call(args: argparse.Namespace) -> tuple[str, dict[str, object]]:
     """The agent that makes a `call`, and its tool's arguments. A shell
-    without ``--agent-id`` is one agent for as long as it lives."""
+    outside omp without ``--agent-id`` is one agent for as long as it lives."""
     import os
 
     text = sys.stdin.read() if args.args == "-" else args.args
@@ -306,7 +336,8 @@ def _tool_call(args: argparse.Namespace) -> tuple[str, dict[str, object]]:
         raise MacOSError(f"args must be JSON: {exc}", code=ErrorCode.BAD_REQUEST) from None
     if not isinstance(arguments, dict):
         raise MacOSError("args must be a JSON object", code=ErrorCode.BAD_REQUEST)
-    return args.agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID") or f"shell:{os.getppid()}", arguments
+    agent = args.agent_id or os.environ.get("MACOS_HARNESS_AGENT_ID") or _omp_agent() or f"shell:{os.getppid()}"
+    return agent, arguments
 
 
 def _call_tool(args: argparse.Namespace) -> int:
@@ -608,9 +639,13 @@ def _print_json_line(payload: Mapping[str, object], *, file: TextIO) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    if raw_argv == ["-"]:
+    options = raw_argv[:-1]
+    if raw_argv[-1:] == ["-"] and all(
+        option in ("--agent-id", "--vm", "--timeout", "--json-errors") or before in ("--agent-id", "--vm", "--timeout")
+        for before, option in zip(["", *options], options, strict=False)
+    ):
         # As python reads it: the program is on stdin, which is the default here.
-        raw_argv = []
+        raw_argv = options
     if argv is None:
         from .spare import run_in_spare
 
@@ -690,9 +725,7 @@ def main(argv: list[str] | None = None) -> int:
             result = 0
             return result
         if args.command == "apps":
-            from .macos import MacOS
-
-            with MacOS(agent_id=args.agent_id) as mac:
+            with _mac(args.agent_id) as mac:
                 apps = mac.list_apps()
             if args.name is not None:
                 needle = args.name.casefold()
@@ -728,9 +761,7 @@ def main(argv: list[str] | None = None) -> int:
             result = 0
             return result
         if args.command == "see":
-            from .macos import MacOS
-
-            with MacOS(agent_id=args.agent_id) as mac:
+            with _mac(args.agent_id) as mac:
                 result = mac.see(
                     args.app,
                     window_index=args.window_index,
@@ -746,16 +777,12 @@ def main(argv: list[str] | None = None) -> int:
             result = 0
             return result
         if args.command == "state":
-            from .macos import MacOS
-
-            with MacOS(agent_id=args.agent_id) as mac:
+            with _mac(args.agent_id) as mac:
                 print(mac.state(args.app, query=args.query, window_id=args.window_id))
             result = 0
             return result
         if args.command == "tree":
-            from .macos import MacOS
-
-            with MacOS(agent_id=args.agent_id) as mac:
+            with _mac(args.agent_id) as mac:
                 state = mac.get_app_state(
                     args.app,
                     screenshot=args.screenshot,
@@ -780,17 +807,13 @@ def main(argv: list[str] | None = None) -> int:
             result = 0
             return result
         if args.command == "sdef":
-            from .macos import MacOS
-
-            with MacOS(agent_id=args.agent_id) as mac:
+            with _mac(args.agent_id) as mac:
                 found = mac.sdef(args.app)
             print(json.dumps(found, indent=2, ensure_ascii=False))
             result = 0
             return result
         if args.command == "menus":
-            from .macos import MacOS
-
-            with MacOS(agent_id=args.agent_id) as mac:
+            with _mac(args.agent_id) as mac:
                 if args.text is None:
                     print(json.dumps(
                         mac.menu_index(args.app, refresh=args.refresh), indent=2, ensure_ascii=False

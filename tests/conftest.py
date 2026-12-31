@@ -41,7 +41,8 @@ def own_harness_home(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
 @pytest.fixture(autouse=True)
 def own_agent_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MACOS_HARNESS_AGENT_ID", raising=False)
+    for name in ("MACOS_HARNESS_AGENT_ID", "PI_SESSION_ID", "PI_SESSION_FILE"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)

@@ -726,6 +726,25 @@ def test_ax_query_falls_back_to_a_bounded_tree(monkeypatch) -> None:
     assert results.visited == 4
 
 
+@pytest.mark.parametrize(("subrole", "found"), [(None, True), ("AXSecureTextField", False)], ids=["plain", "password"])
+def test_a_wait_finds_a_field_by_the_text_it_shows_unless_it_is_a_password(monkeypatch, subrole, found) -> None:
+    """`mac_state` printed a file's name in a list, a field, and waiting for that name timed out."""
+    mac = MacOS()
+    root, name = object(), object()
+    data = {root: {"AXRole": "AXWindow"}, name: {"AXRole": "AXTextField", "AXSubrole": subrole, "AXValue": "IMG_4304.jpg"}}
+    asked = _bounded_tree(monkeypatch, mac, root, {root: [name]}, data)
+    monkeypatch.setattr(mac, "_resolve_app", lambda app: (None, {"name": "Demo", "pid": 42}))
+
+    def seen() -> bool:
+        try:
+            return mac.do.expect(present("IMG_4304", app="Demo", timeout=0)).verified
+        except OperationError:
+            return False
+
+    assert seen() is found
+    assert ("AXValue" in asked[name]) is found
+
+
 def test_a_search_for_values_describes_a_password_field_without_requesting_its_value(monkeypatch) -> None:
     """AppKit answers a password field's AXValue with one bullet per
     character, so even asking for it tells its length. A search over
@@ -2084,6 +2103,26 @@ def test_expect_present_that_never_appears_stays_unmet() -> None:
     assert failed.value.receipt.observed["state"] == "unmet"
 
 
+def test_a_present_condition_holds_once_several_controls_match() -> None:
+    """Waiting for a chat's "Remove attachment" failed because fifteen photos
+    were attached, and listed all fifteen."""
+    mac = _Demo(lambda **kwargs: _found(_dialog_button(1, "title", "Remove"), _dialog_button(2, "title", "Remove")))
+
+    assert mac.do.expect(present("Remove", app="Demo", timeout=0)).verified is True
+
+
+def test_a_press_takes_the_control_and_not_the_menu_bars_title_of_the_same_words() -> None:
+    """"File" in the menu a chat had opened tied with the app's own File menu."""
+    mac = _Demo(lambda **kwargs: _found(
+        {"element_index": 1, "role": "AXMenuItem", "title": "File", "enabled": True, "actions": ["AXPress"]},
+        {"element_index": 2, "role": "AXMenuBarItem", "title": "File", "enabled": True, "actions": ["AXPress"]},
+    ))
+
+    mac.ax.press("File", app="Demo", timeout=0)
+
+    assert mac.pressed == [(1, "AXPress")]
+
+
 class _TwoSaveWindows(_ScriptedAX):
     """TextEdit, pid 9, with two document windows, 101 and 102, each
     holding a Save button, and a sheet in window 102 holding an OK button
@@ -3056,6 +3095,26 @@ def test_a_press_that_would_take_the_persons_keys_waits_for_them_to_pause(
 
     assert refused.value.details["reason"] == "person_active"
     assert (behind.performed, control.performed, mac.ms) == (["AXPress"], [], 2500)
+
+
+@pytest.mark.parametrize(("value", "waits"), [(None, False), ("English", True)], ids=["page-menu", "select"])
+def test_a_menu_a_page_draws_in_its_own_window_opens_while_the_person_types(value: str | None, waits: bool) -> None:
+    """Signal's attach button was refused while its owner typed elsewhere, though
+    its menu takes no keys; a ``<select>`` opens macOS's own menu, which does."""
+    page = _Control(7, "AXWebArea")
+
+    class _Page(_Presses):
+        @staticmethod
+        def _copy_attribute(element: _Control, attribute: str, *, checked: bool = False) -> object:
+            if element is page:
+                return "AXWebArea" if attribute == "AXRole" else None
+            return {"AXRole": element.role, "AXParent": page, "AXValue": value}.get(attribute)
+
+    mac = _Page()
+    with pytest.raises(MacOSError) as refused:  # past the person, this fake control offers no AXPress
+        mac.perform_action(mac._remember_element(_Control(7, "AXPopUpButton")), "AXPress")
+
+    assert (refused.value.details.get("reason") == "person_active", mac.ms) == (waits, 2500 if waits else 0)
 
 
 def test_input_without_target_is_refused(monkeypatch) -> None:
@@ -4840,6 +4899,47 @@ def test_click_accepts_a_screenshot_from_the_same_app(monkeypatch) -> None:
 
     mac.click(10, 20, app="SameApp")
 
+    assert posted == [42, 42]
+
+
+@pytest.mark.parametrize("through", ["mac.click", "mac.do.click"])
+def test_click_refuses_a_point_of_a_picture_whose_row_has_moved_since(monkeypatch, tmp_path, through: str) -> None:
+    """A chat list put another chat on top between the picture and the click, so the click opened the wrong chat."""
+    def picture(top: int) -> object:
+        context = Quartz.CGBitmapContextCreate(
+            None, 400, 300, 8, 1600, Quartz.CGColorSpaceCreateDeviceRGB(), Quartz.kCGImageAlphaPremultipliedLast,
+        )
+        for at, shade in enumerate((0.9, 0.2, 0.7, 0.4)):
+            Quartz.CGContextSetRGBFillColor(context, shade, shade, shade, 1)
+            Quartz.CGContextFillRect(context, Quartz.CGRectMake(20 + at * 30, 300 - top - 16, 20, 12))
+        return Quartz.CGBitmapContextCreateImage(context)
+
+    bounds = {"x": 100.0, "y": 200.0, "width": 400.0, "height": 300.0}
+    shown = tmp_path / "seen.png"
+    capture_module.write_png(picture(top=20), shown)
+    posted = []
+    mac = _Described()
+    monkeypatch.setattr(mac, "_ensure_accessibility", lambda: None)
+    monkeypatch.setattr(mac, "_ensure_post_events", lambda: None)
+    monkeypatch.setattr(mac, "_pid", lambda app: 42)
+    monkeypatch.setattr(mac, "_post", lambda event, pid: posted.append(pid))
+    monkeypatch.setattr(mac, "_require_window_unchanged", lambda shot: None)
+    monkeypatch.setattr(mac, "_resolve_app", lambda app: (None, {"name": "Chat", "bundle_id": None, "pid": 42, "path": None}))
+    monkeypatch.setattr(mac, "_window_image", lambda number, **size: WindowCapture(picture(top=60), 400, 300, bounds, True, 0.0))
+    mac.hide_pointer()
+    mac._last_screenshot = {
+        "path": str(shown), "pid": 42, "window_id": 7, "bounds": bounds, "width": 400, "height": 300,
+        "scale_x": 1.0, "scale_y": 1.0,
+    }
+    mac.described = _on_screen_windows(monkeypatch, (42, 7, 100, 200, 400, 300))
+
+    click = mac.click if through == "mac.click" else mac.do.click
+
+    with pytest.raises(MacOSError, match=r"has moved to \(60, 70\)"):
+        click(60, 30, app="Chat")
+    assert posted == []
+
+    click(60, 70, app="Chat")
     assert posted == [42, 42]
 
 

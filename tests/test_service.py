@@ -625,7 +625,7 @@ def test_who_says_which_session_uses_which_app_and_what_came_forward(tmp_path: P
             raise MacOSError("gone")
         return {"app": {"name": names[app]}}
 
-    text = worker.who(worker.Session(), SimpleNamespace(status=status), None, {})["text"]
+    text = worker.who(worker.Session(), SimpleNamespace(status=status), None, {}, guard_running=lambda _dir: True)["text"]
 
     assert "- Main, session d2a-aaaa: safari" in text and "- Main, session d2a-bbbb: safari" in text
     assert "- Safari, pid 41, owners 900" in text and "pid 42" not in text
@@ -638,7 +638,8 @@ def test_who_with_nothing_written_yet_says_so(tmp_path: Path, monkeypatch: pytes
 
     monkeypatch.setattr(macos_module, "_AGENT_DISPLAY", tmp_path / "missing")
     monkeypatch.setattr(client, "agents", list)
-    text = worker.who(worker.Session(), SimpleNamespace(status=lambda app: {}), None, {})["text"]
+    mac = SimpleNamespace(status=lambda app: {})
+    text = worker.who(worker.Session(), mac, None, {}, guard_running=lambda _dir: True)["text"]
     assert text.count("- none") == 3
 
 
@@ -893,27 +894,20 @@ def test_mcp_serializes_per_app_lane_and_aborts_queued_mutations_after_burst_fai
     assert fifth["id"] == 5 and fifth["result"]["isError"] is False
 
 
-def test_who_marks_focus_entries_historical_when_front_guard_is_down_or_stale(tmp_path: Path) -> None:
-    now = time.time()
+def test_who_leaves_out_what_an_earlier_front_guard_wrote_once_it_is_off(tmp_path: Path) -> None:
+    """Days after the guard was turned off, every answer still listed ten apps it had seen come forward."""
     (tmp_path / "focus.jsonl").write_text(
-        json.dumps({"time": now - 5, "kind": "gave_back", "app": "Safari", "pid": 41}) + "\n"
-        + json.dumps({"time": now - 7200, "kind": "kept_behind", "app": "Mail", "pid": 39}) + "\n"
+        json.dumps({"time": time.time() - 5, "kind": "gave_back", "app": "Safari", "pid": 41}) + "\n"
     )
     mac = SimpleNamespace(status=lambda app: {})
 
-    down_text = worker.who(
-        worker.Session(), mac, None, {}, display_dir=tmp_path, guard_running=lambda _dir: False, active_agents=list,
-    )["text"]
-    assert down_text.count("(historical; front-guard not running)") == 2
+    def said(on: bool) -> str:
+        return worker.who(
+            worker.Session(), mac, None, {}, display_dir=tmp_path, guard_running=lambda _dir: on, active_agents=list,
+        )["text"]
 
-    live_text = worker.who(
-        worker.Session(), mac, None, {}, display_dir=tmp_path, guard_running=lambda _dir: True, active_agents=list,
-    )["text"]
-    lines = live_text.splitlines()
-    safari_line = next(line for line in lines if "Safari" in line)
-    mail_line = next(line for line in lines if "Mail" in line)
-    assert "(historical; front-guard not running)" not in safari_line
-    assert "(historical; front-guard not running)" in mail_line
+    assert "Safari gave back" in said(on=True)
+    assert "Safari" not in said(on=False) and "the front guard is not running" in said(on=False)
 
 
 def test_clean_temp_screenshots_removes_expired_screenshot_dirs_and_preserves_state(tmp_path: Path) -> None:

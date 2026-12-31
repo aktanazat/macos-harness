@@ -17,7 +17,18 @@ follows [Semantic Versioning](https://semver.org/).
 - A sheet's `window_id`, as `mac_windows` lists it, works in every call.
 - Pressing a row selects it in an app behind others, where the click it was
   given was dropped.
-- `macos-harness -` runs the program on stdin.
+- `macos-harness photos --since 2026-12-29 --person Ann` lists photos by date
+  and person from the Photos library, `--sheet` pictures them eight to a PNG,
+  and `--export DIR --jpeg` copies them out, from iCloud where need be.
+- A click at a point of a picture is refused when what the picture shows there
+  has moved up or down since, and says where it went: a chat list that sorted
+  itself anew had the click open another chat.
+- Programs in an omp shell share the control ids and pictures of that agent's
+  Mac tools: an id `mac_state` printed works in the next `macos-harness run`.
+- A VM runs this Mac's harness unless started with `--no-source`, so a base
+  built weeks ago needs no update; and a run there that takes long says what
+  permission the guest's screen asks for.
+- `macos-harness -` runs the program on stdin, also after `--vm` and the like.
 - `mac_goto` shows any known screen of an app in one call and checks that it
   got there. Agents' own presses teach it the ways, kept only when the next
   screen shows that going there is all the press did; an app can also list its
@@ -459,6 +470,21 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `mac_wait` for something present, and every `present` condition, holds once
+  anything matches. It failed when several did, as for the fifteen "Remove
+  attachment" buttons of fifteen photos, and listed them all. It also finds a
+  field by its text, which `mac_state` prints: a file's name in a list timed out.
+- Pasting files is done once the window shows them. A chat's message box stays
+  empty, so each paste waited out its whole timeout and then failed, with every
+  photo attached.
+- An id keeps working while only ages such as "2m" turn around it. A chat's
+  message box was refused as another one every minute.
+- `mac_launch` of an Electron app returns once its page is there, not its empty
+  window.
+- A press by text takes the control and not a menu bar title of the same words,
+  and the menu button of a web page opens while someone types elsewhere.
+- `mac_who` no longer lists apps that came forward days ago, before the front
+  guard was turned off.
 - A picture asked for after an action waits until the window has drawn it.
   One taken as Signal's controls showed five photos sent still had them
   waiting to be sent. A window that never draws it is said so.

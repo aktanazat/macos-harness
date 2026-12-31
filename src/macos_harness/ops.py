@@ -414,6 +414,8 @@ _EFFECT_POLL_SECONDS = 0.05
 # smart quote, an input mask -- must hold still before `do.type` stops
 # waiting for its own text.
 _TEXT_STILL_SECONDS = 0.3
+# The same for pasted files, which an app shows one after another as it reads them.
+_FILES_STILL_SECONDS = 1.0
 # How long a condition with no timeout of its own waits when no operation
 # deadline bounds it: `expect`'s, and a postcondition's under `run` with no
 # timeout.
@@ -1443,6 +1445,8 @@ class _Host(Protocol):
         timeout: float = 5.0,
         interval: float = 0.1,
         actionable: bool = False,
+        several: bool = False,
+        explain: bool = True,
     ) -> dict[str, JSONValue]: ...
     def ax_wait_gone(
         self,
@@ -1501,6 +1505,7 @@ class _Host(Protocol):
     def _keyboard_target(self, pid: int, window_id: int) -> None: ...
     def _focus_sample(self, pid: int) -> dict[str, JSONValue]: ...
     def _focused_element(self, pid: int, window_id: int | None) -> int | None: ...
+    def _pieces(self, pid: int, window_id: int | None) -> int | None: ...
     def _refuse_secret_input(self, pid: int, operation: str) -> None: ...
     def _exited(self, pid: int) -> bool: ...
     def _window_button(
@@ -1526,6 +1531,7 @@ class _Host(Protocol):
         bounded: bool = True,
     ) -> tuple[float, float]: ...
     def _pictured_window(self, window_id: int | None, coordinate_space: str) -> int | None: ...
+    def _require_in_place(self, x: float, y: float, coordinate_space: str) -> None: ...
     def _target_window(
         self, pid: int, point: tuple[float, float], window_id: int | None = None
     ) -> _RoutedWindow: ...
@@ -1770,8 +1776,8 @@ class Operations:
         carries ``{"state", "reason"}``, where ``state`` is
         `Observation.UNMET` when the check completed and the app really
         is in another state, and `Observation.UNOBSERVABLE` when it
-        established nothing -- a truncated walk, more than one match, a
-        refused read, or a deadline too short for `Gone`'s two
+        established nothing -- a truncated walk, several matches for an
+        `Equals`, a refused read, or a deadline too short for `Gone`'s two
         confirming polls. Only ``UNMET`` licenses a caller to act as
         though the app disagreed; ``UNOBSERVABLE`` means look again. A
         verified check keeps ``observed`` as the match summary.
@@ -1872,7 +1878,8 @@ class Operations:
         `Observation.UNMET`/`Observation.UNOBSERVABLE` split is the one
         `expect` documents: only ``UNMET`` licenses a caller to act as
         though the app disagreed, and ``UNOBSERVABLE`` -- a truncated
-        walk, more than one match, a refused read -- means look again.
+        walk, several matches for an `Equals`, a refused read -- means
+        look again.
 
         `Gone` still needs the two spaced empty polls that confirm
         absence, counted across passes instead of inside one call: one
@@ -3187,6 +3194,7 @@ class Operations:
                 host._use_screenshot(screenshot)
                 screen = host._screen_point(x, y, coordinate_space, pid=pid)
                 aimed_window = host._pictured_window(window_id, coordinate_space)
+                host._require_in_place(x, y, coordinate_space)
             else:
                 screen = host._element_point(element, pid, within=deadline.remaining())
                 aimed_window = host._own_window(element, window_id)
@@ -3535,7 +3543,9 @@ class Operations:
         The keys go only to the element that had keyboard focus when
         the call was prepared, as `type`'s do. Once that element shows
         the paste -- ``text`` in place of its selection when ``text`` is
-        all that was given, else new text holding still -- every item
+        all that was given, else new text holding still, or, for
+        ``files``, new buttons or images in its window, as a chat shows an
+        attachment beside a message box that stays empty -- every item
         and type the clipboard held before goes back, read back under
         ``observed["input"]["pasteboard"]``. Something copied in between
         stays: ``restored`` is then False, reason ``copied_since_paste``,
@@ -3579,7 +3589,7 @@ class Operations:
             named = _named_keyboard_window(host, pid, window_id)
             field = host._focused_element(pid, window_id)
             readable = field is not None and isinstance(_read_text(host, field), str)
-            if postcondition is None and not readable:
+            if postcondition is None and not readable and not documents:
                 raise MacOSError(
                     "The focused element's text cannot be read, so nothing would show "
                     "when the app has taken the paste: pass postcondition= for the "
@@ -3587,7 +3597,7 @@ class Operations:
                     code=ErrorCode.BAD_REQUEST,
                     details={"parameter": "postcondition"},
                 )
-            if not readable and self._verify_postcondition(
+            if postcondition is not None and not readable and self._verify_postcondition(
                 host, postcondition, deadline, app=pid, all_apps=False, apps=None, budget=0.0
             ).ok:
                 raise MacOSError(
@@ -3605,13 +3615,14 @@ class Operations:
         written = 0
         before: object = None
         change: tuple[str, str] | None = None
+        pieces: int | None = None
 
         def put_back() -> dict[str, JSONValue]:
             assert board is not None and saved is not None
             return pasteboard.restore(board, saved, written)
 
         def dispatch(host: _Host, pid: int, deadline: _Deadline) -> None:
-            nonlocal board, saved, written, before, change
+            nonlocal board, saved, written, before, change, pieces
             held.enter_context(pasteboard_turn(deadline.remaining()))
             try:
                 host._yield_to_person(pid, "pasting into the app in front")
@@ -3629,6 +3640,8 @@ class Operations:
                     before = _read_text(host, field)
                     if exact is not None:
                         change = _spliced_change(host, field, exact)
+                if documents:
+                    pieces = host._pieces(pid, window_id)
                 host._refuse_secret_input(pid, "paste")
                 deadline.check_dispatch()
                 board = host._general_pasteboard()
@@ -3649,8 +3662,11 @@ class Operations:
             read: object = None
             restored: dict[str, JSONValue] | None = None
             try:
-                if field is not None and isinstance(before, str):
+                attached = bool(documents) and postcondition is None
+                if field is not None and isinstance(before, str) and not attached:
                     seen, read = self._await_pasted(host, field, before, change, deadline)
+                elif attached:
+                    seen, read = self._await_files(host, pid, window_id, field, before, pieces, deadline)
                 elif postcondition is not None:
                     verified = self._verify_postcondition(
                         host, postcondition, deadline, app=pid, all_apps=False, apps=None
@@ -3668,10 +3684,15 @@ class Operations:
                 details: dict[str, JSONValue] = {"reason": "paste_not_seen", "pasteboard": restored}
                 if isinstance(read, str):
                     details["read"] = _value_summary(read)
+                shown = (
+                    "neither its focused element's text nor its window's buttons and images "
+                    "changed within the deadline, so it may take no such files by paste: its own "
+                    "attach button opens a picker, and choose_files picks them there"
+                    if documents else "its focused element did not show the paste within the deadline"
+                )
                 raise _BlockedEffect(
-                    f"cmd+v went to pid {pid}, and its focused element did not show the "
-                    "paste within the deadline; details['pasteboard'] says whether the "
-                    "clipboard went back",
+                    f"cmd+v went to pid {pid}, and {shown}; details['pasteboard'] says whether "
+                    "the clipboard went back",
                     code=ErrorCode.TIMEOUT,
                     details=details,
                 )
@@ -4495,6 +4516,42 @@ class Operations:
                 return None, (last if last != before and not isinstance(value, str) else value)
             self._sleep(pause)
 
+    def _await_files(
+        self,
+        host: _Host,
+        pid: int,
+        window_id: int | None,
+        field: int | None,
+        text: object,
+        pieces: int | None,
+        deadline: _Deadline,
+    ) -> tuple[str | None, object]:
+        """Wait, within ``deadline``, until the app shows pasted files, and
+        return how with its last reading: ``"changed"`` once ``field``'s text
+        moved off ``text``, or its window gained buttons or images over
+        ``pieces``, and what it shows held still `_FILES_STILL_SECONDS`. The
+        reading is the field's text, or "" from an app that still answers."""
+        last: tuple[object, int | None] = (text, pieces)
+        still_since: float | None = None
+        while True:
+            value = None if field is None else _read_text(host, field)
+            shown = (value, host._pieces(pid, window_id))
+            now = self._monotonic()
+            came = (isinstance(value, str) and value != text) or (
+                pieces is not None and shown[1] is not None and shown[1] > pieces
+            )
+            if not came:
+                still_since = None
+            elif shown != last or still_since is None:
+                still_since = now
+            elif now - still_since >= _FILES_STILL_SECONDS:
+                return "changed", value if isinstance(value, str) else ""
+            last = shown
+            pause = min(_EFFECT_POLL_SECONDS, deadline.remaining())
+            if pause <= 0:
+                return None, value if isinstance(value, str) or shown[1] is None else ""
+            self._sleep(pause)
+
     def _focus_effect(
         self,
         host: _Host,
@@ -4877,6 +4934,7 @@ class Operations:
                     timeout=effective_timeout,
                     interval=postcondition.interval,
                     enhance=enhance,
+                    several=True,
                     explain=budget is None,
                 )
                 return _Verification(

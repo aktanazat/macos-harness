@@ -645,7 +645,7 @@ def act(
             changed = mac.wait_change(app, **values)
             return {"summary": f"changed after {changed['elapsed_ms'] / 1000:.2f}s", "wait": changed}
         receipt = mac.do.expect(replace(postcondition({**condition}, values.get("timeout")), app=app))
-        return {"receipt": receipt.to_json(), "summary": str(receipt)}
+        return {"receipt": receipt.to_json(), "summary": f"{condition['state']} after {receipt.duration_s:.2f}s"}
     targeted(mac, app, values, states)
     do = getattr(mac.do, VERBS.get(verb, verb), None)
     if verb == "set":
@@ -1713,7 +1713,6 @@ def windows(session: Session, mac: MacOS, app: str | int | None, values: dict[st
 
 # Newest moves to the front `who` tells of, and how old before marked stale.
 _FRONT_MOVES = 10
-_STALE_FOCUS_SECONDS = 3600.0
 
 
 def _front_guard_running(display_dir: Path) -> bool:
@@ -1767,12 +1766,15 @@ def who(
                 continue  # it ended
             claimed.append(f"- {name}, pid {fields[0]}, {'quitting' if fields[2] == 'quitting' else 'owners ' + fields[2]}")
     lines += claimed or ["- none"]
+    lines.append("Newest apps that came forward, newest last:")
+    if not guard_fn(folder):
+        # What an earlier guard wrote says nothing about now.
+        return {"text": "\n".join([*lines, "- not recorded: the front guard is not running"])}
     moves = []
     ledger = folder / "focus.jsonl"
     raw_rows: list[str] = []
     with contextlib.suppress(OSError):
         raw_rows = ledger.read_text(encoding="utf-8").splitlines()[-_FRONT_MOVES:]
-    guard_live = guard_fn(folder) if raw_rows else True
     now = time.time()
     for row in raw_rows:
         with contextlib.suppress(ValueError, KeyError, TypeError):
@@ -1781,9 +1783,7 @@ def who(
             by = f" by {event['session']}" if event.get("session") else ""
             # Only the program: a command line can carry a sign-in link or a script's text.
             command = f" ({Path(str(event['command']).split()[0]).name})" if str(event.get("command") or "").split() else ""
-            tag = " (historical; front-guard not running)" if (not guard_live or ago > _STALE_FOCUS_SECONDS) else ""
-            moves.append(f"- {ago:.0f}s ago: {event['app']} {event['kind'].replace('_', ' ')}{by}{command}{tag}")
-    lines.append("Newest apps that came forward, newest last:")
+            moves.append(f"- {ago:.0f}s ago: {event['app']} {event['kind'].replace('_', ' ')}{by}{command}")
     lines += moves or ["- none recorded"]
     return {"text": "\n".join(lines)}
 

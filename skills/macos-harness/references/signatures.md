@@ -2,9 +2,9 @@
 
 Parameters after `*` are keyword-only. A wrong keyword's `TypeError` ends with the real signature.
 
-CLI: `macos-harness see APP_OR_PID --path out.png [--window-index 0 | --window-id N]`; `macos-harness run FILE.py [--arg NAME=VALUE ...]` (strings in `args`); `-c 'CODE'`; `--json-errors`; `apps [NAME]`; `state APP [--query WORDS]` (compact text); `tree APP` (the whole tree as JSON, often very long); `call TOOL APP 'JSON'`; `tools`; `menus APP "words"`; `sdef APP`; `files`, `file-info PATH`, `shortcuts [NAME --input F --output F]`.
+CLI: `macos-harness see APP_OR_PID --path out.png [--window-index 0 | --window-id N]`; `macos-harness run FILE.py [--arg NAME=VALUE ...]` (strings in `args`); `-c 'CODE'`; `--json-errors`; `apps [NAME]`; `state APP [--query WORDS]` (compact text); `tree APP` (the whole tree as JSON, often very long); `call TOOL APP 'JSON'`; `tools`; `menus APP "words"`; `sdef APP`; `files`, `file-info PATH`, `photos [NAMES] --since D --until D --person P --sheet PNG --export DIR --jpeg`, `shortcuts [NAME --input F --output F]`.
 
-`MacOS(*, backend=None, agent_id=None)`; `--agent-id NAME` or `MACOS_HARNESS_AGENT_ID` names the caller's pointer (1–64 chars, one per parallel agent).
+`MacOS(*, backend=None, agent_id=None)`; `--agent-id NAME` or `MACOS_HARNESS_AGENT_ID` names the caller's pointer (1–64 chars, one per parallel agent). In an omp shell the default is that agent's own name, so ids `mac_state` printed work here; `mac.state` then prints whole windows unless `diff=True`.
 
 ## Primitives
 

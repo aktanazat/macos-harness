@@ -807,6 +807,35 @@ def test_the_one_button_of_its_label_is_refused_once_the_text_around_it_changed(
         agent.state(now)[element]
 
 
+def _chat(age: str, said: str, row_age: str = "Now") -> list[dict[str, object]]:
+    """A chat's page: its list, one message with its age, and a message box no label names."""
+    return [
+        {"depth": 0, "role": "AXWindow", "title": "Chat"}, {"depth": 1, "role": "AXWebArea", "title": "Chat"},
+        {"depth": 2, "role": "AXGroup", "title": "Chats"},
+        {"depth": 3, "role": "AXRow"}, {"depth": 4, "role": "AXStaticText", "value": "Mom"},
+        {"depth": 4, "role": "AXStaticText", "value": row_age},
+        {"depth": 3, "role": "AXGroup", "title": f"{said} {age}"},
+        {"depth": 4, "role": "AXStaticText", "value": said}, {"depth": 4, "role": "AXStaticText", "value": age},
+        {"depth": 3, "role": "AXTextArea", "value": "Message"},
+    ]
+
+
+@pytest.mark.parametrize(("now", "kept"), [
+    pytest.param(_chat("3m", "Let's see", row_age="1m"), True, id="only the ages turned"),
+    pytest.param(_chat("2m", "See you at 5m"), False, id="another message"),
+    pytest.param(_chat("2m", "Let's see 5m"), False, id="a message that ends like an age"),
+])
+def test_an_unnamed_box_keeps_its_id_while_only_ages_around_it_turn(now, kept: bool) -> None:
+    """A message box was refused as another one each time a chat's "2m" became "3m"."""
+    agent = _Agent()
+    box = agent.see(_chat("2m", "Let's see"))['textArea = "Message"']
+    if kept:
+        assert agent.state(now)[box]["role"] == "AXTextArea"
+    else:
+        with pytest.raises(MacOSError, match="since your last look"):
+            agent.state(now)[box]
+
+
 def _items(*names: str) -> list[dict[str, object]]:
     """A page's list whose items are groups, each with its own Delete button."""
     nodes: list[dict[str, object]] = [

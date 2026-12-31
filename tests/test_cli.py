@@ -388,9 +388,10 @@ def test_c_runs_one_line_with_the_stdin_namespace() -> None:
     assert result.stdout == "{} Path present\n"
 
 
-def test_a_dash_runs_the_program_on_stdin_as_python_reads_it() -> None:
+@pytest.mark.parametrize("options", [[], ["--json-errors", "--agent-id", "ann"]], ids=["alone", "after options"])
+def test_a_dash_runs_the_program_on_stdin_as_python_reads_it(options: list[str]) -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "macos_harness.cli", "-"],
+        [sys.executable, "-m", "macos_harness.cli", *options, "-"],
         input="print('ran')", text=True, capture_output=True, timeout=30, check=False,
     )
 
@@ -628,3 +629,21 @@ def test_goto_offers_no_film() -> None:
     from macos_harness.tools import BY_VERB
 
     assert "film" not in BY_VERB["goto"].schema()["properties"]["after"]["enum"]
+
+
+@pytest.mark.parametrize(("kept", "agent"), [
+    ("2026-12-31T08-03-27-255Z_01a2cb20-1597-758c-9d34-2963778ed2d8.jsonl", "Main"),
+    ("2026-12-31T08-03-27-255Z_01a2cb20/InstallerFix.jsonl", "InstallerFix"),
+])
+def test_a_program_in_an_omp_shell_goes_by_the_name_its_mac_tools_use(monkeypatch, kept: str, agent: str) -> None:
+    """An id `mac_state` printed was unknown to the next `macos-harness run`, which numbered the window anew."""
+    monkeypatch.setenv("PI_SESSION_ID", "01a2cb20-1597-758c-9d34-2963778ed2d8")
+    monkeypatch.setenv("PI_SESSION_FILE", f"/sessions/{kept}")
+
+    ran = subprocess.run(
+        [sys.executable, "-m", "macos_harness.cli", "-c",
+         "print(mac._overlay.agent_id, mac.whole_looks)"],
+        capture_output=True, text=True, check=True,
+    )
+
+    assert ran.stdout.split() == [f"{agent}:01a2cb20-1597-758c-9d34-2963778ed2d8", "True"]

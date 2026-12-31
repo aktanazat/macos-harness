@@ -49,6 +49,15 @@ def _condition(description: str) -> Schema:
     return {**_CONDITION, "description": description}
 
 
+# Of a condition, what only a recorded step can take, and no wait.
+_ROUTES_ONLY = frozenset({"loose", "contains", "placeholder", "within"})
+
+
+def _awaited(description: str) -> Schema:
+    properties = {name: about for name, about in _CONDITION["properties"].items() if name not in _ROUTES_ONLY}
+    return {**_condition(description), "properties": properties}
+
+
 _APP: Schema = {"type": "string", "minLength": 1, "description": "Running app name, bundle id, path, or process id."}
 # An app a tool that can take the whole screen is given in place of one.
 EVERYTHING = "screen"
@@ -243,7 +252,7 @@ TOOLS: tuple[Tool, ...] = (
         **_SELECTORS, "state_id": _STATE_ID, "window_id": _WINDOW, "timeout": _TIMEOUT, "parameter": _PARAMETER,
     }, "value"),
     Tool("wait", "Wait for app", "Wait for a control to appear, go or change, or for any change.", {
-        "for": _condition("Unset, waits until the window looks different and has settled."),
+        "for": _awaited("Unset, waits until the window looks different and has settled."),
         "window_id": _WINDOW, "timeout": _TIMEOUT, "after": _AFTER,
     }, acts=False),
     Tool("menus", "Search menus", "Search a Mac app menu bar by item text or path.", {

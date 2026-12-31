@@ -504,10 +504,10 @@ class _PostconditionBase:
 
 @dataclass(frozen=True, slots=True)
 class Present(_PostconditionBase):
-    """A postcondition satisfied once exactly one AX match appears.
+    """A postcondition satisfied once an AX match appears, one or several.
 
-    Verified with `MacOS.ax.wait`'s own one-match,
-    fail-closed-on-ambiguity semantics. Any scope left unset (`app`,
+    ``text`` also finds a field by what it holds, as `MacOS.state` prints
+    it. Any scope left unset (`app`,
     `apps`, `all_apps`) inherits the enclosing operation's own scope
     instead of searching every running app; at most one of the three
     may be set explicitly. A zero `timeout` stays valid here -- unlike
