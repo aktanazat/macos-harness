@@ -470,6 +470,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `mac_state` query whose words no line has all of lists the lines with some
+  of them, most first, each once and without its surroundings, and names the
+  words nothing has. "Remove attachment" printed half of a Signal chat, 19 KB
+  to say there was no such button; now it is 1 KB.
+- A call that macOS holds up to ask for a permission ends after 5 seconds with
+  what the prompt asks. It hung for as long as nobody answered.
 - `mac_wait` for something present, and every `present` condition, holds once
   anything matches. It failed when several did, as for the fifteen "Remove
   attachment" buttons of fifteen photos, and listed them all. It also finds a

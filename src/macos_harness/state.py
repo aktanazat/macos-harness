@@ -702,33 +702,20 @@ def _ranges(ids: Sequence[int]) -> str:
 
 
 def matching(haystacks: Sequence[str], query: str) -> list[int]:
-    """The indexes of the lowercase ``haystacks`` that match ``query``:
-    those holding the whole phrase, else all of its words of three or
-    more letters, else any of them."""
-    phrase = query.strip().lower()
-    matched = [i for i, haystack in enumerate(haystacks) if phrase and phrase in haystack]
-    words = [word for word in re.split(r"\W+", phrase) if len(word) >= 3]
-    for enough in (all, any) if words else ():
-        matched = matched or [i for i, haystack in enumerate(haystacks) if enough(word in haystack for word in words)]
-    return matched
+    """The indexes of the lowercase ``haystacks`` that match ``query``: as
+    `_holding` finds them, else those with any of its words."""
+    words = _words(query)
+    return _holding(haystacks, query) or [i for i, text in enumerate(haystacks) if any(word in text for word in words)]
 
 
-def queried(query: str, shown: Sequence[Line], total: int) -> str:
-    """What heads the ``shown`` lines of ``total`` a ``query`` found: one that
-    no line holds whole says so, as its words alone find much else."""
-    whole = any(query.strip().lower() in line.haystack for line in shown)
-    return (
-        f"Query {json.dumps(query, ensure_ascii=False)}{'' if whole else ' is in no line whole; some of its words are'}: "
-        f"{len(shown)} of {total} lines (matches, their ancestors, small subtrees)."
-    )
-
-
-def project(lines: Sequence[Line], query: str) -> list[Line] | None:
-    """The lines that match ``query`` (`matching`), their ancestors, and
-    each match's subtree when small; None when nothing matches."""
-    matched = matching([line.haystack for line in lines], query)
+def project(lines: Sequence[Line], query: str) -> tuple[list[str], set[int]]:
+    """What a ``query`` answers, header first, and the ids it shows: the lines
+    that hold it whole, or else all its words, with their ancestors and small
+    subtrees; or else those with some of its words, each once (`_loosely`)."""
+    label = json.dumps(query, ensure_ascii=False)
+    matched = _holding([line.haystack for line in lines], query)
     if not matched:
-        return None
+        return _loosely(lines, query)
     keep: set[int] = set()
     for index in matched:
         keep.add(index)
@@ -744,7 +731,75 @@ def project(lines: Sequence[Line], query: str) -> list[Line] | None:
             keep.update(range(index + 1, end))
         if end == index + 1 and end < len(lines) and lines[end].depth == lines[index].depth:
             keep.add(end)
-    return [line for i, line in enumerate(lines) if i in keep]
+    shown = [line for i, line in enumerate(lines) if i in keep]
+    whole = any(query.strip().lower() in line.haystack for line in shown)
+    header = (
+        f"Query {label}{'' if whole else ' is in no line whole; all its words are'}: "
+        f"{len(shown)} of {len(lines)} lines (matches, their ancestors, small subtrees)."
+    )
+    return [header, *(line.render() for line in shown)], {line.id for line in shown}
+
+
+def _words(query: str) -> list[str]:
+    """The words of ``query`` that tell a line from another: three or more letters."""
+    return list(dict.fromkeys(word for word in re.split(r"\W+", query.lower()) if len(word) >= 3))
+
+
+def _holding(haystacks: Sequence[str], query: str) -> list[int]:
+    """The indexes of the lowercase ``haystacks`` that hold ``query`` whole, else all its words."""
+    phrase, words = query.strip().lower(), _words(query)
+    return [i for i, text in enumerate(haystacks) if phrase and phrase in text] or [
+        i for i, text in enumerate(haystacks) if words and all(word in text for word in words)
+    ]
+
+
+# What only holds others: its label, on a web page, is all that they say.
+_HOLDERS = _FRAMES | DATA_ROLES | _COLLECTIONS | {"AXGroup"}
+
+
+def _loosely(lines: Sequence[Line], query: str) -> tuple[list[str], set[int]]:
+    """A ``query`` of whose words no line has all: each line that has some,
+    most first, without its surroundings, and lines that read alike once: a
+    chat has a "Download Attachment" for every photo ever sent. A word counts
+    where it stands alone, else where one begins with it, else anywhere, so
+    "open" finds a button and not every file named openbenchmarks."""
+    label = json.dumps(query, ensure_ascii=False)
+    hits: dict[int, set[str]] = {}
+    absent = []
+    for word in _words(query):
+        for pattern in (rf"\b{re.escape(word)}\b", rf"\b{re.escape(word)}", re.escape(word)):
+            if found := [i for i, line in enumerate(lines) if re.search(pattern, line.haystack)]:
+                break
+        for i in found:
+            hits.setdefault(i, set()).add(word)
+        if not found:
+            absent.append(json.dumps(word, ensure_ascii=False))
+    if not hits:
+        return [f"Query {label} matched nothing among {len(lines)} controls; omit query to see the window."], set()
+    above: list[int] = []
+    told = dict(hits)
+    for i, line in enumerate(lines):
+        while above and lines[above[-1]].depth >= line.depth:
+            above.pop()
+        for holder in above if i in hits else ():
+            # A control speaks for the text in it, and what is in a holder for the holder.
+            if lines[holder].node.get("role") in _HOLDERS:
+                if hits.get(holder, set()) <= hits[i]:
+                    told.pop(holder, None)
+            elif hits[i] <= hits.get(holder, set()):
+                told.pop(i, None)
+        above.append(i)
+    alike: dict[str, list[int]] = {}
+    for i in sorted(told, key=lambda i: (-len(told[i]), i)):
+        alike.setdefault(lines[i].text.partition(" ")[2], []).append(lines[i].id)
+    nowhere = f"; nothing has {', '.join(absent)}" if absent else ""
+    header = (
+        f"Query {label} is in no line, nor are all its words in one{nowhere}. "
+        f"{len(alike)} different lines have some, of {len(lines)}:"
+    )
+    return [header, *(
+        f"[{ids[0]}] {said}" + (f"  (also {_ranges(ids[1:])})" if ids[1:] else "") for said, ids in alike.items()
+    )], {number for ids in alike.values() for number in ids}
 
 
 # One id's record in ``ids.idx``: its window's digest and a newline.

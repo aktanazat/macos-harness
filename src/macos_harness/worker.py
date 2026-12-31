@@ -1231,7 +1231,14 @@ def _collect_state_page(
     return headers, notes
 
 
-_SCROLL_LINE_ID = re.compile(r"^\[(\d+)\]\s")
+_SCROLL_LINE = re.compile(r"\[(\d+)\] (\w+)")
+
+
+def _collected(depth: int, text: str) -> Line:
+    """A line of a scrolled page as `project` reads one: its role and id are in its text."""
+    said = _SCROLL_LINE.match(text)
+    role = "" if said is None else f"AX{said[2][:1].upper()}{said[2][1:]}"
+    return Line(-1 if said is None else int(said[1]), depth, text, text.lower(), {"role": role}, "")
 
 
 def _commit_scroll_all_memory(
@@ -1374,25 +1381,8 @@ def _scroll_all_controls(mac: MacOS, app: str | int, values: dict[str, object]) 
         all_marks.update(restored_state.marks)
 
         if query is not None:
-            qstr = str(query)
-            synthetic = [
-                Line(index, depth, raw.lstrip(), raw.lower(), {}, "")
-                for index, (depth, raw) in enumerate(collected)
-            ]
-            shown = project(synthetic, qstr)
-            shown_ids = {
-                int(match.group(1))
-                for line in (shown or ())
-                if (match := _SCROLL_LINE_ID.match(line.text)) is not None
-            }
+            body, shown_ids = project([_collected(depth, raw.lstrip()) for depth, raw in collected], str(query))
             _commit_scroll_all_memory(mac, app, restored_state, all_lines, all_marks, shown_ids)
-            label = json.dumps(qstr, ensure_ascii=False)
-            body = (
-                [f"Query {label} matched nothing among {len(synthetic)} controls; omit query to see the window."]
-                if shown is None else
-                [f"Query {label}: {len(shown)} of {len(synthetic)} lines (matches, their ancestors, small subtrees).",
-                 *(line.render() for line in shown)]
-            )
         else:
             _commit_scroll_all_memory(mac, app, restored_state, all_lines, all_marks, None)
             body = [raw for _, raw in collected]

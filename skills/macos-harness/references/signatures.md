@@ -65,7 +65,7 @@ mac.script('tell application "System Events" to click button "OK" of window 1 of
 
 ## State and text ids
 
-`print(mac.state(app))` lists one control a line (`[12] button "All Clear"`). Ids persist across runs for the same `agent_id` and app launch; `state[12]` refuses an id whose role or label changed since your last printed look (any change, for an unlabeled control); a value, selection or enabled change alone is fine. With an `agent_id`, later looks print only changes; `diff=False` prints all. `query=` lists matching lines.
+`print(mac.state(app))` lists one control a line (`[12] button "All Clear"`). Ids persist across runs for the same `agent_id` and app launch; `state[12]` refuses an id whose role or label changed since your last printed look (any change, for an unlabeled control); a value, selection or enabled change alone is fine. With an `agent_id`, later looks print only changes; `diff=False` prints all. `query=` lists the lines with that text, or with all its words, and what is around them; when there are none, those with some of its words, alone, and which words nothing has.
 
 ```python
 s = mac.state("Calculator")

@@ -25,6 +25,7 @@ from macos_harness.state import (
     build_lines,
     diff,
     field_key,
+    project,
 )
 
 _WINDOW = {"x": 0.0, "y": 0.0, "width": 230.0, "height": 400.0}
@@ -853,3 +854,50 @@ def test_the_one_button_of_its_label_in_a_list_is_refused_once_another_item_took
     delete = agent.see(_items("Pay rent"))['button "Delete"']
     with pytest.raises(MacOSError, match="since your last look"):
         agent.state(_items("Delete account"))[delete]
+
+
+def _photos() -> list[Line]:
+    photo = [
+        {"depth": 3, "role": "AXGroup", "description": "Image attached to message Download Attachment Open this attachment"},
+        {"depth": 4, "role": "AXButton", "title": "Download Attachment"},
+        {"depth": 5, "role": "AXStaticText", "value": "Download Attachment"},
+    ]
+    nodes = [
+        {"depth": 0, "role": "AXWindow", "title": "Signal"}, {"depth": 1, "role": "AXWebArea"},
+        {"depth": 2, "role": "AXGroup", "title": "Messages"}, *photo * 40,
+        {"depth": 2, "role": "AXTextField", "description": "Message"},
+        {"depth": 2, "role": "AXPopUpButton", "title": "Add attachment or poll"},
+        {"depth": 2, "role": "AXButton", "title": "openattachments-old.txt"},
+    ]
+    return build_lines([{"element_index": index, **node} for index, node in enumerate(nodes)], {}, 1, None, {}, "1")[0]
+
+
+def test_a_query_none_of_whose_lines_has_every_word_lists_each_like_line_once() -> None:
+    """"Remove attachment" printed 26 KB of a chat that had no such button:
+    every photo ever sent, with all around it."""
+    body, ids = project(_photos(), "Remove attachment")
+
+    assert 'nothing has "remove"' in body[0]
+    assert [line.partition("] ")[2].partition("  (also")[0] for line in body[1:]] == [
+        'button "Download Attachment"', 'popUpButton "Add attachment or poll"',
+    ]
+    assert len(ids) == 41
+
+
+def test_a_query_of_several_labels_finds_each_most_words_first() -> None:
+    body, _ = project(_photos(), "Download poll add")
+
+    assert 'popUpButton "Add attachment or poll"' in body[1]
+    assert 'button "Download Attachment"' in body[2]
+    assert len(body) == 3
+
+
+@pytest.mark.parametrize(("query", "header"), [
+    pytest.param("attachment or poll", ": 4 of", id="whole"),
+    pytest.param("poll attachment", "is in no line whole; all its words are", id="every word"),
+    pytest.param("zebra crossing", "matched nothing", id="none"),
+])
+def test_a_query_says_how_well_it_matched(query: str, header: str) -> None:
+    body, _ = project(_photos(), query)
+
+    assert header in body[0]

@@ -63,7 +63,6 @@ from .state import (
     build_lines,
     field_key,
     project,
-    queried,
 )
 from .state import diff as state_diff
 from .text import (
@@ -3115,7 +3114,8 @@ class MacOS:
         changed since the last look (``~`` changed, ``+`` added, removed ids),
         or the whole window when that is shorter.
         ``query`` shows only the lines that mention it, their ancestors, and
-        small subtrees, from the whole window, scrolled out or not; it
+        small subtrees, from the whole window, scrolled out or not; when none
+        has all its words, those with some, each once and alone; it
         leaves the last look as it was, and only the ids it shows count as
         read."""
         self._ensure_accessibility()
@@ -3175,14 +3175,7 @@ class MacOS:
         look = [(line.id, line.render(), out) for line, out in zip(lines, offscreen, strict=True)]
         marks = {line.id: line.mark for line in lines}
         if query is not None:
-            shown = project(lines, query)
-            shows = {line.id for line in shown or ()}
-            label = json.dumps(query, ensure_ascii=False)
-            body = (
-                [f"Query {label} matched nothing among {len(lines)} controls; omit query to see the window."]
-                if shown is None else
-                [queried(query, shown, len(lines)), *(line.render() for line in shown)]
-            )
+            body, shows = project(lines, query)
         else:
             visible = [(element_id, text) for element_id, text, out in look if not out]
             body = [text for _, text in visible]

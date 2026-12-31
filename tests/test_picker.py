@@ -328,5 +328,5 @@ def test_a_query_no_line_holds_whole_says_so(tmp_path: Path) -> None:
     """"Go to folder" came back as 158 lines of folders, as though it were on screen."""
     house = _House(tmp_path)
 
-    assert "is in no line whole" in str(house.state(7, query="Delete people"))
-    assert "is in no line whole" not in str(house.state(7, query="Delete all"))
+    assert "is in no line" in str(house.state(7, query="Delete people"))
+    assert "is in no line" not in str(house.state(7, query="Delete all"))
