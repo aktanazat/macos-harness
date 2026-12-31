@@ -113,6 +113,8 @@ class Guest(TypedDict):
 class _Record(TypedDict):
     base: str
     source: str | None
+    # Whether its runs send no harness, so the guest runs the one installed there.
+    own_harness: bool
 
 
 class _Ran(TypedDict):
@@ -234,7 +236,9 @@ def _record(name: str) -> _Record:
             f"no VM named {name!r} was made with `macos-harness vm create`",
             code=ErrorCode.BAD_REQUEST,
         ) from None
-    return {"base": saved["base"], "source": saved.get("source")}
+    return {
+        "base": saved["base"], "source": saved.get("source"), "own_harness": saved.get("own_harness") is True,
+    }
 
 
 def _save(name: str, record: _Record) -> None:
@@ -286,7 +290,7 @@ def create(name: str, *, base: str = DEFAULT_BASE) -> VM:
     _refuse_running(base, vms)
     home = _home(name)
     home.mkdir(parents=True)
-    _save(name, {"base": base, "source": None})
+    _save(name, {"base": base, "source": None, "own_harness": False})
     try:
         _tart("clone", base, name)
     except BaseException:
@@ -344,8 +348,8 @@ def _checked_source(source: str | os.PathLike[str]) -> str:
 
 
 class Source(enum.Enum):
-    """What `start` does about the checkout a VM's runs send when it is
-    given none: keep the one the VM has, or send none."""
+    """What `start` does about the harness a VM's runs send when it is given
+    no checkout: keep what the VM has, or let the guest run its own."""
 
     KEEP = "keep"
     NONE = "none"
@@ -357,18 +361,19 @@ def start(
     """Boot ``name`` without a window, or resume it if suspended, and return
     once its guest harness answers. With ``source``, a macos-harness checkout
     on this Mac, every later `run` sends the guest that checkout's code as it
-    stands then, and the guest runs it in place of its installed harness;
-    with `Source.NONE`, the guest runs its own; with `Source.KEEP`, the VM
-    keeps what an earlier start gave it. It waits as long as the guest
+    stands then, and the guest runs it in place of its installed harness.
+    With `Source.NONE`, the guest runs its own; with `Source.KEEP`, the VM
+    keeps what an earlier start gave it, or, given nothing yet, runs this
+    Mac's harness, which the one its base was built with may trail. It waits as long as the guest
     takes, saying on stderr what it waits for every `_REPORT_SECONDS`, and
     fails at once when the tart process it started exits or tart lists the
     VM as no longer running; with ``timeout``, it also fails after that
     many seconds."""
     record = _record(name)
     if source is Source.NONE:
-        record["source"] = None
+        record["source"], record["own_harness"] = None, True
     elif source is not Source.KEEP:
-        record["source"] = _checked_source(source)
+        record["source"], record["own_harness"] = _checked_source(source), False
     elif record["source"] is not None and not _is_checkout(Path(record["source"])):
         # Runs would send the guest an empty package, and it would run its own.
         raise MacOSError(
@@ -953,12 +958,45 @@ def see(name: str, argv: Sequence[str], path: str | os.PathLike[str], *, timeout
     return 0
 
 
-def _run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | None = None) -> _Ran:
+# What a prompt of macOS's says on the guest's screen; it stays up, and what
+# asked for the permission waits, until someone answers.
+_PROMPT = """
+try:
+    for node in mac.state("UserNotificationCenter").nodes:
+        if node.get("role") == "AXStaticText" and node.get("value"): print(node["value"])
+except Exception: pass
+"""
+
+
+def _await_run(name: str, sock: socket.socket) -> None:
+    """Rest until the guest's run ends. One that takes long may wait on a
+    permission macOS asks for on the guest's own screen, where nobody looks,
+    so say on stderr what it asks."""
+    wait, told = _REPORT_SECONDS, set[str]()
+    while not select.select([sock], [], [], wait)[0]:
+        wait *= 2
+        try:
+            asked = " ".join(_run(name, ["-c", _PROMPT], None, answer_within=_REPORT_SECONDS)["stdout"].split())
+        except MacOSError:
+            continue
+        if asked and asked not in told:
+            told.add(asked)
+            _report(
+                f"{name}'s screen asks: {asked} The run may be waiting for the answer: "
+                f"macos-harness --vm {name} call state UserNotificationCenter shows its buttons, and press takes one"
+            )
+
+
+def _run(
+    name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | None = None,
+    answer_within: float | None = None,
+) -> _Ran:
     """One run: the request, then stdin, the files ``argv`` and ``stdin``
     name, and the package when the guest lacks it, each as a stream; back
     come the exit status, stdout, stderr and each file the run wrote, each
-    a stream too, the files written straight to disk."""
-    source = _record(name)["source"]
+    a stream too, the files written straight to disk. It takes as long as
+    the guest does, or fails once ``answer_within`` seconds bring nothing."""
+    record = _record(name)
     files = _home(name) / "files"
     files.mkdir(exist_ok=True)
     root = files.resolve()
@@ -970,12 +1008,15 @@ def _run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | 
         "files": str(root),
         "inputs": list(inputs),
     }
-    package = None if source is None else _package_files(source)
+    package = None if record["own_harness"] else _package_files(
+        Path(__file__).resolve().parents[1] if record["source"] is None else Path(record["source"]) / "src"
+    )
     if package is not None:
         request["source"] = _package_digest(package)
     stdout, stderr = io.BytesIO(), io.BytesIO()
     try:
         with _connect(name, _Waiting(name, timeout), "accept a connection") as sock:
+            sock.settimeout(answer_within)
             _send(sock, request)
             ready = _answer(name, _receive(sock))
             if stdin is not None:
@@ -988,6 +1029,8 @@ def _run(name: str, argv: Sequence[str], stdin: str | None, *, timeout: float | 
                     _package_zip(package, archive)
                     archive.seek(0)
                     _send_stream(sock, archive)
+            if answer_within is None:
+                _await_run(name, sock)
             status, sent = _ran(name, _answer(name, _receive(sock)))
             _receive_stream(sock, stdout)
             _receive_stream(sock, stderr)
@@ -1176,9 +1219,8 @@ def _named_files(root: Path, texts: Sequence[str]) -> dict[str, Path]:
     return named
 
 
-def _package_files(source: str) -> dict[str, Path]:
-    """The files of ``source``'s package, by their path in a zip."""
-    root = Path(source) / "src"
+def _package_files(root: Path) -> dict[str, Path]:
+    """The files of the package in ``root``, by their path in a zip."""
     return {
         path.relative_to(root).as_posix(): path
         for path in sorted((root / "macos_harness").rglob("*"))

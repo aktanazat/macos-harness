@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import fcntl
+import io
 import itertools
 import json
 import os
@@ -153,6 +154,58 @@ def test_run_refuses_a_guest_file_outside_the_vm_folder(tmp_path, running_t1, re
     assert not (files / relative).resolve().exists()
 
 
+def _answered_run(sock: socket.socket, stdout: str) -> None:
+    """End a run whose request was read, with ``stdout``."""
+    vm._send(sock, {"ready": True})
+    vm._send(sock, {"exit": 0, "files": []})
+    vm._send_stream(sock, io.BytesIO(stdout.encode()))
+    vm._send_stream(sock, io.BytesIO(b""))
+
+
+def test_a_guest_runs_this_macs_harness_unless_told_to_run_its_own(running_t1, capsys):
+    """A base built weeks before answered `call` with an import error: its harness had no such module yet."""
+    asked: list[dict[str, object]] = []
+
+    def answer(request, sock) -> None:
+        asked.append(request)
+        if request["op"] == "ping":
+            vm._send(sock, {"version": "0.5.0", "address": "192.0.2.1", "sources": True})
+        else:
+            _answered_run(sock, "")
+
+    with _guest_answering(answer):
+        vm.run("t1", ["-c", "pass"], None)
+        _started(["t1", "--no-source"], capsys)
+        vm.run("t1", ["-c", "pass"], None)
+
+    ours = vm._package_digest(vm._package_files(Path(vm.__file__).parents[1]))
+    assert [request.get("source") for request in asked if request["op"] != "ping"] == [ours, None]
+
+
+def test_a_run_that_waits_on_a_permission_says_what_the_guests_screen_asks(running_t1, monkeypatch, capsys):
+    """A program that listed the guest's Documents hung ten minutes on a prompt nobody saw."""
+    monkeypatch.setattr(vm, "_REPORT_SECONDS", 0.2)
+    seen = threading.Event()
+
+    def answer(request, sock) -> None:
+        if "UserNotificationCenter" in str(request["argv"]):
+            _answered_run(sock, "“python3.12” would like to access files in your Documents folder.\n")
+            seen.set()
+            return
+        vm._send(sock, {"ready": True})
+        assert seen.wait(30)
+        vm._send(sock, {"exit": 0, "files": []})
+        vm._send_stream(sock, io.BytesIO(b"listed\n"))
+        vm._send_stream(sock, io.BytesIO(b""))
+
+    with _guest_answering(answer):
+        assert vm.run("t1", ["-c", "import os; print(os.listdir('Documents'))"], None) == 0
+
+    said = capsys.readouterr()
+    assert said.out == "listed\n"
+    assert "t1's screen asks: “python3.12” would like to access files in your Documents folder." in said.err
+
+
 def _checkout(root: Path, version: str) -> Path:
     package = root / "src" / "macos_harness"
     package.mkdir(parents=True, exist_ok=True)
@@ -163,7 +216,7 @@ def _checkout(root: Path, version: str) -> Path:
 def _guest_copy(checkout: Path, sources: Path) -> Path:
     """What a guest holds after the host sends ``checkout`` for a run that
     names it."""
-    package = vm._package_files(str(checkout))
+    package = vm._package_files(checkout / "src")
     digest = vm._package_digest(package)
     assert vm._held_source(digest, sources) is None
     with tempfile.TemporaryFile() as archive:
@@ -677,14 +730,17 @@ def _guest_answering(answer) -> socket.socket:
     connection, to ``answer``; closing the returned listener stops it."""
     listener = socket.create_server(("127.0.0.1", vm.GUEST_PORT))
 
+    def take(sock: socket.socket) -> None:
+        with sock, contextlib.suppress(OSError):
+            answer(vm._receive(sock), sock)
+
     def serve() -> None:
         while True:
             try:
                 sock = listener.accept()[0]
             except OSError:
                 return
-            with sock, contextlib.suppress(OSError):
-                answer(vm._receive(sock), sock)
+            threading.Thread(target=take, args=(sock,), daemon=True).start()
 
     threading.Thread(target=serve, daemon=True).start()
     return listener

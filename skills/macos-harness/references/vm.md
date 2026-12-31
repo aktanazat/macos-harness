@@ -29,12 +29,13 @@ macos-harness vm start t1 --source ~/Developer/macos-harness   # run this checko
 - A guest whose `vm serve` is gone (its Terminal window closed, its user logged out) refuses or drops connections, as a starting guest does. If it accepted one since tart started the VM, `--vm`, `put`, `stop` and `start` fail with `vm.guest_failed` after two such tries in a row, about half a second; restart it with `vm stop NAME --no-flush` and `vm start NAME`. A guest that has accepted none since tart started it, as after a raw `tart run`, counts as still starting and is waited for; give `--timeout`.
 - Each `vm create` gives the VM its own machine identifier. VMs made before share the base's: `start` refuses to resume one of them while another runs, because macOS would refuse that restore and tart's failed try leaves the VM unable to resume; suspend or stop the running one first. Booting them side by side works.
 - At most two macOS guests run at once on a Mac, counting those of UTM, Parallels and any other app on Apple's Virtualization framework; Linux and Windows guests do not count. A third `vm start` fails at once with what tart said (`VZErrorDomain` code 6, `VZErrorVirtualMachineLimitExceeded`). Suspend or stop one first.
-- `--source` sends the guest a digest of the checkout each call, and the checkout itself only when the guest does not hold that version; the guest server stays the installed version. A later `vm start` without `--source` keeps the checkout; `--no-source` drops it.
+- The guest runs this Mac's harness, or with `--source` that checkout: each call sends its digest, and the code only when the guest does not hold that version; the guest server stays the installed version. A later `vm start` without `--source` keeps the checkout; `--no-source` has the guest run its own.
+- A run with no answer after 10 s says on stderr what permission the guest's screen asks for: answer with `--vm NAME call press UserNotificationCenter '{"title":"Allow"}'`.
 - `start`, `stop`, `suspend`, `snapshot`, `reset` and `delete` take no lock: run them on one VM from one agent at a time.
 
 ## The base
 
-`macos-harness-base` (or `--from`) must auto-login, have this harness at the host's version with the native agent bundled, have run `macos-harness vm install-guest`, and have Terminal granted Accessibility and Screen Recording. Shut it down cleanly.
+`macos-harness-base` (or `--from`) must auto-login, have this harness with the native agent bundled, have run `macos-harness vm install-guest`, and have Terminal granted Accessibility and Screen Recording. Shut it down cleanly.
 
 Rebuild: `scripts/build-universal-agent.sh` (after any test run), `uv build --wheel` (not bare `uv build`), check `zipinfo` lists `macos_harness/bin/macos-harness-agent` as `-rwxr-xr-x`, install it in a clone with `uv tool install --offline --reinstall-package macos-harness --python <version from uv-receipt.toml>`, check `MacOS(backend="native").list_apps()` there, `vm stop`, then `tart clone` over the base with `--overwrite`.
 
