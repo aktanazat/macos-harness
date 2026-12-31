@@ -422,24 +422,28 @@ def _write(context: object, text: str, x: float, y: float) -> None:
 
 def overview(pictures: Sequence[tuple[str, Path]], folder: Path) -> list[Path]:
     """Sheets of whole windows, named, two by two so that their words read."""
-    out = []
-    wide = (_SHEET_WIDTH - 30) // 2
-    for start in range(0, len(pictures), 4):
-        cells = [(name, load(path)) for name, path in pictures[start:start + 4]]
-        rows = [cells[index:index + 2] for index in range(0, len(cells), 2)]
-        tall = [max(_height(image, wide) for _, image in row) + 40 for row in rows]
-        context = _canvas(sum(tall))
-        top = float(sum(tall))
-        for row, height in zip(rows, tall, strict=True):
-            for at, (name, image) in enumerate(row):
-                left = 10 + at * (wide + 10)
-                _write(context, name, left, top - 22)
-                Quartz.CGContextDrawImage(context, Quartz.CGRectMake(left, top - 32 - _height(image, wide), wide, _height(image, wide)), image)
-            top -= height
-        path = folder / f"screens-{len(out) + 1}.png"
-        capture.write_png(Quartz.CGBitmapContextCreateImage(context), path)
-        out.append(path)
-    return out
+    return [
+        grid(pictures[start:start + 4], folder / f"screens-{start // 4 + 1}.png", columns=2)
+        for start in range(0, len(pictures), 4)
+    ]
+
+
+def grid(pictures: Sequence[tuple[str, Path]], path: Path, *, columns: int) -> Path:
+    """One sheet of ``pictures`` in rows of ``columns``, each under its name, at ``path``."""
+    wide = (_SHEET_WIDTH - 10 * (columns + 1)) // columns
+    cells = [(name, load(picture)) for name, picture in pictures]
+    rows = [cells[index:index + columns] for index in range(0, len(cells), columns)]
+    tall = [max(_height(image, wide) for _, image in row) + 40 for row in rows]
+    context = _canvas(sum(tall))
+    top = float(sum(tall))
+    for row, height in zip(rows, tall, strict=True):
+        for at, (name, image) in enumerate(row):
+            left = 10 + at * (wide + 10)
+            _write(context, name, left, top - 22)
+            Quartz.CGContextDrawImage(context, Quartz.CGRectMake(left, top - 32 - _height(image, wide), wide, _height(image, wide)), image)
+        top -= height
+    capture.write_png(Quartz.CGBitmapContextCreateImage(context), path)
+    return path
 
 
 def _height(image: object, wide: int) -> int:

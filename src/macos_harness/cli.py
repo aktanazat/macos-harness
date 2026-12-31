@@ -502,6 +502,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "file-info", parents=[errors], help="print one file's Spotlight metadata as JSON"
     )
     file_info.add_argument("path")
+    photos = subparsers.add_parser(
+        "photos", parents=[errors],
+        help="list photos of the Photos library by date and person, picture them on sheets, or copy them out",
+    )
+    photos.add_argument("name", nargs="*", help="only these, as IMG_4284")
+    photos.add_argument("--since", help="taken on or after this local date or time, as 2026-12-29")
+    photos.add_argument("--until", help="taken on or before this date, or before this time")
+    photos.add_argument("--person", help="with a face Photos knows by this name")
+    photos.add_argument("--sheet", type=Path, help="picture them, named, eight to a PNG, here and numbered beside it")
+    photos.add_argument("--export", type=Path, metavar="DIR", help="copy them into this folder, from iCloud where need be")
+    photos.add_argument("--jpeg", action="store_true", help="with --export: HEIC becomes JPEG")
     shortcuts = subparsers.add_parser(
         "shortcuts", parents=[errors],
         help="list shortcuts as JSON lines, or run one by name with no window",
@@ -811,6 +822,21 @@ def main(argv: list[str] | None = None) -> int:
             from .data import AppData
 
             print(json.dumps(AppData().file_info(args.path), indent=2, ensure_ascii=False))
+            result = 0
+            return result
+        if args.command == "photos":
+            from .photos import Photos, sheets
+
+            library = Photos()
+            shown = library.find(since=args.since, until=args.until, person=args.person, names=args.name)
+            synced = library.last_sync()
+            print(f"{len(shown)} found; last synced with iCloud {synced:%Y-%m-%d %H:%M}" if synced else f"{len(shown)} found")
+            for photo in shown:
+                print(photo)
+            for path in sheets(shown, args.sheet.expanduser()) if args.sheet else ():
+                print(path)
+            for path in library.export(shown, args.export, jpeg=args.jpeg) if args.export else ():
+                print(path)
             result = 0
             return result
         if args.command == "shortcuts":
