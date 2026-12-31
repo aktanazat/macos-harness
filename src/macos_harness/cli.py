@@ -596,13 +596,16 @@ def _print_json_line(payload: Mapping[str, object], *, file: TextIO) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv == ["-"]:
+        # As python reads it: the program is on stdin, which is the default here.
+        raw_argv = []
     if argv is None:
         from .spare import run_in_spare
 
-        status = run_in_spare(sys.argv[1:])
+        status = run_in_spare(raw_argv)
         if status is not None:
             return status
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = _build_parser()
     args = parser.parse_args(raw_argv)
     if args.code is not None and args.command is not None:

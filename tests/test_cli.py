@@ -388,6 +388,15 @@ def test_c_runs_one_line_with_the_stdin_namespace() -> None:
     assert result.stdout == "{} Path present\n"
 
 
+def test_a_dash_runs_the_program_on_stdin_as_python_reads_it() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "macos_harness.cli", "-"],
+        input="print('ran')", text=True, capture_output=True, timeout=30, check=False,
+    )
+
+    assert (result.returncode, result.stdout) == (0, "ran\n"), result.stderr
+
+
 def test_c_with_a_subcommand_is_refused_before_running() -> None:
     result = _harness("-c", "print('ran')", "skill")
 
