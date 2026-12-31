@@ -6,6 +6,7 @@ that touch no app, so none needs a permission or a window.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -26,6 +27,7 @@ import Quartz
 
 import macos_harness
 from macos_harness import capture, client, worker
+from macos_harness import service as service_module
 from macos_harness.errors import ErrorCode, MacOSError
 from macos_harness.state import AppState, Read, build_lines
 
@@ -949,3 +951,40 @@ def test_clean_temp_screenshots_removes_expired_screenshot_dirs_and_preserves_st
     assert lock_file.exists()
     # Non-existent temp_dir must not raise UnboundLocalError.
     _clean_temp_screenshots(tmp_path / "does-not-exist", max_age_s=3600.0)
+
+
+@pytest.mark.parametrize(("verb", "args", "asks", "opened", "stopped"), [
+    pytest.param("state", {}, "“agent-screen” would like to access your Photo Library.", 1.0, True, id="raised by the call"),
+    pytest.param("data", {"action": "query_sqlite"}, "“agent-screen” would like to access your Photo Library.", -60.0, True, id="open from an earlier read"),
+    pytest.param("data", {"action": "wait_file"}, "“agent-screen” would like to access your Photo Library.", -60.0, False, id="open while a file is awaited"),
+    pytest.param("state", {}, "“zoom.us” would like to access the microphone.", 1.0, False, id="another app's"),
+])
+def test_a_call_that_macos_holds_up_for_a_permission_ends_with_what_it_asks(
+    verb: str, args: dict[str, str], asks: str, opened: float, stopped: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read of the Photos library hung for good behind a prompt no agent could see."""
+    monkeypatch.setattr(service_module, "_PROMPT_SECONDS", 0.01)
+    monkeypatch.setattr(service_module, "system_prompts", lambda: [
+        {"window_id": 5, "owner": "UserNotificationCenter", "since": time.time() + opened},
+        {"window_id": 6, "owner": "SecurityAgent", "since": time.time() + opened},
+    ])
+    read: list[int] = []
+
+    async def prompt(_self: object, window_id: int) -> str:
+        read.append(window_id)
+        return asks
+
+    monkeypatch.setattr(service_module.Service, "prompt", prompt)
+
+    class Held:
+        async def ask(self, _request: dict[str, object]) -> dict[str, object]:
+            await asyncio.sleep(0.2)
+            return {"ok": True}
+
+    call = service_module.Service().asked(Held(), {"verb": verb, "args": args})
+    if stopped:
+        with pytest.raises(service_module._NeedsPermission, match="Photo Library"):
+            asyncio.run(call)
+    else:
+        assert asyncio.run(call) == {"ok": True}
+    assert 6 not in read, "a password prompt is the person's alone"

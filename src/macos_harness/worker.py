@@ -1000,14 +1000,9 @@ class Filming:
 
 def prompts() -> list[str]:
     """The system prompts agent-screen flagged and still shows, which often
-    explain why nothing moved. A list its writer left behind says nothing."""
-    try:
-        listed = json.loads(Path("~/.agent-display/popups.json").expanduser().read_text())
-        os.kill(int(listed["companion_pid"]), 0)
-        # A prompt on his screen that no agent raised is his business alone.
-        found = [each for each in listed["popups"] if each["display"] or each["agent_app_pid"]]
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
+    explain why nothing moved."""
+    # A prompt on his screen that no agent raised is his business alone.
+    found = [each for each in client.system_prompts() if each["display"] or each["agent_app_pid"]]
     return [
         f"A system prompt is open: {each['owner']} {json.dumps(each['title'] or 'untitled')} "
         f"(window_id {each['window_id']}); mac_see of {EVERYTHING} with that window_id shows it."

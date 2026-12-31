@@ -31,7 +31,7 @@ import objc
 
 from . import capture
 from ._paths import config_dir
-from .client import RESTARTING, socket_path
+from .client import RESTARTING, socket_path, system_prompts
 from .errors import ErrorCode, MacOSError
 from .tools import TOOLS
 
@@ -100,6 +100,25 @@ def _runs(pid: int) -> bool:
 
 def _error(message: str, code: str) -> dict[str, object]:
     return {"ok": False, "error": {"code": code, "message": message}, "receipt": None, "text": message}
+
+
+# How long a call runs before the service looks for a prompt that holds it up.
+_PROMPT_SECONDS = 5.0
+# What macOS calls this service in its prompts: the app that started it.
+_ASKS_AS = "agent-screen"
+# The process that shows permission prompts; passwords are asked by others, and are nobody's business here.
+_PROMPTER = "UserNotificationCenter"
+
+
+def _guarded(request: dict[str, object]) -> bool:
+    """Whether a call reads other apps' files or scripts them, and waits for nothing else."""
+    if request.get("verb") == "data":
+        return not str((request.get("args") or {}).get("action")).startswith("wait")
+    return request.get("verb") in ("script", "shortcut")
+
+
+class _NeedsPermission(Exception):
+    """macOS asks the person whether a call may go on."""
 
 
 # Seconds a cancelled worker gets to put things back; a tour cut short starts
@@ -216,7 +235,7 @@ class Service:
                     lane.worker = await self.next_worker()
                 worker = lane.worker
                 try:
-                    return await worker.ask(request)
+                    return await self.asked(worker, request)
                 except (ConnectionError, ValueError) as exc:
                     # Its pipe may still hold part of this reply, which the next call would take for its own.
                     lane.worker = None
@@ -225,6 +244,10 @@ class Service:
                         f"The worker for this app ended during {request.get('verb')} ({exc}). Whether input was "
                         "sent is unknown; read the app before trying again.", "service.worker",
                     )
+                except _NeedsPermission as exc:
+                    lane.worker = None
+                    await worker.end()
+                    return _error(str(exc), "service.permission")
                 except asyncio.CancelledError:
                     lane.worker = None
                     await asyncio.shield(worker.end())
@@ -232,6 +255,47 @@ class Service:
         finally:
             lane.waiting -= 1
             lane.used = time.monotonic()
+
+    async def asked(self, worker: Worker, request: dict[str, object]) -> dict[str, object]:
+        """The worker's reply. A call macOS holds up to ask whether this
+        service may do it never replies, and its agent cannot see the prompt:
+        one still running once such a prompt is open ends with what it asks."""
+        began = time.time()
+        asking = asyncio.create_task(worker.ask(request))
+        try:
+            while not (await asyncio.wait({asking}, timeout=_PROMPT_SECONDS))[0]:
+                # A prompt from before the call holds up only what reads files or scripts apps.
+                since = 0.0 if _guarded(request) else began
+                for prompt in system_prompts():
+                    if prompt["owner"] != _PROMPTER or prompt["since"] < since:
+                        continue
+                    said = await self.prompt(prompt["window_id"])
+                    if f"“{_ASKS_AS}”" in said and not asking.done():
+                        raise _NeedsPermission(
+                            f"macOS holds up this {request.get('verb')} call until its prompt is answered, so the "
+                            "call was stopped. Whether to allow it is the person's; the prompt stays open. Call "
+                            f"again once it is answered.\n{said}"
+                        )
+            return asking.result()
+        finally:
+            if not asking.done():
+                asking.cancel()
+                with contextlib.suppress(asyncio.CancelledError, ConnectionError):
+                    await asking
+
+    async def prompt(self, window_id: int) -> str:
+        """What the permission prompt in ``window_id`` says, with its buttons."""
+        worker = await self.next_worker()
+        try:
+            reply = await worker.ask({
+                "op": "tool", "verb": "state", "app": _PROMPTER, "agent_id": "macos-harness:prompt",
+                "args": {"window_id": window_id, "diff": False},
+            })
+        except (ConnectionError, ValueError):
+            return ""
+        finally:
+            await worker.end()
+        return str(reply["result"]["text"]) if reply.get("ok") is True else ""
 
     async def retire_idle(self) -> None:
         """End workers, and forget pictures, that nobody has used for a while."""

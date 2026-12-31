@@ -213,6 +213,18 @@ def status() -> dict[str, object]:
     }
 
 
+def system_prompts() -> list[dict[str, object]]:
+    """The windows of macOS's own prompts open now, as agent-screen lists them:
+    ``window_id``, ``owner``, ``title``, ``since`` and whose each is. A list
+    its writer left behind says nothing."""
+    try:
+        listed = json.loads(Path("~/.agent-display/popups.json").expanduser().read_text())
+        os.kill(int(listed["companion_pid"]), 0)
+        return list(listed["popups"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def agents() -> list[dict[str, object]]:
     """Each agent's warm worker in the service, with its app; none without a service."""
     connection = connect()
