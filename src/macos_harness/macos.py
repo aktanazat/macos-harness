@@ -329,16 +329,85 @@ def _ships_electron(executable: Path) -> bool:
     return (executable.parent.parent / "Frameworks" / "Electron Framework.framework").is_dir()
 
 
+_ELECTRON_CACHE: dict[tuple[int, int], bool] = {}
+_CHROMIUM_CACHE: dict[tuple[int, int], bool] = {}
+_ENHANCED_CACHE: dict[tuple[int, int], float] = {}
+_RESUME_CACHE: dict[tuple[int, int], float] = {}
+_VALUELESS_ROLES = frozenset({
+    "AXApplication", "AXWindow", "AXSheet", "AXDrawer", "AXGroup", "AXSplitGroup",
+    "AXScrollArea", "AXLayoutArea", "AXToolbar", "AXTabGroup", "AXTable", "AXOutline",
+    "AXList", "AXBrowser", "AXColumn", "AXMenuBar", "AXMenuBarItem", "AXMenu",
+    "AXImage", "AXGrowArea", "AXMatte", "AXRuler", "AXPopover",
+})
+
+
+def _safe_start_us(pid: int) -> int:
+    try:
+        return _process_start_us(pid)
+    except MacOSError:
+        return 0
+
+
+def _pid_exe_path(pid: int) -> str | None:
+    if _process_path is None:
+        return None
+    buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
+    if _process_path(pid, buffer, len(buffer)) <= 0:
+        return None
+    return os.fsdecode(buffer.value)
+
+
 def _runs_electron(pid: int) -> bool:
     """Whether ``pid`` runs from an app bundle that ships Electron, by the
     kernel's executable path: AppKit's pid lookup misses apps launched a
     moment ago."""
-    if _process_path is None:
+    start_us = _safe_start_us(pid)
+    key = (pid, start_us)
+    if start_us > 0 and key in _ELECTRON_CACHE:
+        return _ELECTRON_CACHE[key]
+    raw = _pid_exe_path(pid)
+    if raw is None:
         return False
-    buffer = ctypes.create_string_buffer(4096)  # PROC_PIDPATHINFO_MAXSIZE
-    if _process_path(pid, buffer, len(buffer)) <= 0:
-        return False
-    return _ships_electron(Path(os.fsdecode(buffer.value)))
+    result = _ships_electron(Path(raw))
+    if start_us > 0:
+        if len(_ELECTRON_CACHE) >= 128:
+            _ELECTRON_CACHE.clear()
+        _ELECTRON_CACHE[key] = result
+    return result
+
+
+def _ships_chromium_framework(executable: Path) -> bool:
+    """Whether ``executable`` sits in an app bundle that embeds Chromium (CEF / QtWebEngine)."""
+    frameworks = executable.parent.parent / "Frameworks"
+    return (
+        (frameworks / "Chromium Embedded Framework.framework").is_dir()
+        or (frameworks / "QtWebEngineCore.framework").is_dir()
+    )
+
+
+def _is_chromium_app(pid: int) -> bool:
+    """Whether ``pid`` is Chromium/Electron/CEF-based (or unknown/unresolvable,
+    so we conservatively keep the async hit-test refresh)."""
+    start_us = _safe_start_us(pid)
+    key = (pid, start_us)
+    if start_us > 0 and key in _CHROMIUM_CACHE:
+        return _CHROMIUM_CACHE[key]
+    raw = _pid_exe_path(pid)
+    if raw is None:
+        return True
+    if _runs_electron(pid) or _ships_chromium_framework(Path(raw)):
+        result = True
+    else:
+        lowered = raw.casefold()
+        result = any(
+            token in lowered
+            for token in ("chromium", "chrome", "helium", "brave", "arc.app", "edge", "vivaldi", "opera", "dia.app", "comet")
+        )
+    if start_us > 0:
+        if len(_CHROMIUM_CACHE) >= 128:
+            _CHROMIUM_CACHE.clear()
+        _CHROMIUM_CACHE[key] = result
+    return result
 
 
 _AX_SUCCESS = 0
@@ -1029,14 +1098,25 @@ def _resume(pid: int, acting: Path = _ACTING) -> None:
     first in ``acting``, the folder the companion keeps, tells it an agent
     is about to act on ``pid``, so a pause it takes meanwhile undoes
     itself; without that folder no companion pauses."""
-    with suppress(OSError):
-        fd = os.open(acting / str(pid), os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
-        try:
-            os.utime(fd)
-        finally:
-            os.close(fd)
+    start_us = _safe_start_us(pid) if acting == _ACTING else 0
+    now = time.monotonic()
+    key = (pid, start_us)
+    cached = _RESUME_CACHE.get(key)
+    if start_us > 0 and cached is not None and (now - cached) < 1.5:
+        return
+    if acting.is_dir():
+        with suppress(OSError):
+            fd = os.open(acting / str(pid), os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.utime(fd)
+            finally:
+                os.close(fd)
     with suppress(OSError):
         os.kill(pid, signal.SIGCONT)
+    if start_us > 0:
+        if len(_RESUME_CACHE) >= 128:
+            _RESUME_CACHE.clear()
+        _RESUME_CACHE[key] = now
 
 
 def _typing_chunks(text: str, *, packed: bool) -> Iterator[str]:
@@ -2591,14 +2671,26 @@ class MacOS:
                 raise _ax_error("Set AX messaging timeout", error, pid=pid)
         if not enhance:
             return root
+        start_us = _safe_start_us(pid)
+        key = (pid, start_us)
+        now = time.monotonic()
+        cached = _ENHANCED_CACHE.get(key)
+        if start_us > 0 and cached is not None and (now - cached) < 30.0:
+            return root
         error, enhanced = AS.AXUIElementCopyAttributeValue(
             root, "AXEnhancedUserInterface", None
         )
-        if error == _AX_SUCCESS and not enhanced:
-            AS.AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface", True)
+        ok = error == _AX_SUCCESS
+        if ok and not enhanced:
+            set_err = AS.AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface", True)
+            ok = set_err == _AX_SUCCESS
             if _runs_electron(pid):
                 AS.AXUIElementSetAttributeValue(root, "AXManualAccessibility", True)
             time.sleep(0.05)
+        if ok and start_us > 0:
+            if len(_ENHANCED_CACHE) >= 128:
+                _ENHANCED_CACHE.clear()
+            _ENHANCED_CACHE[key] = now
         return root
 
     @staticmethod
@@ -2690,6 +2782,8 @@ class MacOS:
             return raw, {}
         unread = {name: raw.failures[name] for name in _FOCUS_IDENTITY_ATTRIBUTES if name in raw.failures}
         if not unread and not _secure(raw):
+            if sensitive == ("AXValue",) and raw.get("AXRole") in _VALUELESS_ROLES:
+                return raw, unread
             values = self._copy_attributes(element, sensitive)
             raw.update(values)
             raw.failures.update(values.failures)
@@ -2897,6 +2991,10 @@ class MacOS:
         }
 
         batch_attributes, value_attributes = _guarded_reads(requested_attributes)
+        child_batch_attributes = tuple(a for a in batch_attributes if a != "AXWindows")
+        requested_set = set(requested_attributes)
+        active_mapping = tuple((src, dst) for src, dst in _AX_NODE_MAPPING.items() if src in requested_set)
+        extra_names = tuple(name for name in requested_attributes if name not in standard_attributes)
 
         # Depth-first in document order, on an explicit stack so a tree of
         # any depth walks without running out of Python's recursion.
@@ -2913,7 +3011,9 @@ class MacOS:
                 continue
             seen.add(element)
 
-            raw, failures = self._read_guarded(element, batch_attributes, value_attributes)
+            raw, failures = self._read_guarded(
+                element, batch_attributes if depth == 0 else child_batch_attributes, value_attributes
+            )
             if not raw.conclusive:
                 failures.update(
                     (name, error) for name, error in raw.failures.items() if _hides_match(error)
@@ -2940,19 +3040,19 @@ class MacOS:
                 "depth": depth,
                 "role": self._lenient_json(raw, "AXRole", non_finite),
             }
-            for source, target in _AX_NODE_MAPPING.items():
+            for source, target in active_mapping:
                 value = self._lenient_json(raw, source, non_finite)
                 if value not in (None, "", [], {}):
                     node[target] = value
-            extra = {
-                name: value
-                for name in requested_attributes
-                if name not in standard_attributes
-                for value in (self._lenient_json(raw, name, non_finite),)
-                if value not in (None, "", [], {})
-            }
-            if extra:
-                node["attributes"] = extra
+            if extra_names:
+                extra = {
+                    name: value
+                    for name in extra_names
+                    for value in (self._lenient_json(raw, name, non_finite),)
+                    if value not in (None, "", [], {})
+                }
+                if extra:
+                    node["attributes"] = extra
             if non_finite:
                 node["non_finite"] = non_finite
             if include_actions:
@@ -3148,10 +3248,14 @@ class MacOS:
         complete = not (snapshot.node_cut or snapshot.depth_cut or snapshot.unread)
         with Memory.locked(*place) as memory:
             held = memory.window(window_key)
+            prev_next_id = memory.next_id
+            prev_ids_len = len(held.ids)
             lines, offscreen, memory.next_id, slots = build_lines(
                 snapshot.nodes, held.ids, memory.next_id, frame, held.slots if complete else {}, window_key,
                 unread=snapshot.unread, cut=snapshot.node_cut,
             )
+            if memory.next_id != prev_next_id or len(held.ids) != prev_ids_len:
+                held.dirty = True
             previous = held.look
             seen, known, typed = memory.seen(window_key), held.marks, frozenset(held.typed)
         header = f"{info['name']} window {json.dumps(shown_title, ensure_ascii=False)}" + (
@@ -5381,10 +5485,14 @@ class MacOS:
         element = self._element(element_index)
         normalized = _ACTION_ALIASES.get(action.casefold(), action)
         pid = self._element_pid(element_index)
+        role_before = (
+            self._copy_attribute(element, "AXRole")
+            if normalized == "AXPress" and self._is_ax_element(element)
+            else None
+        )
         if normalized == "AXShowMenu" or (
             normalized == "AXPress"
-            and self._is_ax_element(element)
-            and self._copy_attribute(element, "AXRole") in _MENU_ROLES
+            and role_before in _MENU_ROLES
             and not self._page_draws_menu(element)
         ):
             self._await_person_pause("opening a menu")
@@ -5402,11 +5510,22 @@ class MacOS:
             element.client.perform(element, normalized)
             self._pulse_element_pointer(marked and normalized == "AXPress")
             return performed()
+        # Fast path: try standard AXPress directly without paying an extra CopyActionNames Mach IPC first.
+        fast_error: int | None = None
+        fast_marked = False
+        if normalized == "AXPress":
+            fast_marked = self._show_element_pointer(pointer_ref)
+            error = AS.AXUIElementPerformAction(element, normalized)
+            if error == _AX_SUCCESS or (role_before is not None and self._gone_after_action(element, error)):
+                self._pulse_element_pointer(fast_marked)
+                return performed()
+            fast_error = error
         available = self._actions(element)
         if normalized not in available:
             named = [item for item in available if _action_name(item).casefold() == normalized.casefold()]
             if len(named) == 1:
                 normalized = named[0]
+                fast_error = None
         if normalized not in available:
             button = self._action_button(element, normalized)
             if button is None:
@@ -5420,13 +5539,21 @@ class MacOS:
                     },
                 )
             element, normalized = button, "AXPress"
+            fast_error = None
+            fast_marked = False
             if self._overlay.identity is not None:
                 pointer_ref = self._remember_element(element)
-        marked = self._show_element_pointer(pointer_ref)
-        error = AS.AXUIElementPerformAction(element, normalized)
-        if error == _AX_SUCCESS or self._gone_after_action(element, error):
-            self._pulse_element_pointer(marked and normalized == "AXPress")
-            return performed()
+        if fast_error is not None:
+            error = fast_error
+            if self._gone_after_action(element, error):
+                self._pulse_element_pointer(fast_marked)
+                return performed()
+        else:
+            marked = fast_marked or self._show_element_pointer(pointer_ref)
+            error = AS.AXUIElementPerformAction(element, normalized)
+            if error == _AX_SUCCESS or self._gone_after_action(element, error):
+                self._pulse_element_pointer(marked and normalized == "AXPress")
+                return performed()
         hints = []
         if error == AS.kAXErrorCannotComplete:
             hints.append(
@@ -8679,10 +8806,13 @@ class MacOS:
         aimed = self._element(element)
         if not self._is_ax_element(aimed):
             return
-        self._hit(pid, point)
-        self._pause(_HIT_AGAIN_SECONDS)
         found, hit = self._hit(pid, point)
-        if hit is None or self._within(found, aimed) or self._within(aimed, found) or self._stands_in(found, aimed):
+        matched = hit is None or self._within(found, aimed) or self._within(aimed, found) or self._stands_in(found, aimed)
+        if not matched or _is_chromium_app(pid):
+            self._pause(_HIT_AGAIN_SECONDS)
+            found, hit = self._hit(pid, point)
+            matched = hit is None or self._within(found, aimed) or self._within(aimed, found) or self._stands_in(found, aimed)
+        if matched:
             return
         found_window = self._ax_window_id(self._copy_attribute(found, "AXWindow"))
         if found_window is not None and found_window != window_id:
@@ -8771,7 +8901,7 @@ class MacOS:
                         pid, window, button, event_type, point, gesture, click_state=click_count,
                         flags=modifiers,
                     )
-                    time.sleep(0.03)
+                    time.sleep(0.01 if event_type == down_type else 0.005)
                 self._guard_focus(focus_before, pid, "click")
         self._overlay.click()
         return focus_before is not None and int(focus_before["pid"]) == pid

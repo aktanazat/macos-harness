@@ -71,6 +71,15 @@ def own_agent_display(monkeypatch, tmp_path):
     monkeypatch.setattr(macos_module, "_AGENT_DISPLAY", tmp_path / "agent-display")
 
 
+@pytest.fixture(autouse=True)
+def clear_process_caches() -> None:
+    """Keep per-process caches isolated between tests."""
+    macos_module._ELECTRON_CACHE.clear()
+    macos_module._CHROMIUM_CACHE.clear()
+    macos_module._ENHANCED_CACHE.clear()
+    macos_module._RESUME_CACHE.clear()
+
+
 _HOLD_INPUT = (
     "import fcntl, os, sys\n"
     "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"

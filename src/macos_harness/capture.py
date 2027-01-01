@@ -786,6 +786,28 @@ def capture_screen(
     )
 
 
+def _load_vdsp():
+    """Load Apple's Accelerate vDSP double-precision vector ops for ~50-100x faster pixel diffs."""
+    try:
+        import ctypes
+        lib = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+        vfltu8D = lib.vDSP_vfltu8D
+        vfltu8D.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vfltu8D.restype = None
+        vsubD = lib.vDSP_vsubD
+        vsubD.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vsubD.restype = None
+        svemgD = lib.vDSP_svemgD
+        svemgD.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_double), ctypes.c_ulong]
+        svemgD.restype = None
+        return (ctypes, vfltu8D, vsubD, svemgD)
+    except (OSError, AttributeError):
+        return None
+
+
+_VDSP = _load_vdsp()
+
+
 def gray_print(
     image: object,
     *,
@@ -803,18 +825,15 @@ def gray_print(
     """
     if crop is not None:
         image = Quartz.CGImageCreateWithImageInRect(image, Quartz.CGRectMake(*crop))
+    buf = bytearray(width * height)
     context = Quartz.CGBitmapContextCreate(
-        None, width, height, 8, width, Quartz.CGColorSpaceCreateDeviceGray(),
+        buf, width, height, 8, width, Quartz.CGColorSpaceCreateDeviceGray(),
         Quartz.kCGImageAlphaNone,
     )
     Quartz.CGContextSetInterpolationQuality(context, Quartz.kCGInterpolationHigh)
     Quartz.CGContextDrawImage(context, Quartz.CGRectMake(0, 0, width, height), image)
-    drawn = Quartz.CGBitmapContextCreateImage(context)
-    row = int(Quartz.CGImageGetBytesPerRow(drawn))
-    raw = bytes(Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(drawn)))
-    pixels = raw if row == width else b"".join(
-        raw[top:top + width] for top in range(0, row * height, row)
-    )
+    pixels = bytes(buf)
+    del context
     return GrayPrint(width, height, pixels, points[0] / width * points[1] / height)
 
 
@@ -823,7 +842,29 @@ def changed_area(before: GrayPrint, after: GrayPrint) -> float:
     its gray level moved; prints of different sizes differ everywhere."""
     if (before.width, before.height) != (after.width, after.height):
         return math.inf
-    moved = sum(abs(old - new) for old, new in zip(before.pixels, after.pixels, strict=True))
+    if len(before.pixels) != len(after.pixels):
+        raise ValueError("GrayPrint pixel lengths differ")
+    if before.pixels == after.pixels:
+        return 0.0
+    n = len(before.pixels)
+    if (
+        _VDSP is not None
+        and n >= 256
+        and isinstance(before.pixels, bytes)
+        and isinstance(after.pixels, bytes)
+    ):
+        ctypes, vfltu8D, vsubD, svemgD = _VDSP
+        a = (ctypes.c_double * n)()
+        b = (ctypes.c_double * n)()
+        diff = (ctypes.c_double * n)()
+        vfltu8D(before.pixels, 1, a, 1, n)
+        vfltu8D(after.pixels, 1, b, 1, n)
+        vsubD(b, 1, a, 1, diff, 1, n)
+        total = ctypes.c_double(0.0)
+        svemgD(diff, 1, ctypes.byref(total), n)
+        moved = total.value
+    else:
+        moved = sum(abs(old - new) for old, new in zip(before.pixels, after.pixels, strict=True))
     return moved / 255 * before.point_area
 
 

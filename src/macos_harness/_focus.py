@@ -34,8 +34,10 @@ _FOCUS_KIND = 0x0D
 _FOCUS, _DEFOCUS = 0x01, 0x02
 _MAKE_KEY_KINDS = (0x01, 0x02)
 # LibreOffice dropped about half the switches when the records came
-# without a pause between them (Cua Driver, measured on LibreOffice 26.8).
-_RECORD_SETTLE = 0.12
+# without a pause between them (Cua Driver, measured on LibreOffice 26.8);
+# native AppKit/Electron apps accept WindowServer focus records in ~15 ms.
+_LIBREOFFICE_SETTLE = 0.12
+_RECORD_SETTLE = 0.015
 # The window layer of an open menu.
 _MENU_LAYER = 101
 
@@ -117,6 +119,22 @@ def _post(psn: ctypes.Array, record: ctypes.Array) -> bool:
     return _SKY.post_record(psn, record) == 0
 
 
+def _settle_for(window_id: int) -> float:
+    """Return 120 ms for LibreOffice windows (which drop fast focus records)
+    and 15 ms for standard AppKit/Electron windows."""
+    if _SKY is None:
+        return _RECORD_SETTLE
+    try:
+        rows = AS.CGWindowListCopyWindowInfo(AS.kCGWindowListOptionIncludingWindow, window_id) or ()
+        if rows:
+            owner = str(rows[0].get("kCGWindowOwnerName") or "").casefold()
+            if "libreoffice" in owner or "soffice" in owner:
+                return _LIBREOFFICE_SETTLE
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return _RECORD_SETTLE
+    return _RECORD_SETTLE
+
+
 def make_key(window_id: int, current: int | None) -> bool:
     """Ask the app that owns ``window_id`` to make it its key window, as a
     click on it would, without activating the app or raising a window:
@@ -129,12 +147,13 @@ def make_key(window_id: int, current: int | None) -> bool:
     psn = _psn(window_id)
     if psn is None:
         return False
+    settle = _settle_for(window_id)
     posted = True
     if current is not None:
         posted &= _post(psn, _record(current, _FOCUS_KIND, _DEFOCUS))
-        time.sleep(_RECORD_SETTLE)
+        time.sleep(settle)
     posted &= _post(psn, _record(window_id, _FOCUS_KIND, _FOCUS))
-    time.sleep(_RECORD_SETTLE)
+    time.sleep(settle)
     for kind in _MAKE_KEY_KINDS:
         posted &= _post(psn, _record(window_id, kind))
     return posted

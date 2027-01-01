@@ -77,6 +77,12 @@ class AppChanges:
         self._pid: int | None = None
         self._watch: _Watch | None = None
         self._busy = False
+        self._mode = f"{_MODE}.{id(self)}"
+
+    @property
+    def active(self) -> bool:
+        """Whether an AXObserver is currently attached to a process."""
+        return self._watch is not None
 
     def __enter__(self) -> Self:
         return self
@@ -108,8 +114,18 @@ class AppChanges:
             return
         loop = AS.CFRunLoopGetCurrent()
         source = AS.AXObserverGetRunLoopSource(observer)
-        AS.CFRunLoopAddSource(loop, source, _MODE)
+        AS.CFRunLoopAddSource(loop, source, self._mode)
         self._watch = _Watch(observer, app, tuple(names), loop, source)
+
+    def arm(self) -> None:
+        """Drain any stale queued notifications before a new action begins so a
+        persistent observer can be reused without tearing down and re-adding
+        14 AX notifications on every call."""
+        self._busy = False
+        if self._watch is None:
+            return
+        while AS.CFRunLoopRunInMode(self._mode, 0, True) == AS.kCFRunLoopRunHandledSource:
+            pass
 
     def rest(self, seconds: float, *, at_least: float) -> bool:
         """Sleep ``seconds``, or end sooner, though not before ``at_least``,
@@ -126,14 +142,14 @@ class AppChanges:
         floor = began + min(max(at_least, self._interval / 2) if self._busy else at_least, seconds)
         changed = False
         while (now := time.monotonic()) < floor:
-            if AS.CFRunLoopRunInMode(_MODE, floor - now, True) == AS.kCFRunLoopRunHandledSource:
+            if AS.CFRunLoopRunInMode(self._mode, floor - now, True) == AS.kCFRunLoopRunHandledSource:
                 changed = True
         if not changed and (now := time.monotonic()) < end:
-            changed = AS.CFRunLoopRunInMode(_MODE, end - now, True) == AS.kCFRunLoopRunHandledSource
+            changed = AS.CFRunLoopRunInMode(self._mode, end - now, True) == AS.kCFRunLoopRunHandledSource
         # One burst of notifications wakes one search.
         woke = changed
         while woke:
-            woke = AS.CFRunLoopRunInMode(_MODE, 0, True) == AS.kCFRunLoopRunHandledSource
+            woke = AS.CFRunLoopRunInMode(self._mode, 0, True) == AS.kCFRunLoopRunHandledSource
         self._busy = changed
         return changed
 
@@ -142,7 +158,7 @@ class AppChanges:
         watch, self._watch, self._pid, self._busy = self._watch, None, None, False
         if watch is None:
             return
-        AS.CFRunLoopRemoveSource(watch.loop, watch.source, _MODE)
+        AS.CFRunLoopRemoveSource(watch.loop, watch.source, self._mode)
         for name in watch.names:
             if AS.AXObserverRemoveNotification(watch.observer, watch.app, name) != AS.kAXErrorSuccess:
                 break

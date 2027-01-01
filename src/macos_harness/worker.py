@@ -34,7 +34,7 @@ from typing import Protocol, runtime_checkable
 from . import client
 from ._ax_changes import AppChanges
 from .errors import ErrorCode, MacOSError
-from .macos import MacOS, ServicePictures
+from .macos import MacOS, ServicePictures, _safe_start_us
 from .maps import Arrival, Guide, Look
 from .receipts import (
     OperationError,
@@ -66,7 +66,7 @@ SCRIPTABLE = "This app is scriptable: prefer one mac_script to a series of click
 # sheet or view that animates in follows within a quarter second. An app that
 # then keeps changing, as a playing video does, is read after a second.
 _FIRST_CHANGE = 0.25
-_QUIET = 0.1
+_QUIET = 0.035
 _BUSY = 1.0
 # A line as `state` writes it: its id, role and label, its value, its flags.
 _VALUE = re.compile(r'^([~+]? *\[(\d+)\] \S+(?: "(?:[^"\\]|\\.)*")?(?: placeholder| =)? )?("(?:[^"\\]|\\.)*")(.*)$')
@@ -103,6 +103,8 @@ class Session:
     # Each agent's own MacOS, with the bundle id of an app whose saved flows it was told of.
     told: set[tuple[MacOS, str]] = field(default_factory=set)
     guides: dict[tuple[MacOS, int], Guide] = field(default_factory=dict)
+    # Persistent AXObservers keyed by (pid, start_us) so actions avoid 28 Mach IPCs of observer setup/teardown per call.
+    observers: dict[tuple[int, int], AppChanges] = field(default_factory=dict)
     # Whether each call is a session of its own, which only an agent's saved last look outlives.
     single: bool = False
 
@@ -189,6 +191,7 @@ class Unpicked(MacOSError):
 def held(mac: MacOS, app: str | int, state_id: object, window_id: object = None, states: dict | None = None):
     states = {} if states is None else states
     if window_id not in states:
+        states.clear()
         states[window_id] = mac.state(app, window_id=window_id)
     try:
         return states[window_id][state_id]
@@ -357,6 +360,9 @@ def _validate_step(index: int, step: object) -> tuple[str, dict[str, object], ob
     return op, args, expect
 
 
+_INITIAL_STATE: AppState | None = None
+
+
 def steps(
     mac: MacOS, app: str | int, values: dict[str, object], looks: dict[int, AppState],
 ) -> dict[str, object]:
@@ -365,6 +371,10 @@ def steps(
     calls = []
     fills: set[int] = set()
     states: dict = {}
+    if _INITIAL_STATE is not None:
+        states[None] = _INITIAL_STATE
+        if _INITIAL_STATE.window_id is not None:
+            states[_INITIAL_STATE.window_id] = _INITIAL_STATE
     for index, step in enumerate(values["steps"]):
         op, args, expect = _validate_step(index, step)
         if op not in ACTION_STEP_OPS:
@@ -612,6 +622,7 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
             return observed(
                 mac, app, values.get("window_id"), request.get("after") or "changes",
                 lambda _states: record(mac, recording, app, verb, values, request.get("expect")),
+                session=session,
             )
         except MacOSError as exc:
             if recording.recorder.failed:
@@ -631,6 +642,7 @@ def run(session: Session, request: dict[str, object]) -> dict[str, object]:
             mac, app, values.get("window_id"), after,
             lambda states: act(mac, app, verb, values, request.get("expect"), states),
             partial(learned, session, mac, app),
+            session=session,
         )
     return READS[verb](session, mac, app, values)
 
@@ -730,10 +742,17 @@ ON_ONE_PROCESS = frozenset(
 VERBS = {"menu": "menu_search"}
 
 
+def _app_pid(mac: MacOS, app: str | int) -> int:
+    """Resolve ``app`` to its pid without reparsing Info.plist when already a pid."""
+    return app if isinstance(app, int) and not isinstance(app, bool) else int(mac.status(app)["app"]["pid"])
+
+
 def observed(
     mac: MacOS, app: str | int, window_id: int | None, after: str,
     call: Callable[[dict], dict[str, object]],
     learn: Callable[[object, dict[str, object], object], None] = lambda _before, _reply, _after: None,
+    *,
+    session: Session | None = None,
 ) -> dict[str, object]:
     """Run ``call`` and add what changed in the app to its reply, or to the
     error it raises: a failed input may still have moved something. ``learn``
@@ -748,9 +767,30 @@ def observed(
     filming = Filming.of(mac, window_id, before) if after == "film" else None
     if filming is not None:
         filming.take("before")
-    with AppChanges(_QUIET) as changes:
-        with contextlib.suppress(MacOSError):
-            changes.follow(int(mac.status(app)["app"]["pid"]))
+    pid: int | None = None
+    with contextlib.suppress(MacOSError):
+        pid = _app_pid(mac, app)
+    start_us = _safe_start_us(pid) if pid is not None else 0
+    reused = False
+    if session is not None and not session.single and pid is not None and start_us > 0:
+        key = (pid, start_us)
+        changes = session.observers.get(key)
+        if changes is None:
+            for stale_key in [k for k in session.observers if k[0] == pid]:
+                session.observers.pop(stale_key).close()
+            changes = AppChanges(_QUIET)
+            changes.follow(pid)
+            if changes.active:
+                session.observers[key] = changes
+                reused = True
+        else:
+            reused = True
+            changes.arm()
+    else:
+        changes = AppChanges(_QUIET)
+        if pid is not None:
+            changes.follow(pid)
+    try:
         try:
             reply = call(states)
         except Unpicked as exc:
@@ -762,7 +802,12 @@ def observed(
             raise
         if filming is not None:
             filming.take("just after")
-        settle(changes)
+        receipt = reply.get("receipt")
+        verified = isinstance(receipt, Mapping) and receipt.get("verified") is True
+        settle(changes, verified=verified)
+    finally:
+        if not reused:
+            changes.close()
     if after == "see":
         now = look(mac, app, None)
         same = unchanged(before, now)
@@ -818,10 +863,11 @@ def look(mac: MacOS, app: str | int, window_id: int | None, *, diff: bool = True
         return exc
 
 
-def settle(changes: AppChanges) -> None:
+def settle(changes: AppChanges, *, verified: bool = False) -> None:
     """Rest until the app stops reporting changes."""
     end = time.monotonic() + _BUSY
-    if changes.rest(_FIRST_CHANGE, at_least=0):
+    first = 0.02 if verified else _FIRST_CHANGE
+    if changes.rest(first, at_least=0):
         while time.monotonic() < end and changes.rest(_QUIET, at_least=0):
             pass
 
@@ -903,7 +949,7 @@ def _brief_line(line: str, was: Mapping[int, str]) -> str:
 
 def looked(mac: MacOS, app: str | int, window_id: int) -> bool:
     """Whether this agent has read the whole of a window before."""
-    place = mac._memory_place(int(mac.status(app)["app"]["pid"]))
+    place = mac._memory_place(_app_pid(mac, app))
     with Memory.locked(*place) as memory:
         return memory.window(str(window_id)).look is not None
 
@@ -918,7 +964,7 @@ def glance(mac: MacOS, app: str | int, state: AppState | MacOSError, text: str) 
         if state.lines.get(int(number), "").strip() == line.strip()
     }
     if lines:
-        with Memory.locked(*mac._memory_place(int(mac.status(app)["app"]["pid"]))) as memory:
+        with Memory.locked(*mac._memory_place(_app_pid(mac, app))) as memory:
             memory.glance(str(state.window_id), lines, state.marks)
 
 
@@ -1936,6 +1982,9 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
     if filming is not None:
         filming.take("before")
     looks: dict[int, AppState] = {}
+    global _INITIAL_STATE
+    prev_initial = _INITIAL_STATE
+    _INITIAL_STATE = before if isinstance(before, AppState) else None
     try:
         result = steps(mac, app, values, looks)
     except Unpicked as exc:
@@ -1943,6 +1992,8 @@ def batch(session: Session, mac: MacOS, app: str | int, values: dict[str, object
         named = exc.details.get("window_id")
         exc.changes = repick(before if named is None else look(mac, app, named))
         raise
+    finally:
+        _INITIAL_STATE = prev_initial
     state = look(mac, app, None)
     receipts = result["steps"]["receipts"]
     if isinstance(state, AppState):
@@ -2068,6 +2119,9 @@ def once(line: str) -> int:
     try:
         reply = answer(session, line)
     finally:
+        for observer in session.observers.values():
+            observer.close()
+        session.observers.clear()
         for mac in session.macs.values():
             mac.close()
     print(client.printed(reply))
@@ -2085,6 +2139,9 @@ def main() -> int:
     except KeyboardInterrupt:
         return 130
     finally:
+        for observer in session.observers.values():
+            observer.close()
+        session.observers.clear()
         for mac in session.macs.values():
             mac.close()
     return 0

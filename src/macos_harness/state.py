@@ -833,6 +833,7 @@ class _Window:
     marks: dict[int, str]
     texts: dict[str, JSONValue]
     typed: list[str]
+    dirty: bool = False
 
     @classmethod
     def read(cls, key: str, saved: Mapping[str, JSONValue]) -> _Window:
@@ -872,8 +873,8 @@ class Memory:
         except (OSError, ValueError):
             self.next_id = self._older_next_id()
         self._first_new_id = self.next_id
-        # Each window read this call, with its text as read, to tell a change.
-        self._windows: dict[str, tuple[_Window, str]] = {}
+        # Each window read this call; dirty windows are written once in save() without double-JSON serializing reads.
+        self._windows: dict[str, _Window] = {}
 
     def _older_next_id(self) -> int:
         """The next free id an older harness kept in its one file for this
@@ -908,23 +909,26 @@ class Memory:
                 saved = json.loads((self.directory / "windows" / f"{_digest(key)}.json").read_text())
             except (OSError, ValueError):
                 saved = {}
-            window = _Window.read(key, saved)
-            held = self._windows[key] = (window, window.text())
-        return held[0]
+            held = self._windows[key] = _Window.read(key, saved)
+        return held
 
     def remember(self, window: str, look: Look, slots: Slots, marks: Mapping[int, str]) -> None:
         """Make ``look`` this agent's last whole look at ``window``. A control
         it left outside the window keeps what the agent saw of it before."""
         seen = self.seen(window)
         held = self.window(window)
-        held.marks = {
+        new_marks = {
             **{element_id: held.marks[element_id] for element_id in seen if element_id in held.marks},
             **{element_id: marks[element_id] for element_id, _, out in look if not out},
         }
-        held.look = look
-        held.slots = slots
-        held.glances = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
-        held.typed = []
+        new_glances = {element_id: seen[element_id] for element_id, _, out in look if out and element_id in seen}
+        if held.look != look or held.slots != slots or held.marks != new_marks or held.glances != new_glances or held.typed:
+            held.marks = new_marks
+            held.look = look
+            held.slots = slots
+            held.glances = new_glances
+            held.typed = []
+            held.dirty = True
 
     def typed_into(self, window: str, field: str) -> None:
         """Note that this agent typed into or set ``field`` (`field_key`) of
@@ -932,14 +936,19 @@ class Memory:
         held = self.window(window)
         if field not in held.typed:
             held.typed = [*held.typed, field]
+            held.dirty = True
 
     def glance(self, window: str, lines: Mapping[int, str], marks: Mapping[int, str]) -> None:
         """Make ``lines`` (id to line), with their ``marks``, what this agent
         last saw of those ids in ``window``, until a whole look there shows
         them."""
         held = self.window(window)
-        held.marks = {**held.marks, **{element_id: marks[element_id] for element_id in lines}}
-        held.glances = {**held.glances, **lines}
+        new_marks = {**held.marks, **{element_id: marks[element_id] for element_id in lines}}
+        new_glances = {**held.glances, **lines}
+        if held.marks != new_marks or held.glances != new_glances:
+            held.marks = new_marks
+            held.glances = new_glances
+            held.dirty = True
 
     def seen(self, window: str) -> dict[int, str]:
         """Each id's line as this agent last saw it in ``window``: as its last
@@ -974,18 +983,25 @@ class Memory:
         """Make ``lines`` (id to match) what this agent last saw of each of
         those ids in ``window``; ids not among them keep what it saw before."""
         held = self.window(window)
-        held.texts = {**held.texts, **lines}
+        new_texts = {**held.texts, **lines}
+        if held.texts != new_texts:
+            held.texts = new_texts
+            held.dirty = True
 
     def save(self) -> None:
         """Write the windows this call changed, a record for each id it
         handed out, and the next free id."""
         index: int | None = None
         try:
-            for held, was in self._windows.values():
-                text = held.text()
-                if text == was:
+            for held in self._windows.values():
+                has_new_ids = self.next_id != self._first_new_id and any(
+                    element_id >= self._first_new_id for element_id in held.ids.values()
+                )
+                if not held.dirty and not has_new_ids:
                     continue
+                text = held.text()
                 _replace(self.directory / "windows" / f"{_digest(held.key)}.json", text)
+                held.dirty = False
                 record = f"{_digest(held.key)}\n".encode()
                 for element_id in held.ids.values():
                     if element_id >= self._first_new_id:
