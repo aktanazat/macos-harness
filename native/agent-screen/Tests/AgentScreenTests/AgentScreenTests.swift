@@ -789,4 +789,27 @@ final class FrontRulesTests: XCTestCase {
     XCTAssertEqual(FocusEvent.latest(Substring(text), 5).map(\.app), ["Safari", "Helium"])
     XCTAssertEqual(FocusEvent.latest(Substring(text), 1).map(\.time), [3])
   }
+
+  func testHudMessagesDecodeHelloOverviewHandoffAndClear() throws {
+    let hello = HudMessage.decode(Data(#"{"op":"hello","port":37338,"pid":901}"#.utf8))
+    XCTAssertEqual(hello, .hello(port: 37338, pid: 901))
+
+    let handoff = HudMessage.decode(Data(#"{"op":"handoff","port":37338,"tab":148545,"title":"Mercury","url":"https://app.mercury.com/onboarding","why":"Complete KYC selfie","pid":4242}"#.utf8))
+    let expected = BrowserHandoff(port: 37338, tab: 148545, title: "Mercury", url: "https://app.mercury.com/onboarding", why: "Complete KYC selfie", pid: 4242)
+    XCTAssertEqual(handoff, .handoff(expected))
+    XCTAssertEqual(expected.displayTitle, "Mercury — Complete KYC selfie")
+
+    let clear = HudMessage.decode(Data(#"{"op":"handoff_clear","port":37338,"tab":148545}"#.utf8))
+    XCTAssertEqual(clear, .handoffClear(port: 37338, tab: 148545))
+
+    let overviewData = Data(#"{"op":"overview","port":37338,"overview":{"agents":[{"id":"a1","owner":123,"process":"omp","rex":null,"status":"working","last":{"t":1000,"tool":"click","tab":7}}]}}"#.utf8)
+    guard case .overview(let port, let ov)? = HudMessage.decode(overviewData) else {
+      return XCTFail("expected overview")
+    }
+    XCTAssertEqual(port, 37338)
+    XCTAssertEqual(ov.agents.count, 1)
+    XCTAssertEqual(ov.agents[0].id, "a1")
+
+    XCTAssertNil(HudMessage.decode(Data(#"{"op":"unknown","port":37338}"#.utf8)))
+  }
 }

@@ -69,6 +69,73 @@ public struct BrowserOverview: Decodable, Equatable, Sendable {
   }
 }
 
+/// An active handoff window pushed over `hud.sock` by a browser-harness daemon.
+public struct BrowserHandoff: Codable, Equatable, Sendable {
+  public let port: Int
+  public let tab: Int
+  public let title: String
+  public let url: String
+  public let why: String?
+  public let pid: pid_t?
+
+  public init(port: Int, tab: Int, title: String, url: String, why: String? = nil, pid: pid_t? = nil) {
+    self.port = port
+    self.tab = tab
+    self.title = title
+    self.url = url
+    self.why = why
+    self.pid = pid
+  }
+
+  public var displayTitle: String {
+    let site = URL(string: url)?.host?.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
+    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let head = !cleanTitle.isEmpty ? cleanTitle : (site ?? "Browser handoff")
+    if let why = why?.trimmingCharacters(in: .whitespacesAndNewlines), !why.isEmpty {
+      return "\(head) — \(why)"
+    }
+    return head
+  }
+}
+
+/// NDJSON messages pushed by browser-harness daemons to `hud.sock`.
+public enum HudMessage: Equatable, Sendable {
+  case hello(port: Int, pid: pid_t?)
+  case overview(port: Int, overview: BrowserOverview)
+  case handoff(BrowserHandoff)
+  case handoffClear(port: Int, tab: Int)
+
+  private struct Envelope: Decodable {
+    let op: String
+    let port: Int?
+    let pid: pid_t?
+    let tab: Int?
+    let title: String?
+    let url: String?
+    let why: String?
+    let overview: BrowserOverview?
+  }
+
+  public static func decode(_ data: Data) -> HudMessage? {
+    guard let env = try? JSONDecoder().decode(Envelope.self, from: data), let port = env.port else { return nil }
+    switch env.op {
+    case "hello":
+      return .hello(port: port, pid: env.pid)
+    case "overview":
+      guard let overview = env.overview else { return nil }
+      return .overview(port: port, overview: overview)
+    case "handoff":
+      guard let tab = env.tab else { return nil }
+      return .handoff(BrowserHandoff(port: port, tab: tab, title: env.title ?? "", url: env.url ?? "", why: env.why, pid: env.pid))
+    case "handoff_clear":
+      guard let tab = env.tab else { return nil }
+      return .handoffClear(port: port, tab: tab)
+    default:
+      return nil
+    }
+  }
+}
+
 public enum BrowserDaemons {
   /// The daemons' HTTP ports, from the files each keeps in its data folder
   /// (`~/.local/share/browser-harness/spaces-<port>.json`). A port whose daemon is gone refuses

@@ -57,6 +57,7 @@ private func run() -> Never {
       Battery.resumeAll()
       Grabs.sendAllBack()
       Activity.stop()
+      Browsers.stop()
       Popups.stop()
       exit(0)
     }
@@ -67,6 +68,7 @@ private func run() -> Never {
   Grabs.onChange = { Menu.update() }
   Battery.onChange = { Menu.peek.paceChanged() }
   Browsers.onChange = { Menu.peek.browsersChanged() }
+  Browsers.onHandoffChange = { Menu.update() }
   Popups.onChange = {
     Menu.update()
     Menu.peek.popupsChanged()

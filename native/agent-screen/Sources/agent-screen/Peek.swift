@@ -21,6 +21,14 @@ final class PeekWindow: NSObject, NSWindowDelegate {
 
   var isOpen: Bool { panel?.isVisible == true }
 
+  func toggle() {
+    if isOpen {
+      panel?.close()
+    } else {
+      show()
+    }
+  }
+
   func show() {
     let panel = self.panel ?? makePanel()
     self.panel = panel

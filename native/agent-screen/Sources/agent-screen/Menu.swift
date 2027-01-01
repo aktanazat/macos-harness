@@ -8,12 +8,15 @@ import Carbon
 /// is the agents' business; choosing one brings it to his screen.
 enum Menu {
   private static var item: NSStatusItem?
-  private static var hotKey: EventHotKeyRef?
+  private static var hotKeyBack: EventHotKeyRef?
+  private static var hotKeyHandoff: EventHotKeyRef?
+  private static var hotKeyPeek: EventHotKeyRef?
   private static let target = MenuTarget()
   private static let menu = NSMenu()
   private static var needs: [ServerWindow] = []
   private static var prompts: [Popup] = []
   private static var asked: [FocusEvent] = []
+  private static var handoffs: [BrowserHandoff] = []
   static let peek = PeekWindow()
 
   static func install() {
@@ -36,25 +39,42 @@ enum Menu {
     needs = found
     prompts = Popups.flagged
     asked = FrontGuard.waiting()
-    let symbol = found.isEmpty && prompts.isEmpty && asked.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
+    handoffs = Browsers.handoffs
+    let symbol = found.isEmpty && prompts.isEmpty && asked.isEmpty && handoffs.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
     item?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Agents' screen")
       ?? NSImage(systemSymbolName: "display.2", accessibilityDescription: "Agents' screen")
     menu.removeAllItems()
-    menu.addItem(entry("Peek at the Agents' Screen", #selector(MenuTarget.peek)))
+    let peekItem = entry("Peek at the Agents' Screen", #selector(MenuTarget.togglePeek))
+    peekItem.keyEquivalent = "p"
+    peekItem.keyEquivalentModifierMask = [.control, .option, .command]
+    menu.addItem(peekItem)
     let back = entry("Bring My Windows Back", #selector(MenuTarget.bringBack))
     back.keyEquivalent = "b"
     back.keyEquivalentModifierMask = [.control, .option, .command]
     menu.addItem(back)
+    if !handoffs.isEmpty || !found.isEmpty || !asked.isEmpty || !prompts.isEmpty {
+      let jump = entry("Jump to Waiting Handoff", #selector(MenuTarget.jumpToHandoff))
+      jump.keyEquivalent = "h"
+      jump.keyEquivalentModifierMask = [.control, .option, .command]
+      menu.addItem(jump)
+    }
     let grabbed = Grabs.book.grabs.count
     if grabbed > 0 {
       menu.addItem(entry(grabbed == 1 ? "Send Back the Grabbed Window" : "Send Back \(grabbed) Grabbed Windows",
                          #selector(MenuTarget.sendBack)))
     }
-    if !found.isEmpty || !asked.isEmpty {
+    if !handoffs.isEmpty || !found.isEmpty || !asked.isEmpty {
       menu.addItem(.separator())
       let header = NSMenuItem(title: "Waiting on You", action: nil, keyEquivalent: "")
       header.isEnabled = false
       menu.addItem(header)
+      for (i, h) in handoffs.enumerated() {
+        let raw = h.displayTitle
+        let title = raw.count > 60 ? String(raw.prefix(59)) + "…" : raw
+        let m = entry(title, #selector(MenuTarget.openHandoff(_:)))
+        m.tag = i
+        menu.addItem(m)
+      }
       for (i, w) in found.enumerated() {
         let title = w.title.count > 60 ? String(w.title.prefix(59)) + "…" : w.title
         let m = entry(title, #selector(MenuTarget.grabWaiting(_:)))
@@ -117,6 +137,31 @@ enum Menu {
     bringForward(asked[index].pid)
   }
 
+  fileprivate static func openHandoff(_ index: Int) {
+    guard handoffs.indices.contains(index) else { return }
+    let h = handoffs[index]
+    if let pid = h.pid, pid > 0, kill(pid, 0) == 0 {
+      bringForward(pid)
+    } else if let page = Browsers.page(h.port) {
+      NSWorkspace.shared.open(page)
+    }
+  }
+
+  fileprivate static func jumpToNextHandoff() {
+    update()
+    if !handoffs.isEmpty {
+      openHandoff(0)
+    } else if !asked.isEmpty {
+      openAsked(0)
+    } else if !needs.isEmpty {
+      grabWaiting(0)
+    } else if !prompts.isEmpty {
+      showPrompt(0)
+    } else {
+      peek.toggle()
+    }
+  }
+
   /// Brings an app he chose in the companion to the front, past the front guard when one runs.
   static func bringForward(_ pid: pid_t) {
     if FrontSocket.ask(["op": "choose", "pid": Int(pid)])?["shown"] as? Bool != true {
@@ -138,19 +183,43 @@ enum Menu {
 
   private static func registerHotKey() {
     var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-    InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-      DispatchQueue.main.async { Menu.target.bringBack() }
+    InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+      var hotKeyID = EventHotKeyID()
+      if let event, GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                      nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID) == noErr {
+        let id = hotKeyID.id
+        DispatchQueue.main.async {
+          switch id {
+          case 1: Menu.target.bringBack()
+          case 2: Menu.target.jumpToHandoff()
+          case 3: Menu.target.togglePeek()
+          default: break
+          }
+        }
+      }
       return noErr
     }, 1, &spec, nil, nil)
-    let id = EventHotKeyID(signature: OSType(0x4147_4453), id: 1)
-    let status = RegisterEventHotKey(UInt32(kVK_ANSI_B), UInt32(controlKey | optionKey | cmdKey), id,
-                                     GetApplicationEventTarget(), 0, &hotKey)
-    if status != noErr { log("bring-back shortcut unavailable: another app holds Control-Option-Command-B") }
+    let mods = UInt32(controlKey | optionKey | cmdKey)
+    let sig = OSType(0x4147_4453)
+    if RegisterEventHotKey(UInt32(kVK_ANSI_B), mods, EventHotKeyID(signature: sig, id: 1),
+                           GetApplicationEventTarget(), 0, &hotKeyBack) != noErr {
+      log("bring-back shortcut unavailable: another app holds Control-Option-Command-B")
+    }
+    if RegisterEventHotKey(UInt32(kVK_ANSI_H), mods, EventHotKeyID(signature: sig, id: 2),
+                           GetApplicationEventTarget(), 0, &hotKeyHandoff) != noErr {
+      log("handoff shortcut unavailable: another app holds Control-Option-Command-H")
+    }
+    if RegisterEventHotKey(UInt32(kVK_ANSI_P), mods, EventHotKeyID(signature: sig, id: 3),
+                           GetApplicationEventTarget(), 0, &hotKeyPeek) != noErr {
+      log("peek shortcut unavailable: another app holds Control-Option-Command-P")
+    }
   }
 }
 
 private final class MenuTarget: NSObject {
-  @objc func peek() { Menu.peek.show() }
+  @objc func togglePeek() { Menu.peek.toggle() }
+
+  @objc func jumpToHandoff() { Menu.jumpToNextHandoff() }
 
   @objc func bringBack() {
     let n = WindowGuard.bringAllBack()
@@ -163,6 +232,8 @@ private final class MenuTarget: NSObject {
     FrontGuard.isOff.toggle()
     Menu.update()
   }
+
+  @objc func openHandoff(_ sender: NSMenuItem) { Menu.openHandoff(sender.tag) }
 
   @objc func grabWaiting(_ sender: NSMenuItem) { Menu.grabWaiting(sender.tag) }
 
