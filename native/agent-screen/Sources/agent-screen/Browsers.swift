@@ -13,17 +13,31 @@ enum Browsers {
     let agent: String
     /// The name shown, told apart from another session's of the same name.
     let label: String
+    let owner: pid_t?
+    /// Rex tab title when the agent runs inside Rex.
+    let rex: String?
     let status: String
     let last: String?
     let picture: NSImage?
   }
 
+  private struct AgentSignature: Equatable {
+    let port: Int
+    let label: String
+    let owner: pid_t?
+    let rex: String?
+    let status: String
+  }
+
   private(set) static var cards: [Card] = []
   private(set) static var handoffs: [BrowserHandoff] = []
-  /// Called on the main queue when the cards change.
+  /// Called on the main queue when the cards change (including thumbnails).
   static var onChange: () -> Void = {}
+  /// Called on the main queue when active browser agents or their Rex sessions change.
+  static var onAgentsChange: () -> Void = {}
   /// Called on the main queue when active browser handoffs change.
   static var onHandoffChange: () -> Void = {}
+  private static var lastSignature: [AgentSignature] = []
 
   private static let folder = HarnessBrowsers.home.appendingPathComponent(".local/share/browser-harness", isDirectory: true)
   private static var feed = BrowserFeed(started: Date())
@@ -98,6 +112,80 @@ enum Browsers {
 
   /// The harness's own page of its agents, for a click on a card.
   static func page(_ port: Int) -> URL? { URL(string: "http://127.0.0.1:\(port)/agents") }
+
+  /// Activates Rex on the session/tab owning this agent, running CLI lookups off the main thread.
+  static func openInRex(owner: pid_t?, label: String?) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      if let rexBin = findRexBinary() {
+        var focused = false
+        if let owner, owner > 0, kill(owner, 0) == 0,
+           let env = runCapture("/bin/ps", ["-E", "-ww", "-o", "command=", "-p", String(owner)]),
+           let target = RexTarget.parse(psEnvironment: env) {
+          _ = runCapture(rexBin, ["--autostart=false", "do", "session.select", "session_id=\(target.session)"])
+          _ = runCapture(rexBin, ["--autostart=false", "focus", "-s", target.session, target.block])
+          focused = true
+        }
+        if !focused, let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+          if let sessionID = findRexSessionID(rexBin: rexBin, label: label) {
+            _ = runCapture(rexBin, ["--autostart=false", "do", "session.select", "session_id=\(sessionID)"])
+          } else {
+            _ = runCapture(rexBin, ["--autostart=false", "focus", label])
+          }
+        }
+      }
+      DispatchQueue.main.async {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.superlogical.rex").first {
+          Menu.bringForward(app.processIdentifier)
+        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.superlogical.rex") {
+          NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        }
+      }
+    }
+  }
+
+  private static func findRexBinary() -> String? {
+    let home = HarnessBrowsers.home.path
+    let candidates = [
+      "\(home)/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+      "\(home)/.local/bin/rex",
+      "/opt/homebrew/bin/rex",
+      "/usr/local/bin/rex",
+    ]
+    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+  }
+
+  private static func findRexSessionID(rexBin: String, label: String) -> String? {
+    struct List: Decodable {
+      struct Session: Decodable {
+        let session_id: String
+        let label: String
+      }
+      let sessions: [Session]
+    }
+    guard let out = runCapture(rexBin, ["--autostart=false", "session", "ls", "--json"]),
+          let data = out.data(using: .utf8),
+          let list = try? JSONDecoder().decode(List.self, from: data) else { return nil }
+    return list.sessions.first { $0.label == label }?.session_id
+      ?? list.sessions.first { $0.label.caseInsensitiveCompare(label) == .orderedSame }?.session_id
+  }
+
+  private static func runCapture(_ executable: String, _ arguments: [String]) -> String? {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: executable)
+    proc.arguments = arguments
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+    } catch {
+      return nil
+    }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
 
   private static func startPushServer() {
     let path = socketPath
@@ -366,13 +454,21 @@ enum Browsers {
       let (port, overview, agent) = item
       let call = agent.last
       let shared = named.filter { $0 == name }.count > 1
+      let rex = agent.rex?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let rexTitle = (rex?.isEmpty == false) ? rex : nil
       return Card(port: port, agent: name,
                   label: shared ? "\(Labels.displayName(name)) (\(agent.owner.map(String.init) ?? agent.id))" : Labels.displayName(name),
+                  owner: agent.owner,
+                  rex: rexTitle,
                   status: agent.status,
                   last: call.map { BrowserWording.phrase(tool: $0.tool, page: overview.liveTab($0.tab)?.title, failed: $0.failed) },
                   picture: call?.tab.flatMap { pictures[Page(port: port, tab: $0)] })
     }
+    let signature = cards.map { AgentSignature(port: $0.port, label: $0.label, owner: $0.owner, rex: $0.rex, status: $0.status) }
+    let agentsChanged = signature != lastSignature
+    lastSignature = signature
     onChange()
+    if agentsChanged { onAgentsChange() }
   }
 
   /// An agent still at work whose session still runs; a daemon keeps listing an agent whose

@@ -362,6 +362,15 @@ final class BrowserAgentsTests: XCTestCase {
     }
     XCTAssertEqual(BrowserDaemons.ports(in: folder), [37334, 37336])
   }
+
+  func testParsesRexSessionAndBlockFromProcessEnvironment() {
+    let session = "session:01a2d58c-1277-7cc5-89bb-812e5a68511c"
+    let block = "block:01a2d58c-1278-70a7-926f-2226f62e9f5b"
+    let env = "/opt/homebrew/bin/omp --flag PATH=/usr/bin REX_SESSION=\(session) REX_BLOCK=\(block) TERM=xterm-256color"
+    XCTAssertEqual(RexTarget.parse(psEnvironment: env), RexTarget(session: session, block: block))
+    XCTAssertNil(RexTarget.parse(psEnvironment: "/opt/homebrew/bin/omp REX_SESSION=session:bad REX_BLOCK=\(block)"))
+    XCTAssertNil(RexTarget.parse(psEnvironment: "/opt/homebrew/bin/omp REX_SESSION=\(session)"))
+  }
 }
 
 /// macOS's own prompts, which an agent cannot see or answer.
@@ -461,6 +470,13 @@ final class LabelsTests: XCTestCase {
     XCTAssertTrue(Labels.needsUser(title: "omp · authentication"))
     XCTAssertTrue(Labels.needsUser(title: "agent 4, window 1 — Just a moment..."))
     XCTAssertFalse(Labels.needsUser(title: "agent 4, window 1 — The New York Times"))
+  }
+
+  func testSessionNameUsesFolderInParenthesesWithoutMiddot() {
+    XCTAssertEqual(Labels.session(host: "omp", pid: 42, cwd: "/Users/aktan/Developer/macos-harness"), "omp (macos-harness)")
+    XCTAssertEqual(Labels.session(host: "omp", pid: 42, cwd: nil), "omp 42")
+    XCTAssertEqual(Labels.session(host: "omp", pid: 42, cwd: ""), "omp 42")
+    XCTAssertEqual(Labels.session(host: "omp", pid: 42, cwd: "/"), "omp 42")
   }
 
   /// Values from macos_harness.pointer.PointerIdentity(name).color, so an arrow in the peek has

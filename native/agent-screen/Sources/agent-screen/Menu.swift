@@ -17,21 +17,37 @@ enum Menu {
   private static var prompts: [Popup] = []
   private static var asked: [FocusEvent] = []
   private static var handoffs: [BrowserHandoff] = []
+  private static var rexCards: [Browsers.Card] = []
+  private static var pendingUpdate: DispatchWorkItem?
   static let peek = PeekWindow()
 
   static func install() {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    menu.delegate = target
     item.menu = menu
     self.item = item
     registerHotKey()
-    let t = Timer(timeInterval: 15, repeats: true) { _ in update() }
-    t.tolerance = 5
+    let t = Timer(timeInterval: 60, repeats: true) { _ in update() }
+    t.tolerance = 15
     RunLoop.main.add(t, forMode: .common)
     update()
   }
 
+  /// Coalesces rapid event-driven refreshes on the main queue.
+  static func scheduleUpdate() {
+    guard pendingUpdate == nil else { return }
+    let work = DispatchWorkItem {
+      pendingUpdate = nil
+      update()
+    }
+    pendingUpdate = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
+  }
+
   /// Rebuilds the menu and the icon from the windows waiting on him and the grabs.
   static func update() {
+    pendingUpdate?.cancel()
+    pendingUpdate = nil
     let found = windowsOnAgentDisplays().filter { w in
       guard Labels.needsUser(title: w.title), let app = NSRunningApplication(processIdentifier: w.pid) else { return false }
       return WindowGuard.ownedByAgents(app, window: w.id)
@@ -40,28 +56,61 @@ enum Menu {
     prompts = Popups.flagged
     asked = FrontGuard.waiting()
     handoffs = Browsers.handoffs
-    let symbol = found.isEmpty && prompts.isEmpty && asked.isEmpty && handoffs.isEmpty ? "display.2" : "display.trianglebadge.exclamationmark"
-    item?.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Agents' screen")
-      ?? NSImage(systemSymbolName: "display.2", accessibilityDescription: "Agents' screen")
+    rexCards = Browsers.cards.filter { $0.rex != nil }
+    let attentionCount = found.count + handoffs.count + prompts.count + asked.count
+    if let button = item?.button {
+      let symbol = attentionCount == 0 ? "display.2" : "display.trianglebadge.exclamationmark"
+      let desc = attentionCount == 0 ? "Agents' screen" : "Agents' screen (\(attentionCount) waiting)"
+      button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: desc)
+        ?? NSImage(systemSymbolName: "display.2", accessibilityDescription: desc)
+      if attentionCount > 0 {
+        button.imagePosition = .imageLeading
+        button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        button.title = " \(attentionCount)"
+        item?.length = NSStatusItem.variableLength
+      } else {
+        button.imagePosition = .imageOnly
+        button.title = ""
+        item?.length = NSStatusItem.squareLength
+      }
+    }
     menu.removeAllItems()
-    let peekItem = entry("Peek at the Agents' Screen", #selector(MenuTarget.togglePeek))
+    let peekItem = entry("Peek at Agents' Screen", #selector(MenuTarget.togglePeek))
     peekItem.keyEquivalent = "p"
     peekItem.keyEquivalentModifierMask = [.control, .option, .command]
     menu.addItem(peekItem)
-    let back = entry("Bring My Windows Back", #selector(MenuTarget.bringBack))
+    let back = entry("Bring Windows Back", #selector(MenuTarget.bringBack))
     back.keyEquivalent = "b"
     back.keyEquivalentModifierMask = [.control, .option, .command]
     menu.addItem(back)
-    if !handoffs.isEmpty || !found.isEmpty || !asked.isEmpty || !prompts.isEmpty {
-      let jump = entry("Jump to Waiting Handoff", #selector(MenuTarget.jumpToHandoff))
+    if attentionCount > 0 {
+      let jump = entry("Open Waiting Handoff", #selector(MenuTarget.jumpToHandoff))
       jump.keyEquivalent = "h"
       jump.keyEquivalentModifierMask = [.control, .option, .command]
       menu.addItem(jump)
     }
     let grabbed = Grabs.book.grabs.count
     if grabbed > 0 {
-      menu.addItem(entry(grabbed == 1 ? "Send Back the Grabbed Window" : "Send Back \(grabbed) Grabbed Windows",
+      menu.addItem(entry(grabbed == 1 ? "Return Grabbed Window" : "Return \(grabbed) Grabbed Windows",
                          #selector(MenuTarget.sendBack)))
+    }
+    if rexCards.count == 1, let rex = rexCards[0].rex {
+      let title = rex.count > 40 ? String(rex.prefix(39)) + "…" : rex
+      let m = entry("Open in Rex: \(title)", #selector(MenuTarget.openRexCard(_:)))
+      m.tag = 0
+      menu.addItem(m)
+    } else if rexCards.count > 1 {
+      let rexItem = NSMenuItem(title: "Open in Rex", action: nil, keyEquivalent: "")
+      let sub = NSMenu()
+      for (i, card) in rexCards.enumerated() {
+        let raw = card.rex ?? card.label
+        let title = raw.count > 50 ? String(raw.prefix(49)) + "…" : raw
+        let m = entry(title, #selector(MenuTarget.openRexCard(_:)))
+        m.tag = i
+        sub.addItem(m)
+      }
+      rexItem.submenu = sub
+      menu.addItem(rexItem)
     }
     if !handoffs.isEmpty || !found.isEmpty || !asked.isEmpty {
       menu.addItem(.separator())
@@ -99,20 +148,26 @@ enum Menu {
       }
     }
     menu.addItem(.separator())
-    let behind = entry("Keep Agents' Apps Behind", #selector(MenuTarget.toggleGuard))
+    let behind = entry("Keep Agent Apps Behind", #selector(MenuTarget.toggleGuard))
     behind.state = FrontGuard.isOff ? .off : .on
     menu.addItem(behind)
-    for e in FrontGuard.latest(5) {
-      let line = NSMenuItem(title: focusTitle(e), action: nil, keyEquivalent: "")
-      line.isEnabled = false
-      line.indentationLevel = 1
-      line.toolTip = e.command
-      menu.addItem(line)
+    let recent = FrontGuard.latest(5)
+    if !recent.isEmpty {
+      let recentItem = NSMenuItem(title: "Recent Focus", action: nil, keyEquivalent: "")
+      let sub = NSMenu()
+      for e in recent {
+        let line = NSMenuItem(title: focusTitle(e), action: nil, keyEquivalent: "")
+        line.isEnabled = false
+        line.toolTip = e.command
+        sub.addItem(line)
+      }
+      recentItem.submenu = sub
+      menu.addItem(recentItem)
     }
     peek.refreshGrabs()
   }
 
-  /// "Helium from omp · browser-harness, 10:14 PM".
+  /// "Helium from omp (browser-harness), 10:14 PM".
   private static func focusTitle(_ e: FocusEvent) -> String {
     let time = Date(timeIntervalSince1970: e.time).formatted(date: .omitted, time: .shortened)
     return "\(e.app) from \(e.session ?? "an agent"), \(time)"
@@ -169,6 +224,12 @@ enum Menu {
     }
   }
 
+  fileprivate static func openRexCard(_ index: Int) {
+    guard rexCards.indices.contains(index) else { return }
+    let card = rexCards[index]
+    Browsers.openInRex(owner: card.owner, label: card.rex)
+  }
+
   fileprivate static func grabWaiting(_ index: Int) {
     guard needs.indices.contains(index) else { return }
     Grabs.grab(needs[index].id, pid: needs[index].pid)
@@ -216,7 +277,9 @@ enum Menu {
   }
 }
 
-private final class MenuTarget: NSObject {
+private final class MenuTarget: NSObject, NSMenuDelegate {
+  func menuWillOpen(_ menu: NSMenu) { Menu.update() }
+
   @objc func togglePeek() { Menu.peek.toggle() }
 
   @objc func jumpToHandoff() { Menu.jumpToNextHandoff() }
@@ -234,6 +297,8 @@ private final class MenuTarget: NSObject {
   }
 
   @objc func openHandoff(_ sender: NSMenuItem) { Menu.openHandoff(sender.tag) }
+
+  @objc func openRexCard(_ sender: NSMenuItem) { Menu.openRexCard(sender.tag) }
 
   @objc func grabWaiting(_ sender: NSMenuItem) { Menu.grabWaiting(sender.tag) }
 

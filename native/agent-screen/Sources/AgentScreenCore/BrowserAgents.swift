@@ -214,3 +214,36 @@ public enum BrowserWording {
     return (failed ? "tried: " : "") + verb + place
   }
 }
+
+/// Rex session and block IDs inherited by an agent's process (`REX_SESSION`, `REX_BLOCK`).
+public struct RexTarget: Equatable, Sendable {
+  public let session: String
+  public let block: String
+
+  public init(session: String, block: String) {
+    self.session = session
+    self.block = block
+  }
+
+  public static func parse(psEnvironment line: String) -> RexTarget? {
+    var session: String?
+    var block: String?
+    for token in line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" }) {
+      if session == nil, token.hasPrefix("REX_SESSION=") {
+        let value = String(token.dropFirst("REX_SESSION=".count))
+        if isValidID(value, prefix: "session:") { session = value }
+      } else if block == nil, token.hasPrefix("REX_BLOCK=") {
+        let value = String(token.dropFirst("REX_BLOCK=".count))
+        if isValidID(value, prefix: "block:") { block = value }
+      }
+      if let session, let block { return RexTarget(session: session, block: block) }
+    }
+    return nil
+  }
+
+  private static func isValidID(_ value: String, prefix: String) -> Bool {
+    guard value.hasPrefix(prefix) else { return false }
+    let tail = value.dropFirst(prefix.count)
+    return tail.count == 36 && tail.allSatisfy { $0.isASCII && ($0.isHexDigit || $0 == "-") }
+  }
+}

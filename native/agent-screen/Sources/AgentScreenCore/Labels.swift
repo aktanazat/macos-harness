@@ -27,11 +27,11 @@ public enum Labels {
   ]
 
   /// A session's name when its agent gave none: the harness and the folder it works in,
-  /// "omp · macos-harness", else the harness and its pid.
+  /// "omp (macos-harness)", else the harness and its pid.
   public static func session(host: String, pid: pid_t, cwd: String?) -> String {
     guard let cwd, !cwd.isEmpty, cwd != "/" else { return "\(host) \(pid)" }
     let folder = (cwd as NSString).lastPathComponent
-    return folder.isEmpty ? "\(host) \(pid)" : "\(host) · \(folder)"
+    return folder.isEmpty ? "\(host) \(pid)" : "\(host) (\(folder))"
   }
 
   /// The name to show for an agent: its `--agent-id` without the session id omp appends

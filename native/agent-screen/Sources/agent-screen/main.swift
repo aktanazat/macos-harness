@@ -71,6 +71,7 @@ private func run() -> Never {
   Grabs.onChange = { Menu.update() }
   Battery.onChange = { Menu.peek.paceChanged() }
   Browsers.onChange = { Menu.peek.browsersChanged() }
+  Browsers.onAgentsChange = { Menu.scheduleUpdate() }
   Browsers.onHandoffChange = { Menu.update() }
   Popups.onChange = {
     Menu.update()

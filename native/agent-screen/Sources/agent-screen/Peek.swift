@@ -9,7 +9,7 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   private let picture = PeekView()
   private let trailView = NSTextView()
   private let sendBack = NSButton(title: "Send Back", target: nil, action: nil)
-  private let hint = NSTextField(labelWithString: "Click a window to bring it to your screen")
+  private let bottomBar = NSStackView()
   private let promptRows = NSStackView()
   private let stream = LiveStream()
   private let browsers = BrowserColumn()
@@ -18,6 +18,20 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   private var arrowNames: Set<String> = []
   private var motionTimer: Timer?
   private var trailDirty = false
+
+  private static let timeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return f
+  }()
+  private static let trailBodyAttrs: [NSAttributedString.Key: Any] = [
+    .font: NSFont.systemFont(ofSize: 12),
+    .foregroundColor: NSColor.labelColor,
+  ]
+  private static let trailDimAttrs: [NSAttributedString.Key: Any] = [
+    .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+    .foregroundColor: NSColor.secondaryLabelColor,
+  ]
 
   var isOpen: Bool { panel?.isVisible == true }
 
@@ -115,7 +129,7 @@ final class PeekWindow: NSObject, NSWindowDelegate {
       label.textColor = .systemOrange
       label.lineBreakMode = .byTruncatingTail
       label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-      let button = PromptButton(title: "Show on My Screen", target: self, action: #selector(showPrompt(_:)))
+      let button = PromptButton(title: "Bring Here", target: self, action: #selector(showPrompt(_:)))
       button.bezelStyle = .rounded
       button.popup = popup
       let row = NSStackView(views: [label, NSView(), button])
@@ -140,7 +154,9 @@ final class PeekWindow: NSObject, NSWindowDelegate {
 
   func refreshGrabs() {
     let n = Grabs.book.grabs.count
-    sendBack.isHidden = n == 0
+    let empty = n == 0
+    sendBack.isHidden = empty
+    bottomBar.isHidden = empty
     sendBack.title = n == 1 ? "Send Back" : "Send Back \(n) Windows"
   }
 
@@ -174,21 +190,22 @@ final class PeekWindow: NSObject, NSWindowDelegate {
       self?.picture.status = Self.words(status)
       if status == .noDisplay { self?.picture.clear() }
     }
+    picture.toolTip = "Click a window to bring it to your screen"
     sendBack.bezelStyle = .rounded
     sendBack.target = self
     sendBack.action = #selector(sendBackClicked)
-    hint.textColor = .secondaryLabelColor
-    hint.font = .systemFont(ofSize: 11)
-    let bar = NSStackView(views: [hint, NSView(), sendBack])
-    bar.orientation = .horizontal
-    bar.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
+    sendBack.isHidden = true
+    bottomBar.orientation = .horizontal
+    bottomBar.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
+    bottomBar.setViews([NSView(), sendBack], in: .leading)
+    bottomBar.isHidden = true
 
     promptRows.orientation = .vertical
     promptRows.alignment = .leading
     promptRows.spacing = 4
     promptRows.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 0, right: 8)
     promptRows.isHidden = true
-    let mac = NSStackView(views: [picture, promptRows, bar])
+    let mac = NSStackView(views: [picture, promptRows, bottomBar])
     mac.orientation = .vertical
     mac.spacing = 0
     picture.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -213,6 +230,9 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     browsers.autoresizingMask = [.width]
     browsers.onClick = { port in
       if let page = Browsers.page(port) { NSWorkspace.shared.open(page) }
+    }
+    browsers.onOpenRex = { card in
+      Browsers.openInRex(owner: card.owner, label: card.rex)
     }
     // A stack drops a hidden view from its layout, so the column takes its room from the
     // picture only while browser agents are active.
@@ -257,20 +277,16 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   private func refreshTrail() {
     guard isOpen else { return }
     let out = NSMutableAttributedString()
-    let time = DateFormatter()
-    time.dateFormat = "HH:mm:ss"
-    let body: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor]
-    let dim: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
-                                              .foregroundColor: NSColor.secondaryLabelColor]
     if Activity.trail.entries.isEmpty {
-      out.append(NSAttributedString(string: "Nothing yet. What agents click and type shows here, newest first.", attributes: dim))
+      out.append(NSAttributedString(string: "No agent activity yet.", attributes: Self.trailDimAttrs))
     }
     for e in Activity.trail.entries {
       let color = agentColor(e.agent)
-      out.append(NSAttributedString(string: "● \(Labels.displayName(e.agent))",
-                                    attributes: [.font: NSFont.boldSystemFont(ofSize: 12), .foregroundColor: color]))
-      out.append(NSAttributedString(string: "  \(time.string(from: e.time))\(e.count > 1 ? "  ×\(e.count)" : "")\n", attributes: dim))
-      out.append(NSAttributedString(string: e.text + "\n\n", attributes: body))
+      out.append(NSAttributedString(string: Labels.displayName(e.agent),
+                                    attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: color]))
+      out.append(NSAttributedString(string: "  \(Self.timeFormatter.string(from: e.time))\(e.count > 1 ? "  ×\(e.count)" : "")\n",
+                                    attributes: Self.trailDimAttrs))
+      out.append(NSAttributedString(string: e.text + "\n\n", attributes: Self.trailBodyAttrs))
     }
     trailView.textStorage?.setAttributedString(out)
     trailView.scrollToBeginningOfDocument(nil)
@@ -343,13 +359,38 @@ func agentColor(_ name: String) -> NSColor {
 }
 
 /// Each active browser agent: its page when the harness has a picture of it, its name, its
-/// last call and, when not simply working, its state. A click opens the harness's agents page.
+/// last call and, when not simply working, its state. A click opens the harness's agents page;
+/// agents running in Rex also offer a one-click jump to their Rex tab.
 final class BrowserColumn: NSView {
+  private struct Layout {
+    let cardRect: CGRect
+    let thumbRect: CGRect?
+    let titleRect: CGRect
+    let chevronRect: CGRect
+    let lastRect: CGRect?
+    let statusRect: CGRect?
+    let rexRect: CGRect?
+  }
+
+  private static let chevronNormal = symbol("chevron.right", weight: .semibold, color: .tertiaryLabelColor)
+  private static let chevronHovered = symbol("chevron.right", weight: .semibold, color: .secondaryLabelColor)
+  private static let rexNormal = symbol("terminal", weight: .medium, color: .secondaryLabelColor)
+  private static let rexHovered = symbol("terminal", weight: .medium, color: .controlAccentColor)
+
+  private static func symbol(_ name: String, weight: NSFont.Weight, color: NSColor) -> NSImage? {
+    let cfg = NSImage.SymbolConfiguration(pointSize: 10, weight: weight)
+      .applying(.init(paletteColors: [color]))
+    return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+  }
+
   var cards: [Browsers.Card] = [] {
     didSet { resize() }
   }
   var onClick: (Int) -> Void = { _ in }
-  private var tops: [CGFloat] = []
+  var onOpenRex: (Browsers.Card) -> Void = { _ in }
+  private var layouts: [Layout] = []
+  private var hoveredIndex: Int?
+  private var hoveredRexIndex: Int?
 
   override var isFlipped: Bool { true }
 
@@ -359,71 +400,195 @@ final class BrowserColumn: NSView {
     if widened { resize() }
   }
 
-  private var inner: CGFloat { max(bounds.width - 20, 40) }
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                   owner: self))
+  }
 
-  private func height(_ card: Browsers.Card) -> CGFloat {
-    var h: CGFloat = 10 + 16
-    if card.picture != nil { h += inner * 10 / 16 + 6 }
-    if let last = card.last { h += text(last, .secondaryLabelColor).boundingRect(with: CGSize(width: inner, height: 60),
-                                                                                  options: .usesLineFragmentOrigin).height + 2 }
-    if card.status != "working" { h += 16 }
-    return h + 10
+  override func resetCursorRects() {
+    super.resetCursorRects()
+    for layout in layouts {
+      addCursorRect(layout.cardRect, cursor: .pointingHand)
+    }
+  }
+
+  private var cardX: CGFloat { 6 }
+  private var cardWidth: CGFloat { max(bounds.width - 12, 56) }
+  private var innerX: CGFloat { cardX + 8 }
+  private var inner: CGFloat { max(cardWidth - 16, 40) }
+
+  private func computeLayouts() -> ([Layout], CGFloat) {
+    var result: [Layout] = []
+    var y: CGFloat = 8
+    let chevronWidth: CGFloat = 14
+    for card in cards {
+      let cardTop = y
+      var cursor = cardTop + 8
+      var thumbRect: CGRect?
+      if card.picture != nil {
+        let r = CGRect(x: innerX, y: cursor, width: inner, height: inner * 10 / 16)
+        thumbRect = r
+        cursor += r.height + 7
+      }
+      let titleRect = CGRect(x: innerX, y: cursor, width: max(inner - chevronWidth - 4, 20), height: 16)
+      let chevronRect = CGRect(x: innerX + inner - chevronWidth, y: cursor + 2, width: chevronWidth, height: 12)
+      cursor += 17
+      var lastRect: CGRect?
+      if let last = card.last {
+        let h = text(last, .secondaryLabelColor).boundingRect(with: CGSize(width: inner, height: 60),
+                                                              options: .usesLineFragmentOrigin).height
+        lastRect = CGRect(x: innerX, y: cursor, width: inner, height: ceil(h))
+        cursor += ceil(h) + 3
+      }
+      var statusRect: CGRect?
+      if card.status != "working" {
+        statusRect = CGRect(x: innerX, y: cursor, width: inner, height: 16)
+        cursor += 17
+      }
+      var rexRect: CGRect?
+      if card.rex != nil {
+        rexRect = CGRect(x: innerX - 4, y: cursor + 1, width: min(inner + 4, 108), height: 20)
+        cursor += 22
+      }
+      let cardRect = CGRect(x: cardX, y: cardTop, width: cardWidth, height: (cursor + 7) - cardTop)
+      result.append(Layout(cardRect: cardRect, thumbRect: thumbRect, titleRect: titleRect, chevronRect: chevronRect,
+                           lastRect: lastRect, statusRect: statusRect, rexRect: rexRect))
+      y = cardRect.maxY + 8
+    }
+    return (result, y)
   }
 
   private func resize() {
-    tops = []
-    var y: CGFloat = 0
-    for card in cards {
-      tops.append(y)
-      y += height(card)
+    let (computed, totalHeight) = computeLayouts()
+    layouts = computed
+    if let hovered = hoveredIndex, hovered >= cards.count {
+      hoveredIndex = nil
+      hoveredRexIndex = nil
     }
-    setFrameSize(NSSize(width: superview?.bounds.width ?? bounds.width, height: max(y, superview?.bounds.height ?? 0)))
+    setFrameSize(NSSize(width: superview?.bounds.width ?? bounds.width, height: max(totalHeight, superview?.bounds.height ?? 0)))
+    window?.invalidateCursorRects(for: self)
     needsDisplay = true
   }
 
-  private func text(_ s: String, _ color: NSColor, bold: Bool = false) -> NSAttributedString {
-    NSAttributedString(string: s, attributes: [.font: bold ? NSFont.boldSystemFont(ofSize: 12) : NSFont.systemFont(ofSize: 11),
+  private func text(_ s: String, _ color: NSColor, weight: NSFont.Weight = .regular, size: CGFloat = 11) -> NSAttributedString {
+    NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight),
                                                .foregroundColor: color])
   }
 
   override func draw(_ dirtyRect: NSRect) {
-    for (card, top) in zip(cards, tops) {
-      var y = top + 10
-      if let picture = card.picture {
-        let rect = CGRect(x: 10, y: y, width: inner, height: inner * 10 / 16)
+    for (index, (card, layout)) in zip(cards, layouts).enumerated() {
+      let isHovered = hoveredIndex == index
+      let isRexHovered = hoveredRexIndex == index
+      if isHovered {
+        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        NSBezierPath(roundedRect: layout.cardRect, xRadius: 8, yRadius: 8).fill()
+      }
+      if let picture = card.picture, let rect = layout.thumbRect {
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).addClip()
+        NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).addClip()
         picture.draw(in: Geometry.aspectFill(picture.size, in: rect), from: .zero, operation: .sourceOver, fraction: 1,
                      respectFlipped: true, hints: nil)
         NSGraphicsContext.restoreGraphicsState()
-        NSColor.separatorColor.setStroke()
-        NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4).stroke()
-        y += rect.height + 6
       }
-      text(card.label, agentColor(card.agent), bold: true)
-        .draw(with: CGRect(x: 10, y: y, width: inner, height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-      y += 16
-      if let last = card.last {
-        let s = text(last, .secondaryLabelColor)
-        let r = s.boundingRect(with: CGSize(width: inner, height: 60), options: .usesLineFragmentOrigin)
-        s.draw(with: CGRect(x: 10, y: y, width: inner, height: r.height), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
-        y += r.height + 2
+      text(card.label, agentColor(card.agent), weight: .semibold, size: 12)
+        .draw(with: layout.titleRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      if let chevron = isHovered ? Self.chevronHovered : Self.chevronNormal {
+        let sz = chevron.size
+        let dest = CGRect(x: layout.chevronRect.maxX - sz.width,
+                          y: layout.chevronRect.midY - sz.height / 2,
+                          width: sz.width, height: sz.height)
+        chevron.draw(in: dest, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
       }
-      if card.status != "working" {
-        text(card.status.prefix(1).uppercased() + card.status.dropFirst(), .systemOrange)
-          .draw(with: CGRect(x: 10, y: y, width: inner, height: 16), options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      if let last = card.last, let rect = layout.lastRect {
+        text(last, .secondaryLabelColor)
+          .draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
       }
-      NSColor.separatorColor.setFill()
-      CGRect(x: 10, y: top + height(card) - 1, width: inner, height: 1).fill()
+      if card.status != "working", let rect = layout.statusRect {
+        text(card.status.prefix(1).uppercased() + card.status.dropFirst(), .systemOrange, weight: .medium)
+          .draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      }
+      if let rexRect = layout.rexRect {
+        if isRexHovered {
+          NSColor.controlAccentColor.withAlphaComponent(0.14).setFill()
+          NSBezierPath(roundedRect: rexRect, xRadius: 5, yRadius: 5).fill()
+        }
+        let tint: NSColor = isRexHovered ? .controlAccentColor : .secondaryLabelColor
+        var x = rexRect.minX + 4
+        if let icon = isRexHovered ? Self.rexHovered : Self.rexNormal {
+          let sz = icon.size
+          let iconRect = CGRect(x: x, y: rexRect.midY - sz.height / 2, width: sz.width, height: sz.height)
+          icon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+          x += sz.width + 4
+        }
+        text("Open in Rex", tint, weight: .medium, size: 11)
+          .draw(with: CGRect(x: x, y: rexRect.minY + 3, width: max(rexRect.maxX - x - 4, 20), height: 14),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+      }
+    }
+  }
+
+  private func hitIndex(at point: NSPoint) -> Int? {
+    layouts.firstIndex { $0.cardRect.contains(point) }
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    let nextCard = hitIndex(at: p)
+    let nextRex = nextCard.flatMap { i in layouts[i].rexRect?.contains(p) == true ? i : nil }
+    if nextCard != hoveredIndex || nextRex != hoveredRexIndex {
+      hoveredIndex = nextCard
+      hoveredRexIndex = nextRex
+      needsDisplay = true
+    }
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    if hoveredIndex != nil || hoveredRexIndex != nil {
+      hoveredIndex = nil
+      hoveredRexIndex = nil
+      needsDisplay = true
     }
   }
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   override func mouseDown(with event: NSEvent) {
-    let y = convert(event.locationInWindow, from: nil).y
-    guard let i = tops.lastIndex(where: { $0 <= y }), i < cards.count else { return }
-    onClick(cards[i].port)
+    let p = convert(event.locationInWindow, from: nil)
+    guard let i = hitIndex(at: p), i < cards.count else { return }
+    if layouts[i].rexRect?.contains(p) == true {
+      onOpenRex(cards[i])
+    } else {
+      onClick(cards[i].port)
+    }
+  }
+
+  override func menu(for event: NSEvent) -> NSMenu? {
+    let p = convert(event.locationInWindow, from: nil)
+    guard let i = hitIndex(at: p), i < cards.count else { return nil }
+    let menu = NSMenu()
+    let openPage = NSMenuItem(title: "Open Agents Page", action: #selector(contextOpenPage(_:)), keyEquivalent: "")
+    openPage.target = self
+    openPage.tag = i
+    menu.addItem(openPage)
+    if cards[i].rex != nil {
+      let openRex = NSMenuItem(title: "Open in Rex", action: #selector(contextOpenRex(_:)), keyEquivalent: "")
+      openRex.target = self
+      openRex.tag = i
+      menu.addItem(openRex)
+    }
+    return menu
+  }
+
+  @objc private func contextOpenPage(_ sender: NSMenuItem) {
+    guard cards.indices.contains(sender.tag) else { return }
+    onClick(cards[sender.tag].port)
+  }
+
+  @objc private func contextOpenRex(_ sender: NSMenuItem) {
+    guard cards.indices.contains(sender.tag) else { return }
+    onOpenRex(cards[sender.tag])
   }
 }
 
@@ -576,13 +741,22 @@ private final class MarksView: NSView {
     var placed: [CGRect] = []
     for w in windows.reversed() {
       let rect = viewRect(w.frame, shown, display)
-      let label = pillText(w.needsUser ? "\(w.text) · needs you" : w.text)
+      let label = pillText(w.text)
       let size = label.size()
       let pillRect = CGRect(x: rect.minX + 4, y: rect.maxY - 8 - size.height, width: size.width + 10, height: size.height + 4)
-      guard !placed.contains(where: { $0.intersects(pillRect) }) else { continue }
-      placed.append(pillRect)
+      let needsLabel = w.needsUser ? pillText("Needs you") : nil
+      let needsRect: CGRect? = needsLabel.map {
+        let ns = $0.size()
+        return CGRect(x: pillRect.maxX + 4, y: pillRect.minY, width: ns.width + 10, height: pillRect.height)
+      }
+      let occupied = needsRect.map { pillRect.union($0) } ?? pillRect
+      guard !placed.contains(where: { $0.intersects(occupied) }) else { continue }
+      placed.append(occupied)
       let color = w.agent.map(agentColor) ?? NSColor(white: 0.35, alpha: 1)
-      pill(label, in: pillRect, fill: w.needsUser ? .systemOrange : color)
+      pill(label, in: pillRect, fill: color)
+      if let needsLabel, let needsRect {
+        pill(needsLabel, in: needsRect, fill: .systemOrange)
+      }
     }
     if let top {
       NSColor.white.withAlphaComponent(0.8).setStroke()
