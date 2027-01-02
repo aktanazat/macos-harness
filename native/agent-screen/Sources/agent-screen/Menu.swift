@@ -17,7 +17,9 @@ enum Menu {
   private static var prompts: [Popup] = []
   private static var asked: [FocusEvent] = []
   private static var handoffs: [BrowserHandoff] = []
+  private static var rexWaiting: [RexHandoff] = []
   private static var rexCards: [Browsers.Card] = []
+  private static var handoffCycleIndex = 0
   private static var pendingUpdate: DispatchWorkItem?
   static let peek = PeekWindow()
 
@@ -56,8 +58,9 @@ enum Menu {
     prompts = Popups.flagged
     asked = FrontGuard.waiting()
     handoffs = Browsers.handoffs
+    rexWaiting = Browsers.rexHandoffs
     rexCards = Browsers.cards.filter { $0.rex != nil }
-    let attentionCount = found.count + handoffs.count + prompts.count + asked.count
+    let attentionCount = found.count + handoffs.count + rexWaiting.count + prompts.count + asked.count
     if let button = item?.button {
       let symbol = attentionCount == 0 ? "display.2" : "display.trianglebadge.exclamationmark"
       let desc = attentionCount == 0 ? "Agents' screen" : "Agents' screen (\(attentionCount) waiting)"
@@ -112,7 +115,7 @@ enum Menu {
       rexItem.submenu = sub
       menu.addItem(rexItem)
     }
-    if !handoffs.isEmpty || !found.isEmpty || !asked.isEmpty {
+    if !handoffs.isEmpty || !rexWaiting.isEmpty || !found.isEmpty || !asked.isEmpty {
       menu.addItem(.separator())
       let header = NSMenuItem(title: "Waiting on You", action: nil, keyEquivalent: "")
       header.isEnabled = false
@@ -121,6 +124,13 @@ enum Menu {
         let raw = h.displayTitle
         let title = raw.count > 60 ? String(raw.prefix(59)) + "…" : raw
         let m = entry(title, #selector(MenuTarget.openHandoff(_:)))
+        m.tag = i
+        menu.addItem(m)
+      }
+      for (i, r) in rexWaiting.enumerated() {
+        let raw = r.displayTitle
+        let title = raw.count > 60 ? String(raw.prefix(59)) + "…" : raw
+        let m = entry(title, #selector(MenuTarget.openRexWaiting(_:)))
         m.tag = i
         menu.addItem(m)
       }
@@ -202,18 +212,42 @@ enum Menu {
     }
   }
 
+  fileprivate static func openRexWaiting(_ index: Int) {
+    guard rexWaiting.indices.contains(index) else { return }
+    let r = rexWaiting[index]
+    Browsers.openRexTarget(sessionId: r.sessionId, blockId: r.blockId, label: r.label)
+  }
+
+  /// Cycles across all unified handoff inbox items (Browser, Rex waiting, FrontGuard, Mac windows,
+  /// System pop-ups) on ⌃⌥⌘H.
   fileprivate static func jumpToNextHandoff() {
     update()
-    if !handoffs.isEmpty {
-      openHandoff(0)
-    } else if !asked.isEmpty {
-      openAsked(0)
-    } else if !needs.isEmpty {
-      grabWaiting(0)
-    } else if !prompts.isEmpty {
-      showPrompt(0)
-    } else {
+    enum Target {
+      case browser(Int)
+      case rex(Int)
+      case asked(Int)
+      case window(Int)
+      case popup(Int)
+    }
+    var queue: [Target] = []
+    for i in handoffs.indices { queue.append(.browser(i)) }
+    for i in rexWaiting.indices { queue.append(.rex(i)) }
+    for i in asked.indices { queue.append(.asked(i)) }
+    for i in needs.indices { queue.append(.window(i)) }
+    for i in prompts.indices { queue.append(.popup(i)) }
+    guard !queue.isEmpty else {
+      handoffCycleIndex = 0
       peek.toggle()
+      return
+    }
+    let idx = handoffCycleIndex % queue.count
+    handoffCycleIndex = (idx + 1) % queue.count
+    switch queue[idx] {
+    case .browser(let i): openHandoff(i)
+    case .rex(let i): openRexWaiting(i)
+    case .asked(let i): openAsked(i)
+    case .window(let i): grabWaiting(i)
+    case .popup(let i): showPrompt(i)
     }
   }
 
@@ -297,6 +331,8 @@ private final class MenuTarget: NSObject, NSMenuDelegate {
   }
 
   @objc func openHandoff(_ sender: NSMenuItem) { Menu.openHandoff(sender.tag) }
+
+  @objc func openRexWaiting(_ sender: NSMenuItem) { Menu.openRexWaiting(sender.tag) }
 
   @objc func openRexCard(_ sender: NSMenuItem) { Menu.openRexCard(sender.tag) }
 

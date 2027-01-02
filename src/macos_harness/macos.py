@@ -1518,11 +1518,17 @@ def _no_window_error(
     )
 
 
-def _png_output(path: str | Path | None) -> Path:
-    """Where `see` writes its PNG: ``path``, or a fresh temporary file."""
+def _png_output(path: str | Path | None, *, fmt: str | None = None) -> Path:
+    """Where `see` writes its image: ``path``, or a fresh temporary file."""
     if path is None:
+        suffix = ".png"
+        if fmt is not None and fmt.lower() != "png":
+            from .capture import preferred_lossy_uti
+
+            _, _, lossy_suffix = preferred_lossy_uti()
+            suffix = ".jpg" if fmt.lower() in ("jpg", "jpeg") else lossy_suffix
         with tempfile.NamedTemporaryFile(
-            prefix="macos-harness-", suffix=".png", delete=False
+            prefix="macos-harness-", suffix=suffix, delete=False
         ) as handle:
             return Path(handle.name)
     output = Path(path).expanduser().resolve()
@@ -1754,6 +1760,9 @@ class MacOS:
         _require_macos()
         self._elements: dict[int, Any] = {}
         self._state_reads = Reads()
+        from ._ax_changes import AXShadowTree
+
+        self._shadow_tree = AXShadowTree()
         self._element_seq = 0
         self._last_app: dict[str, Any] | None = None
         self._last_windows: list[dict[str, Any]] = []
@@ -3227,15 +3236,72 @@ class MacOS:
         pid = int(info["pid"])
         window = self._state_window(pid, window_id)
         frame, _ = self._window_geometry(window)
-        snapshot = self._snapshot_tree(
-            window, max_depth=None, max_nodes=max_nodes, include_menu_bar=False,
-            attributes=_STATE_ATTRIBUTES, include_actions=False, include_settable=False,
-            skip_unseen=True,
-        )
+        number = self._ax_window_id(window)
+        shadow_key = str(number) if number is not None else None
+        snapshot = None
+        tree_rev = 0
+        if max_nodes is None and shadow_key is not None:
+            requested_set = set(_STATE_ATTRIBUTES) | {"AXRole", "AXChildren", "AXWindows"}
+            batch_attrs, value_attrs = _guarded_reads(tuple(requested_set))
+            child_batch_attrs = tuple(a for a in batch_attrs if a != "AXWindows")
+            active_mapping = tuple((src, dst) for src, dst in _AX_NODE_MAPPING.items() if src in requested_set)
+
+            def _refresh_leaf(elem: Any, old_node: dict[str, Any]) -> dict[str, Any] | None:
+                raw, failures = self._read_guarded(
+                    elem, batch_attrs if old_node.get("depth") == 0 else child_batch_attrs, value_attrs
+                )
+                if any(int(err) == AS.kAXErrorInvalidUIElement for err in failures.values()):
+                    return None
+                if any(int(err) == AS.kAXErrorInvalidUIElement for err in raw.failures.values()):
+                    return None
+                non_finite: list[str] = []
+                updated: dict[str, Any] = {
+                    "element_index": old_node["element_index"],
+                    "depth": old_node["depth"],
+                    "role": self._lenient_json(raw, "AXRole", non_finite) or old_node.get("role"),
+                }
+                for source, target in active_mapping:
+                    value = self._lenient_json(raw, source, non_finite)
+                    if value not in (None, "", [], {}):
+                        updated[target] = value
+                if non_finite:
+                    updated["non_finite"] = non_finite
+                return updated
+
+            cached = self._shadow_tree.try_get(pid, shadow_key, refresh_node=_refresh_leaf)
+            if cached is not None:
+                self._elements = dict(cached.elements)
+                snapshot = _TreeSnapshot(
+                    nodes=cached.nodes,
+                    node_cut=cached.node_cut,
+                    depth_cut=cached.depth_cut,
+                    read_cut=cached.read_cut,
+                    read_failure=cached.read_failure,
+                    unread=list(cached.unread),
+                )
+                tree_rev = cached.tree_rev
+        if snapshot is None:
+            snapshot = self._snapshot_tree(
+                window, max_depth=None, max_nodes=max_nodes, include_menu_bar=False,
+                attributes=_STATE_ATTRIBUTES, include_actions=False, include_settable=False,
+                skip_unseen=True,
+            )
+            if max_nodes is None and shadow_key is not None:
+                tree_rev = self._shadow_tree.store(
+                    pid,
+                    shadow_key,
+                    nodes=snapshot.nodes,
+                    elements=self._elements,
+                    complete=not (snapshot.node_cut or snapshot.depth_cut or snapshot.unread),
+                    node_cut=snapshot.node_cut,
+                    depth_cut=snapshot.depth_cut,
+                    read_cut=snapshot.read_cut,
+                    unread=tuple(snapshot.unread),
+                    read_failure=snapshot.read_failure,
+                )
         self._last_app = info
         place = self._memory_place(pid)
         agent_id = place[1]
-        number = self._ax_window_id(window)
         root = snapshot.nodes[0] if snapshot.nodes else {}
         title = root.get("title", "")
         # A sheet has no title: a file picker on one is described as "open".
@@ -3322,6 +3388,7 @@ class MacOS:
             latest=self._state_reads.latest((pid, window_key), Read(read, marks, complete)), window_id=number,
             marks=marks, known=known, nodes=snapshot.nodes, typed=typed,
             outside=frozenset(element_id for element_id, _, out in look if out),
+            tree_rev=tree_rev,
         )
 
     def _match(self, node: Mapping[str, JSONValue], pid: int, window_id: int | None) -> _OwnedMatch:
@@ -6492,6 +6559,7 @@ class MacOS:
         after_change: bool = False,
         timeout: float = 10.0,
         settle: float = _CHANGE_SETTLE_SECONDS,
+        format: str | None = None,
     ) -> dict[str, Any]:
         """Capture a bounded window image; ``show_pointer`` draws the pointer onto it.
 
@@ -6553,6 +6621,7 @@ class MacOS:
             max_width=max_width,
             max_height=max_height,
             show_pointer=show_pointer,
+            format=format,
         )
         if change is None:
             return screenshot
@@ -6616,6 +6685,7 @@ class MacOS:
         region: tuple[float, float, float, float] | None = None,
         crop: tuple[float, float, float, float] | None = None,
         zoom: float = 1.0,
+        format: str | None = None,
     ) -> dict[str, Any]:
         self._ensure_screen_recording()
         window: dict[str, JSONValue] | None = None
@@ -6627,7 +6697,7 @@ class MacOS:
         warning: str | None = None
         if display is not None or region is not None:
             index, display_id, frame, area = self._screen_area(display, region)
-            output = _png_output(path)
+            output = _png_output(path, fmt=format)
             captured = self._screen_image(
                 display_id, area, frame, max_width=fit_width, max_height=fit_height
             )
@@ -6648,7 +6718,7 @@ class MacOS:
                 )
             else:
                 window, running, info = self._named_window(app, window_id)
-            output = _png_output(path)
+            output = _png_output(path, fmt=format)
             captured = self._window_image(
                 window["window_id"], max_width=fit_width, max_height=fit_height
             )
@@ -6692,7 +6762,7 @@ class MacOS:
         if window_bounds is not None:
             screenshot["window_bounds"] = window_bounds
 
-        from .capture import draw_pointer, write_png
+        from .capture import draw_pointer, write_image
 
         image = captured.image
         if self._pointer_position is not None:
@@ -6712,7 +6782,8 @@ class MacOS:
                 image = draw_pointer(
                     image, image_x, image_y, scale, identity=self._overlay.identity
                 )
-        write_png(image, output)
+        chosen_fmt = format or ("png" if output.suffix.lower() == ".png" else "auto")
+        screenshot["mime_type"] = write_image(image, output, fmt=chosen_fmt)
         record = {key: screenshot[key] for key in _CAPTURE_RECORD_KEYS}
         if window_bounds is not None:
             record["window_bounds"] = window_bounds

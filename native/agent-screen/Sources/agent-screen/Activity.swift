@@ -134,7 +134,8 @@ enum Activity {
       let text = TrailWording.phrase(op: op, target: e.target, app: appName, window: title, key: e.key,
                                      failed: e.outcome == "failed")
       trail.add(TrailEntry(time: at, agent: name, senderPid: e.pid, appPid: appPid,
-                           fromReceipt: e.source == "receipt", text: text, count: 1),
+                           fromReceipt: e.source == "receipt", text: text, count: 1,
+                           windowID: e.windowID, failed: e.outcome == "failed"),
                 receiptDuration: e.durationS ?? 0)
     default:
       return

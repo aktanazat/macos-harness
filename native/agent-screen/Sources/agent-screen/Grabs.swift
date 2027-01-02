@@ -47,6 +47,17 @@ enum Grabs {
     for g in book.grabs { sendBack(g.windowID) }
   }
 
+  static func isPinned(_ id: CGWindowID) -> Bool {
+    book.isPinned(id)
+  }
+
+  @discardableResult
+  static func togglePin(_ id: CGWindowID) -> Bool {
+    let pinned = book.togglePin(id)
+    onChange()
+    return pinned
+  }
+
   /// Checks grabs every few seconds while there are any: notes which he is using, forgets
   /// closed ones, and sends back those left unused.
   private static func schedule() {

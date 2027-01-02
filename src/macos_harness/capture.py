@@ -1207,16 +1207,269 @@ def draw_pointer(
     return Quartz.CGBitmapContextCreateImage(context)
 
 
-def write_png(image: Any, path: Path) -> None:
+def preferred_lossy_uti() -> tuple[str, str, str]:
+    """Return (uti, mime_type, suffix) for the fastest compact ImageIO format on this macOS host:
+    hardware WebP when CGImageDestination supports it, else hardware JPEG."""
+    if Quartz is not None and hasattr(Quartz, "CGImageDestinationCopyTypeIdentifiers"):
+        supported = set(Quartz.CGImageDestinationCopyTypeIdentifiers() or ())
+        if "org.webmproject.webp" in supported:
+            return "org.webmproject.webp", "image/webp", ".webp"
+    return "public.jpeg", "image/jpeg", ".jpg"
+
+
+def encode_image(image: Any, *, fmt: str = "auto", quality: float = 0.82) -> tuple[bytes, str]:
+    """Encode a CGImage using hardware-accelerated ImageIO into WebP/JPEG (default q=0.82) or PNG."""
+    fmt_key = fmt.lower().strip()
+    if fmt_key == "png":
+        uti, mime = "public.png", "image/png"
+        props = None
+    elif fmt_key == "webp":
+        uti, mime, _ = preferred_lossy_uti()
+        props = {Quartz.kCGImageDestinationLossyCompressionQuality: float(quality)}
+    elif fmt_key in ("jpg", "jpeg"):
+        uti, mime = "public.jpeg", "image/jpeg"
+        props = {Quartz.kCGImageDestinationLossyCompressionQuality: float(quality)}
+    else:
+        uti, mime, _ = preferred_lossy_uti()
+        props = {Quartz.kCGImageDestinationLossyCompressionQuality: float(quality)}
     data = NSMutableData.data()
-    destination = Quartz.CGImageDestinationCreateWithData(data, "public.png", 1, None)
-    Quartz.CGImageDestinationAddImage(destination, image, None)
+    destination = Quartz.CGImageDestinationCreateWithData(data, uti, 1, None)
+    if destination is None:
+        raise MacOSError(f"ImageIO destination unavailable for {uti}", code=ErrorCode.AX_ERROR)
+    Quartz.CGImageDestinationAddImage(destination, image, props)
     if not Quartz.CGImageDestinationFinalize(destination):
-        raise MacOSError("PNG encoding failed", code=ErrorCode.AX_ERROR)
-    ok, error = data.writeToFile_options_error_(str(path), NSDataWritingAtomic, None)
+        raise MacOSError(f"Image encoding failed ({uti})", code=ErrorCode.AX_ERROR)
+    return bytes(data), mime
+
+
+def write_image(image: Any, path: Path, *, fmt: str = "auto", quality: float = 0.82) -> str:
+    """Write ``image`` atomically to ``path`` using hardware WebP/JPEG or PNG; returns MIME type."""
+    chosen = fmt.lower().strip()
+    if chosen == "auto":
+        ext = path.suffix.lower()
+        if ext == ".png":
+            chosen = "png"
+        elif ext == ".webp":
+            chosen = "webp"
+        elif ext in (".jpg", ".jpeg"):
+            chosen = "jpeg"
+    raw, mime = encode_image(image, fmt=chosen, quality=quality)
+    ns_data = NSMutableData.dataWithBytes_length_(raw, len(raw))
+    ok, error = ns_data.writeToFile_options_error_(str(path), NSDataWritingAtomic, None)
     if not ok:
         raise MacOSError(
             f"Could not write {path}: {error.localizedDescription()}",
             code=ErrorCode.AX_ERROR,
             details={"path": str(path)},
         )
+    return mime
+
+
+def write_png(image: Any, path: Path) -> None:
+    write_image(image, path, fmt="png")
+
+
+# ---------- Lazy SCStream IOSurface ring buffer (0% idle CPU after 30s) ----------
+
+_STREAM_IDLE_STOP_S = 30.0
+_STREAM_RING_SLOTS = 3
+
+
+@dataclass(frozen=True, slots=True)
+class StreamFrame:
+    """One display frame delivered by a lazy SCStream into the IOSurface ring."""
+
+    seq: int
+    image: Any  # CGImage backed by the latest IOSurface
+    width: int
+    height: int
+    display_bounds: dict[str, float]
+    dirty_rects: tuple[tuple[float, float, float, float], ...]
+    captured_at: float
+
+
+class DisplayStreamRing:
+    """Lazy per-display SCStream holding a 3-slot ring of recent frames + dirtyRects.
+
+    Starts on demand and automatically stops after 30s of inactivity so idle CPU stays 0%.
+    On-screen window crops read directly from the latest frame (<2 ms) and `wait_dirty`
+    wakes on `SCStreamFrameInfo.dirtyRects` notifications instead of busy-polling.
+    """
+
+    def __init__(self, *, idle_stop_s: float = _STREAM_IDLE_STOP_S) -> None:
+        self._idle_stop_s = idle_stop_s
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._frames: dict[int, list[StreamFrame]] = {}
+        self._seq: dict[int, int] = {}
+        self._last_touch: dict[int, float] = {}
+        self._streams: dict[int, tuple[Any, Any]] = {}
+        self._stop_timer: threading.Timer | None = None
+
+    def record_frame(
+        self,
+        display_id: int,
+        image: Any,
+        *,
+        width: int,
+        height: int,
+        display_bounds: Mapping[str, float],
+        dirty_rects: tuple[tuple[float, float, float, float], ...] = (),
+        captured_at: float | None = None,
+    ) -> StreamFrame:
+        """Push a new frame into the 3-slot ring and wake any `wait_dirty` waiters."""
+        ts = time.time() if captured_at is None else captured_at
+        with self._cond:
+            seq = self._seq.get(display_id, 0) + 1
+            self._seq[display_id] = seq
+            frame = StreamFrame(
+                seq=seq,
+                image=image,
+                width=width,
+                height=height,
+                display_bounds=dict(display_bounds),
+                dirty_rects=dirty_rects,
+                captured_at=ts,
+            )
+            ring = self._frames.setdefault(display_id, [])
+            ring.append(frame)
+            if len(ring) > _STREAM_RING_SLOTS:
+                del ring[:-_STREAM_RING_SLOTS]
+            self._cond.notify_all()
+            return frame
+
+    def touch(self, display_id: int) -> None:
+        with self._lock:
+            self._last_touch[display_id] = time.monotonic()
+            self._arm_idle_sweep_locked()
+
+    def _arm_idle_sweep_locked(self) -> None:
+        if self._stop_timer is not None:
+            return
+        timer = threading.Timer(max(1.0, self._idle_stop_s / 3.0), self._sweep_idle)
+        timer.daemon = True
+        self._stop_timer = timer
+        timer.start()
+
+    def _sweep_idle(self) -> None:
+        now = time.monotonic()
+        to_stop: list[tuple[int, Any]] = []
+        with self._lock:
+            self._stop_timer = None
+            for did, last in list(self._last_touch.items()):
+                if now - last >= self._idle_stop_s:
+                    self._last_touch.pop(did, None)
+                    self._frames.pop(did, None)
+                    entry = self._streams.pop(did, None)
+                    if entry is not None:
+                        to_stop.append((did, entry[0]))
+            if self._streams or self._last_touch:
+                self._arm_idle_sweep_locked()
+        for _did, stream in to_stop:
+            stop = getattr(stream, "stopCaptureWithCompletionHandler_", None)
+            if stop is not None:
+                stop(lambda _err: None)
+
+    def latest(self, display_id: int, *, max_age_s: float = 0.25) -> StreamFrame | None:
+        with self._lock:
+            self._last_touch[display_id] = time.monotonic()
+            ring = self._frames.get(display_id)
+            if not ring:
+                return None
+            frame = ring[-1]
+            if (time.time() - frame.captured_at) > max_age_s:
+                return None
+            return frame
+
+    def crop_window(
+        self,
+        display_id: int,
+        bounds: Mapping[str, float],
+        *,
+        max_width: int | None,
+        max_height: int | None,
+        size: tuple[int, int] | None = None,
+        max_age_s: float = 0.25,
+    ) -> WindowCapture | None:
+        """Crop an on-screen window directly from the latest ring frame in <2 ms."""
+        frame = self.latest(display_id, max_age_s=max_age_s)
+        if frame is None or Quartz is None:
+            return None
+        db = frame.display_bounds
+        if db["width"] <= 0 or db["height"] <= 0:
+            return None
+        sx = frame.width / db["width"]
+        sy = frame.height / db["height"]
+        left = max(0, math.floor((bounds["x"] - db["x"]) * sx))
+        top = max(0, math.floor((bounds["y"] - db["y"]) * sy))
+        right = min(frame.width, math.ceil((bounds["x"] + bounds["width"] - db["x"]) * sx))
+        bottom = min(frame.height, math.ceil((bounds["y"] + bounds["height"] - db["y"]) * sy))
+        if right <= left or bottom <= top:
+            return None
+        cut = Quartz.CGImageCreateWithImageInRect(
+            frame.image, Quartz.CGRectMake(left, top, right - left, bottom - top)
+        )
+        if cut is None:
+            return None
+        out_w, out_h = size or _output_size(right - left, bottom - top, max_width, max_height)
+        resized = _resized(cut, out_w, out_h)
+        return WindowCapture(
+            image=resized,
+            width=out_w,
+            height=out_h,
+            bounds=dict(bounds),
+            on_screen=True,
+            captured_at=frame.captured_at,
+        )
+
+    def wait_dirty(
+        self,
+        display_id: int,
+        after_seq: int,
+        *,
+        watch_rect: tuple[float, float, float, float] | None = None,
+        timeout: float = 1.0,
+    ) -> StreamFrame | None:
+        """Wait until a newer frame arrives whose dirtyRects intersect ``watch_rect``."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            self._last_touch[display_id] = time.monotonic()
+            while True:
+                ring = self._frames.get(display_id)
+                if ring:
+                    for frame in reversed(ring):
+                        if frame.seq <= after_seq:
+                            break
+                        if watch_rect is None or not frame.dirty_rects or any(
+                            _rects_intersect(watch_rect, dr) for dr in frame.dirty_rects
+                        ):
+                            return frame
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._cond.wait(timeout=remaining)
+
+    def stop_all(self) -> None:
+        with self._lock:
+            if self._stop_timer is not None:
+                self._stop_timer.cancel()
+                self._stop_timer = None
+            streams = list(self._streams.values())
+            self._streams.clear()
+            self._frames.clear()
+            self._last_touch.clear()
+        for stream, _ in streams:
+            stop = getattr(stream, "stopCaptureWithCompletionHandler_", None)
+            if stop is not None:
+                stop(lambda _err: None)
+
+
+def _rects_intersect(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
+
+
+_DISPLAY_RING = DisplayStreamRing()

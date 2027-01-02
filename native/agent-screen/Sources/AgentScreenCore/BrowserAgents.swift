@@ -98,12 +98,43 @@ public struct BrowserHandoff: Codable, Equatable, Sendable {
   }
 }
 
-/// NDJSON messages pushed by browser-harness daemons to `hud.sock`.
+/// A Rex agent session waiting on the user, pushed over `hud.sock`.
+public struct RexHandoff: Codable, Equatable, Hashable, Sendable {
+  public let sessionId: String
+  public let blockId: String?
+  public let label: String
+  public let why: String?
+
+  public init(sessionId: String, blockId: String? = nil, label: String, why: String? = nil) {
+    self.sessionId = sessionId
+    self.blockId = blockId
+    self.label = label
+    self.why = why
+  }
+
+  public var key: String {
+    if let blockId, !blockId.isEmpty { return "\(sessionId)::\(blockId)" }
+    return sessionId
+  }
+
+  public var displayTitle: String {
+    let head = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = head.isEmpty ? "Rex agent" : head
+    if let why = why?.trimmingCharacters(in: .whitespacesAndNewlines), !why.isEmpty {
+      return "\(title) — \(why)"
+    }
+    return title
+  }
+}
+
+/// NDJSON messages pushed by browser-harness daemons or Rex to `hud.sock`.
 public enum HudMessage: Equatable, Sendable {
   case hello(port: Int, pid: pid_t?)
   case overview(port: Int, overview: BrowserOverview)
   case handoff(BrowserHandoff)
   case handoffClear(port: Int, tab: Int)
+  case rexWaiting(RexHandoff)
+  case rexWaitingClear(sessionId: String, blockId: String?)
 
   private struct Envelope: Decodable {
     let op: String
@@ -114,21 +145,38 @@ public enum HudMessage: Equatable, Sendable {
     let url: String?
     let why: String?
     let overview: BrowserOverview?
+    let sessionId: String?
+    let blockId: String?
+    let label: String?
   }
 
   public static func decode(_ data: Data) -> HudMessage? {
-    guard let env = try? JSONDecoder().decode(Envelope.self, from: data), let port = env.port else { return nil }
+    guard let env = try? JSONDecoder().decode(Envelope.self, from: data) else { return nil }
     switch env.op {
+    case "rexWaiting":
+      guard let sessionId = env.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !sessionId.isEmpty else { return nil }
+      return .rexWaiting(RexHandoff(
+        sessionId: sessionId,
+        blockId: env.blockId,
+        label: env.label ?? sessionId,
+        why: env.why
+      ))
+    case "rexWaitingClear", "rex_clear":
+      guard let sessionId = env.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !sessionId.isEmpty else { return nil }
+      return .rexWaitingClear(sessionId: sessionId, blockId: env.blockId)
     case "hello":
+      guard let port = env.port else { return nil }
       return .hello(port: port, pid: env.pid)
     case "overview":
-      guard let overview = env.overview else { return nil }
+      guard let port = env.port, let overview = env.overview else { return nil }
       return .overview(port: port, overview: overview)
     case "handoff":
-      guard let tab = env.tab else { return nil }
+      guard let port = env.port, let tab = env.tab else { return nil }
       return .handoff(BrowserHandoff(port: port, tab: tab, title: env.title ?? "", url: env.url ?? "", why: env.why, pid: env.pid))
     case "handoff_clear":
-      guard let tab = env.tab else { return nil }
+      guard let port = env.port, let tab = env.tab else { return nil }
       return .handoffClear(port: port, tab: tab)
     default:
       return nil

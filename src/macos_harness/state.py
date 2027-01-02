@@ -128,7 +128,7 @@ class AppState:
 
     __slots__ = (
         "_known", "_latest", "_lines", "_matches", "_on_show", "_owner", "_seen", "_shown", "_shows", "_text",
-        "_typed", "complete", "marks", "nodes", "outside", "window_id",
+        "_typed", "complete", "marks", "nodes", "outside", "tree_rev", "window_id",
     )
 
     def __init__(
@@ -149,9 +149,11 @@ class AppState:
         nodes: Sequence[Node] = (),
         typed: Container[str] = frozenset(),
         outside: frozenset[int] = frozenset(),
+        tree_rev: int = 0,
     ) -> None:
         self.marks = marks
         self.outside = outside
+        self.tree_rev = tree_rev
         self._typed = typed
         self.nodes = nodes
         self._known = known

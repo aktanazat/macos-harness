@@ -2,13 +2,18 @@ import AgentScreenCore
 import AppKit
 
 /// A floating live view of the agents' screen: each window labelled with the agent using it,
-/// each agent's arrow, the trail of what agents did beside it, and a click on a window brings
-/// that window to the user's screen. Captures only while open and not covered.
+/// each agent's arrow, the filterable clickable trail of what agents did beside it, per-window
+/// pin/return chips for grabbed windows, unified handoff inbox rows, and Option-click/scroll/type
+/// passthrough directly into the Agents display without moving windows.
 final class PeekWindow: NSObject, NSWindowDelegate {
+  /// Event userData tag (`AGPT`) marking synthetic passthrough events so PointerReturn skips warp.
+  static let passthroughUserData: Int64 = 0x4147_5054
+
   private var panel: NSPanel?
   private let picture = PeekView()
-  private let trailView = NSTextView()
-  private let sendBack = NSButton(title: "Send Back", target: nil, action: nil)
+  private let trailFilterBar = NSStackView()
+  private let trailList = TrailListView()
+  private let trailScroll = NSScrollView()
   private let bottomBar = NSStackView()
   private let promptRows = NSStackView()
   private let stream = LiveStream()
@@ -17,21 +22,10 @@ final class PeekWindow: NSObject, NSWindowDelegate {
   private var names = WindowNames()
   private var arrowNames: Set<String> = []
   private var motionTimer: Timer?
+  private var highlightTimer: Timer?
   private var trailDirty = false
-
-  private static let timeFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm:ss"
-    return f
-  }()
-  private static let trailBodyAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.systemFont(ofSize: 12),
-    .foregroundColor: NSColor.labelColor,
-  ]
-  private static let trailDimAttrs: [NSAttributedString.Key: Any] = [
-    .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
-    .foregroundColor: NSColor.secondaryLabelColor,
-  ]
+  private var activeFilter: TrailFilter = .all
+  private var passthroughPid: pid_t?
 
   var isOpen: Bool { panel?.isVisible == true }
 
@@ -63,6 +57,9 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     Browsers.peek(open: false)
     motionTimer?.invalidate()
     motionTimer = nil
+    highlightTimer?.invalidate()
+    highlightTimer = nil
+    passthroughPid = nil
   }
 
   /// Nothing is captured while the panel is fully covered or on another Space.
@@ -118,8 +115,8 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     }
   }
 
-  /// A row under the picture for each system pop-up that is the agents' business, with a
-  /// button that brings it to his screen; on the picture, one on the agents' screen is outlined.
+  /// Unified handoff inbox under the picture: macOS system pop-ups, browser handoffs, and
+  /// Rex waiting agents, each with one direct action button.
   func popupsChanged() {
     guard isOpen else { return }
     promptRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -131,17 +128,60 @@ final class PeekWindow: NSObject, NSWindowDelegate {
       label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
       let button = PromptButton(title: "Bring Here", target: self, action: #selector(showPrompt(_:)))
       button.bezelStyle = .rounded
+      button.controlSize = .small
       button.popup = popup
       let row = NSStackView(views: [label, NSView(), button])
       row.orientation = .horizontal
       promptRows.addArrangedSubview(row)
     }
-    promptRows.isHidden = Popups.flagged.isEmpty
+    for handoff in Browsers.handoffs {
+      let label = NSTextField(labelWithString: handoff.displayTitle)
+      label.font = .systemFont(ofSize: 12, weight: .medium)
+      label.textColor = .systemOrange
+      label.lineBreakMode = .byTruncatingTail
+      label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      let button = HandoffButton(title: "Open", target: self, action: #selector(openBrowserHandoff(_:)))
+      button.bezelStyle = .rounded
+      button.controlSize = .small
+      button.browserHandoff = handoff
+      let row = NSStackView(views: [label, NSView(), button])
+      row.orientation = .horizontal
+      promptRows.addArrangedSubview(row)
+    }
+    for rex in Browsers.rexHandoffs {
+      let label = NSTextField(labelWithString: rex.displayTitle)
+      label.font = .systemFont(ofSize: 12, weight: .medium)
+      label.textColor = .controlAccentColor
+      label.lineBreakMode = .byTruncatingTail
+      label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      let button = HandoffButton(title: "Open in Rex", target: self, action: #selector(openRexHandoff(_:)))
+      button.bezelStyle = .rounded
+      button.controlSize = .small
+      button.rexHandoff = rex
+      let row = NSStackView(views: [label, NSView(), button])
+      row.orientation = .horizontal
+      promptRows.addArrangedSubview(row)
+    }
+    promptRows.isHidden = promptRows.arrangedSubviews.isEmpty
     picture.marksChanged()
   }
 
   @objc private func showPrompt(_ sender: PromptButton) {
     if let popup = sender.popup { Popups.show(popup) }
+  }
+
+  @objc private func openBrowserHandoff(_ sender: HandoffButton) {
+    guard let h = sender.browserHandoff else { return }
+    if let pid = h.pid, pid > 0, kill(pid, 0) == 0 {
+      Menu.bringForward(pid)
+    } else if let page = Browsers.page(h.port) {
+      NSWorkspace.shared.open(page)
+    }
+  }
+
+  @objc private func openRexHandoff(_ sender: HandoffButton) {
+    guard let r = sender.rexHandoff else { return }
+    Browsers.openRexTarget(sessionId: r.sessionId, blockId: r.blockId, label: r.label)
   }
 
   /// Browser agents beside the Mac screen; the column goes when none is active.
@@ -152,12 +192,48 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     browserScroll.isHidden = hide
   }
 
+  /// Per-window Pin/Return chips for grabbed windows; pinned windows skip auto-return.
   func refreshGrabs() {
-    let n = Grabs.book.grabs.count
-    let empty = n == 0
-    sendBack.isHidden = empty
-    bottomBar.isHidden = empty
-    sendBack.title = n == 1 ? "Send Back" : "Send Back \(n) Windows"
+    bottomBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+    let grabs = Grabs.book.grabs
+    bottomBar.isHidden = grabs.isEmpty
+    guard !grabs.isEmpty else { return }
+    for g in grabs {
+      let appName = NSRunningApplication(processIdentifier: g.pid)?.localizedName ?? "Window \(g.windowID)"
+      let pinned = Grabs.isPinned(g.windowID)
+      let nameLabel = NSTextField(labelWithString: appName)
+      nameLabel.font = .systemFont(ofSize: 11, weight: .medium)
+      nameLabel.lineBreakMode = .byTruncatingTail
+      let pinBtn = GrabChipButton(title: pinned ? "Pinned" : "Pin", target: self, action: #selector(togglePinClicked(_:)))
+      pinBtn.bezelStyle = .rounded
+      pinBtn.controlSize = .small
+      pinBtn.windowID = g.windowID
+      pinBtn.contentTintColor = pinned ? .controlAccentColor : nil
+      let retBtn = GrabChipButton(title: "Return", target: self, action: #selector(returnOneClicked(_:)))
+      retBtn.bezelStyle = .rounded
+      retBtn.controlSize = .small
+      retBtn.windowID = g.windowID
+      let chip = NSStackView(views: [nameLabel, pinBtn, retBtn])
+      chip.orientation = .horizontal
+      chip.spacing = 4
+      bottomBar.addArrangedSubview(chip)
+    }
+    bottomBar.addArrangedSubview(NSView())
+    if grabs.count > 1 {
+      let allBtn = NSButton(title: "Return All", target: self, action: #selector(sendBackClicked))
+      allBtn.bezelStyle = .rounded
+      allBtn.controlSize = .small
+      bottomBar.addArrangedSubview(allBtn)
+    }
+  }
+
+  @objc private func togglePinClicked(_ sender: GrabChipButton) {
+    Grabs.togglePin(sender.windowID)
+    refreshGrabs()
+  }
+
+  @objc private func returnOneClicked(_ sender: GrabChipButton) {
+    Grabs.sendBack(sender.windowID)
   }
 
   private func makePanel() -> NSPanel {
@@ -172,11 +248,21 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     p.minSize = NSSize(width: 560, height: 260)
     p.delegate = self
 
-    picture.onClick = { point in
+    picture.onClick = { [weak self] point in
+      self?.passthroughPid = nil
       if let popup = Popups.flagged.first(where: { Popups.frames[$0.windowID]?.contains(point) == true }) {
         return Popups.show(popup)
       }
       Grabs.grab(at: point)
+    }
+    picture.onPassthroughClick = { [weak self] point, rightButton in
+      self?.sendPassthroughClick(at: point, rightButton: rightButton)
+    }
+    picture.onPassthroughScroll = { [weak self] point, dx, dy in
+      self?.sendPassthroughScroll(at: point, deltaX: dx, deltaY: dy)
+    }
+    picture.onPassthroughKey = { [weak self] event in
+      self?.sendPassthroughKey(event) ?? false
     }
     picture.onResize = { [weak self] pixels in
       guard let self, self.panel?.inLiveResize != true else { return }
@@ -190,14 +276,10 @@ final class PeekWindow: NSObject, NSWindowDelegate {
       self?.picture.status = Self.words(status)
       if status == .noDisplay { self?.picture.clear() }
     }
-    picture.toolTip = "Click a window to bring it to your screen"
-    sendBack.bezelStyle = .rounded
-    sendBack.target = self
-    sendBack.action = #selector(sendBackClicked)
-    sendBack.isHidden = true
+    picture.toolTip = "Click to bring window here; Option-click, scroll, or type to interact in place"
     bottomBar.orientation = .horizontal
+    bottomBar.spacing = 10
     bottomBar.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 6, right: 8)
-    bottomBar.setViews([NSView(), sendBack], in: .leading)
     bottomBar.isHidden = true
 
     promptRows.orientation = .vertical
@@ -210,17 +292,22 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     mac.spacing = 0
     picture.setContentHuggingPriority(.defaultLow, for: .vertical)
 
-    trailView.isEditable = false
-    trailView.isSelectable = true
-    trailView.drawsBackground = false
-    trailView.textContainerInset = NSSize(width: 6, height: 8)
-    let scroll = NSScrollView()
-    scroll.documentView = trailView
-    scroll.hasVerticalScroller = true
-    scroll.drawsBackground = false
-    trailView.autoresizingMask = [.width]
-    trailView.isVerticallyResizable = true
-    trailView.textContainer?.widthTracksTextView = true
+    trailFilterBar.orientation = .horizontal
+    trailFilterBar.spacing = 4
+    trailFilterBar.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 4, right: 6)
+
+    trailList.autoresizingMask = [.width]
+    trailList.onSelect = { [weak self] entry in
+      self?.handleTrailClick(entry)
+    }
+    trailScroll.documentView = trailList
+    trailScroll.hasVerticalScroller = true
+    trailScroll.drawsBackground = false
+
+    let trailPane = NSStackView(views: [trailFilterBar, trailScroll])
+    trailPane.orientation = .vertical
+    trailPane.spacing = 0
+    trailScroll.setContentHuggingPriority(.defaultLow, for: .vertical)
 
     browserScroll.documentView = browsers
     browserScroll.hasVerticalScroller = true
@@ -247,9 +334,9 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     split.isVertical = true
     split.dividerStyle = .thin
     left.frame = NSRect(x: 0, y: 0, width: 1200 - 290 - split.dividerThickness, height: 440)
-    scroll.frame = NSRect(x: left.frame.maxX + split.dividerThickness, y: 0, width: 290, height: 440)
+    trailPane.frame = NSRect(x: left.frame.maxX + split.dividerThickness, y: 0, width: 290, height: 440)
     split.addSubview(left)
-    split.addSubview(scroll)
+    split.addSubview(trailPane)
     split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
     split.setHoldingPriority(.defaultHigh, forSubviewAt: 1)
     p.contentView = split
@@ -257,6 +344,89 @@ final class PeekWindow: NSObject, NSWindowDelegate {
       p.setFrameTopLeftPoint(NSPoint(x: screen.maxX - 1220, y: screen.maxY - 20))
     }
     return p
+  }
+
+  // MARK: Option-click / Option-scroll / Option-type passthrough
+
+  private func sendPassthroughClick(at point: CGPoint, rightButton: Bool) {
+    if let hit = windowsOnAgentDisplays(onScreenOnly: true).first(where: { $0.frame.contains(point) }) {
+      passthroughPid = hit.pid
+      Battery.resume(hit.pid)
+      highlightWindow(windowID: hit.id, appPid: hit.pid)
+    }
+    guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+    src.userData = Self.passthroughUserData
+    let downType: CGEventType = rightButton ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = rightButton ? .rightMouseUp : .leftMouseUp
+    let btn: CGMouseButton = rightButton ? .right : .left
+    let saved = CGEvent(source: nil)?.location
+    if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: btn),
+       let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: btn) {
+      down.setIntegerValueField(.eventSourceUserData, value: Self.passthroughUserData)
+      up.setIntegerValueField(.eventSourceUserData, value: Self.passthroughUserData)
+      down.post(tap: .cghidEventTap)
+      up.post(tap: .cghidEventTap)
+    }
+    if let saved {
+      CGWarpMouseCursorPosition(saved)
+      CGAssociateMouseAndMouseCursorPosition(1)
+    }
+  }
+
+  private func sendPassthroughScroll(at point: CGPoint, deltaX: Int32, deltaY: Int32) {
+    guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+    src.userData = Self.passthroughUserData
+    let saved = CGEvent(source: nil)?.location
+    CGWarpMouseCursorPosition(point)
+    if let scroll = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: deltaY, wheel2: deltaX, wheel3: 0) {
+      scroll.location = point
+      scroll.setIntegerValueField(.eventSourceUserData, value: Self.passthroughUserData)
+      scroll.post(tap: .cghidEventTap)
+    }
+    if let saved {
+      CGWarpMouseCursorPosition(saved)
+      CGAssociateMouseAndMouseCursorPosition(1)
+    }
+  }
+
+  private func sendPassthroughKey(_ event: NSEvent) -> Bool {
+    guard let pid = passthroughPid, kill(pid, 0) == 0 else { return false }
+    if event.keyCode == 53 { // Escape ends passthrough typing
+      passthroughPid = nil
+      return true
+    }
+    guard let src = CGEventSource(stateID: .privateState) else { return false }
+    src.userData = Self.passthroughUserData
+    guard let down = CGEvent(keyboardEventSource: src, virtualKey: event.keyCode, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: event.keyCode, keyDown: false) else { return false }
+    let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.intersection([.shift, .control, .command]).rawValue))
+    down.flags = flags
+    up.flags = flags
+    down.setIntegerValueField(.eventSourceUserData, value: Self.passthroughUserData)
+    up.setIntegerValueField(.eventSourceUserData, value: Self.passthroughUserData)
+    down.postToPid(pid)
+    up.postToPid(pid)
+    return true
+  }
+
+  private func highlightWindow(windowID: UInt32?, appPid: pid_t?) {
+    picture.highlightedWindowID = windowID
+    picture.highlightedAppPid = appPid
+    picture.marksChanged()
+    highlightTimer?.invalidate()
+    highlightTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+      self?.picture.highlightedWindowID = nil
+      self?.picture.highlightedAppPid = nil
+      self?.picture.marksChanged()
+    }
+  }
+
+  private func handleTrailClick(_ entry: TrailEntry) {
+    if entry.windowID != nil || entry.appPid != nil {
+      highlightWindow(windowID: entry.windowID, appPid: entry.appPid)
+      return
+    }
+    Browsers.openInRex(owner: entry.senderPid > 0 ? entry.senderPid : nil, label: entry.agent)
   }
 
   /// What the picture says when it is not live; nil while it is.
@@ -274,22 +444,33 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     Grabs.sendAllBack()
   }
 
+  @objc private func selectFilter(_ sender: FilterButton) {
+    activeFilter = sender.filter
+    refreshTrail()
+  }
+
+  private func rebuildFilterBar() {
+    trailFilterBar.arrangedSubviews.forEach { $0.removeFromSuperview() }
+    var filters: [(String, TrailFilter)] = [("All", .all)]
+    for agent in Activity.trail.activeAgents.prefix(4) {
+      filters.append((Labels.displayName(agent), .agent(agent)))
+    }
+    filters.append(("Errors", .errors))
+    for (title, filter) in filters {
+      let btn = FilterButton(title: title, target: self, action: #selector(selectFilter(_:)))
+      btn.filter = filter
+      btn.bezelStyle = .recessed
+      btn.controlSize = .small
+      btn.setButtonType(.pushOnPushOff)
+      btn.state = (filter == activeFilter) ? .on : .off
+      trailFilterBar.addArrangedSubview(btn)
+    }
+  }
+
   private func refreshTrail() {
     guard isOpen else { return }
-    let out = NSMutableAttributedString()
-    if Activity.trail.entries.isEmpty {
-      out.append(NSAttributedString(string: "No agent activity yet.", attributes: Self.trailDimAttrs))
-    }
-    for e in Activity.trail.entries {
-      let color = agentColor(e.agent)
-      out.append(NSAttributedString(string: Labels.displayName(e.agent),
-                                    attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: color]))
-      out.append(NSAttributedString(string: "  \(Self.timeFormatter.string(from: e.time))\(e.count > 1 ? "  ×\(e.count)" : "")\n",
-                                    attributes: Self.trailDimAttrs))
-      out.append(NSAttributedString(string: e.text + "\n\n", attributes: Self.trailBodyAttrs))
-    }
-    trailView.textStorage?.setAttributedString(out)
-    trailView.scrollToBeginningOfDocument(nil)
+    rebuildFilterBar()
+    trailList.entries = Activity.trail.entries(matching: activeFilter)
   }
 
   /// A label for each window on the display as the frame showing it arrived. Window frames are
@@ -304,13 +485,14 @@ final class PeekWindow: NSObject, NSWindowDelegate {
     let labels = windows.reversed().compactMap { w -> PeekView.Label? in
       guard w.frame.width >= 160, w.frame.height >= 100 else { return nil }
       let name = names.name(of: w)
-      return PeekView.Label(frame: w.frame, text: name.map(Labels.displayName) ?? w.owner, agent: name,
-                            needsUser: Labels.needsUser(title: w.title), title: w.title)
+      return PeekView.Label(windowID: w.id, appPid: w.pid, frame: w.frame, text: name.map(Labels.displayName) ?? w.owner,
+                            agent: name, needsUser: Labels.needsUser(title: w.title), title: w.title)
     }
     // System pop-ups sit above every app window.
     let prompts = Popups.flagged.compactMap { p -> PeekView.Label? in
       guard let frame = Popups.frames[p.windowID], display.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
-      return PeekView.Label(frame: frame, text: SystemPrompts.kind(owner: p.owner), agent: nil, needsUser: true, title: p.title)
+      return PeekView.Label(windowID: p.windowID, appPid: p.pid, frame: frame, text: SystemPrompts.kind(owner: p.owner),
+                            agent: nil, needsUser: true, title: p.title)
     }
     return labels + prompts
   }
@@ -318,6 +500,140 @@ final class PeekWindow: NSObject, NSWindowDelegate {
 
 private final class PromptButton: NSButton {
   var popup: Popup?
+}
+
+private final class HandoffButton: NSButton {
+  var browserHandoff: BrowserHandoff?
+  var rexHandoff: RexHandoff?
+}
+
+private final class GrabChipButton: NSButton {
+  var windowID: CGWindowID = 0
+}
+
+private final class FilterButton: NSButton {
+  var filter: TrailFilter = .all
+}
+
+/// Clickable activity trail rows with hover highlight and disclosure cue.
+private final class TrailListView: NSView {
+  var entries: [TrailEntry] = [] {
+    didSet { relayout() }
+  }
+  var onSelect: (TrailEntry) -> Void = { _ in }
+
+  private var rowRects: [CGRect] = []
+  private var hoveredIndex: Int?
+  private static let timeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm:ss"
+    return f
+  }()
+
+  override var isFlipped: Bool { true }
+
+  override func setFrameSize(_ size: NSSize) {
+    let widened = size.width != frame.width
+    super.setFrameSize(size)
+    if widened { relayout() }
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                   owner: self))
+  }
+
+  override func resetCursorRects() {
+    super.resetCursorRects()
+    for r in rowRects { addCursorRect(r, cursor: .pointingHand) }
+  }
+
+  private func relayout() {
+    let width = max((superview?.bounds.width ?? bounds.width) - 12, 80)
+    var rects: [CGRect] = []
+    var y: CGFloat = 6
+    let bodyAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 12)]
+    for e in entries {
+      let bodyH = ceil(NSAttributedString(string: e.text, attributes: bodyAttrs)
+        .boundingRect(with: CGSize(width: width - 22, height: 80), options: .usesLineFragmentOrigin).height)
+      let rowH = 16 + bodyH + 12
+      rects.append(CGRect(x: 6, y: y, width: width, height: rowH))
+      y += rowH + 4
+    }
+    rowRects = rects
+    if let h = hoveredIndex, h >= entries.count { hoveredIndex = nil }
+    setFrameSize(NSSize(width: superview?.bounds.width ?? bounds.width, height: max(y + 8, superview?.bounds.height ?? 0)))
+    window?.invalidateCursorRects(for: self)
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    if entries.isEmpty {
+      let empty = NSAttributedString(string: "No activity.", attributes: [
+        .font: NSFont.systemFont(ofSize: 11),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ])
+      empty.draw(at: CGPoint(x: 10, y: 10))
+      return
+    }
+    for (i, (e, rect)) in zip(entries, rowRects).enumerated() {
+      guard rect.intersects(dirtyRect) else { continue }
+      if hoveredIndex == i {
+        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+      }
+      let agentAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+        .foregroundColor: agentColor(e.agent),
+      ]
+      let timeText = Self.timeFormatter.string(from: e.time) + (e.count > 1 ? " ×\(e.count)" : "")
+      let timeAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
+        .foregroundColor: NSColor.secondaryLabelColor,
+      ]
+      let nameStr = NSAttributedString(string: Labels.displayName(e.agent), attributes: agentAttrs)
+      nameStr.draw(at: CGPoint(x: rect.minX + 6, y: rect.minY + 4))
+      let timeStr = NSAttributedString(string: timeText, attributes: timeAttrs)
+      timeStr.draw(at: CGPoint(x: rect.maxX - timeStr.size().width - 18, y: rect.minY + 5))
+      let chevron = NSAttributedString(string: "›", attributes: [
+        .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+        .foregroundColor: hoveredIndex == i ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor,
+      ])
+      chevron.draw(at: CGPoint(x: rect.maxX - 12, y: rect.minY + 3))
+      let bodyColor: NSColor = (e.failed || e.text.hasPrefix("tried: ")) ? .systemRed : .labelColor
+      NSAttributedString(string: e.text, attributes: [
+        .font: NSFont.systemFont(ofSize: 12),
+        .foregroundColor: bodyColor,
+      ]).draw(with: CGRect(x: rect.minX + 6, y: rect.minY + 20, width: rect.width - 20, height: rect.height - 24),
+              options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    let next = rowRects.firstIndex { $0.contains(p) }
+    if next != hoveredIndex {
+      hoveredIndex = next
+      needsDisplay = true
+    }
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    if hoveredIndex != nil {
+      hoveredIndex = nil
+      needsDisplay = true
+    }
+  }
+
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func mouseDown(with event: NSEvent) {
+    let p = convert(event.locationInWindow, from: nil)
+    guard let i = rowRects.firstIndex(where: { $0.contains(p) }), entries.indices.contains(i) else { return }
+    onSelect(entries[i])
+  }
 }
 
 /// Who uses each window on the agents' screen: the agent that last acted on its app, else the
@@ -595,6 +911,8 @@ final class BrowserColumn: NSView {
 /// The live picture of the agents' screen, with labels and arrows drawn over it.
 final class PeekView: NSView {
   struct Label {
+    let windowID: UInt32
+    let appPid: pid_t
     let frame: CGRect
     let text: String
     /// The agent using the window, nil for a window no agent is known to use.
@@ -604,6 +922,12 @@ final class PeekView: NSView {
   }
 
   var onClick: (CGPoint) -> Void = { _ in }
+  var onPassthroughClick: (CGPoint, Bool) -> Void = { _, _ in }
+  var onPassthroughScroll: (CGPoint, Int32, Int32) -> Void = { _, _, _ in }
+  var onPassthroughKey: (NSEvent) -> Bool = { _ in false }
+  /// Highlighted window (from clicking an Activity Trail row or passthrough target).
+  var highlightedWindowID: UInt32?
+  var highlightedAppPid: pid_t?
   /// The picture's size in pixels changed.
   var onResize: (CGSize) -> Void = { _ in }
   /// Said over the picture while it is not live.
@@ -712,12 +1036,39 @@ private final class MarksView: NSView {
   }
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override var acceptsFirstResponder: Bool { true }
 
   override func mouseDown(with event: NSEvent) {
     guard let peek else { return }
     let p = convert(event.locationInWindow, from: nil)
     guard let point = Geometry.displayPoint(viewPoint: p, shown: peek.shown, display: peek.display) else { return }
-    peek.onClick(point)
+    if event.modifierFlags.contains(.option) {
+      window?.makeFirstResponder(self)
+      peek.onPassthroughClick(point, false)
+    } else {
+      peek.onClick(point)
+    }
+  }
+
+  override func rightMouseDown(with event: NSEvent) {
+    guard let peek, event.modifierFlags.contains(.option) else { return super.rightMouseDown(with: event) }
+    let p = convert(event.locationInWindow, from: nil)
+    guard let point = Geometry.displayPoint(viewPoint: p, shown: peek.shown, display: peek.display) else { return }
+    window?.makeFirstResponder(self)
+    peek.onPassthroughClick(point, true)
+  }
+
+  override func scrollWheel(with event: NSEvent) {
+    guard let peek, event.modifierFlags.contains(.option) else { return super.scrollWheel(with: event) }
+    let p = convert(event.locationInWindow, from: nil)
+    guard let point = Geometry.displayPoint(viewPoint: p, shown: peek.shown, display: peek.display) else { return }
+    peek.onPassthroughScroll(point, Int32(event.scrollingDeltaX.rounded()), Int32(event.scrollingDeltaY.rounded()))
+  }
+
+  override func keyDown(with event: NSEvent) {
+    if peek?.onPassthroughKey(event) != true {
+      super.keyDown(with: event)
+    }
   }
 
   override func draw(_ dirtyRect: NSRect) {
@@ -735,6 +1086,15 @@ private final class MarksView: NSView {
       let path = NSBezierPath(rect: viewRect(w.frame, shown, display).insetBy(dx: 1, dy: 1))
       path.lineWidth = 2
       path.stroke()
+    }
+    if let peek {
+      for w in windows where (peek.highlightedWindowID != nil && w.windowID == peek.highlightedWindowID)
+        || (peek.highlightedWindowID == nil && peek.highlightedAppPid != nil && w.appPid == peek.highlightedAppPid) {
+        NSColor.controlAccentColor.setStroke()
+        let path = NSBezierPath(rect: viewRect(w.frame, shown, display).insetBy(dx: 1, dy: 1))
+        path.lineWidth = 3
+        path.stroke()
+      }
     }
     // Front windows first; a label that would cover one already placed is left out, so a stack
     // of one agent's windows reads as one label, not a pile.

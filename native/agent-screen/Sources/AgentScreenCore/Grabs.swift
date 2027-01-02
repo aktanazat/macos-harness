@@ -23,6 +23,8 @@ public struct GrabBook: Sendable {
   public static let safariIdleLimit: TimeInterval = 45
 
   public private(set) var grabs: [Grab] = []
+  /// Grabbed windows the user pinned so they skip auto-return until unpinned or returned manually.
+  public private(set) var pinned: Set<UInt32> = []
 
   public init() {}
 
@@ -39,24 +41,50 @@ public struct GrabBook: Sendable {
 
   public func contains(_ windowID: UInt32) -> Bool { grabs.contains { $0.windowID == windowID } }
 
+  public func isPinned(_ windowID: UInt32) -> Bool { pinned.contains(windowID) }
+
+  public mutating func pin(_ windowID: UInt32) {
+    guard contains(windowID) else { return }
+    pinned.insert(windowID)
+  }
+
+  public mutating func unpin(_ windowID: UInt32) {
+    pinned.remove(windowID)
+  }
+
+  @discardableResult
+  public mutating func togglePin(_ windowID: UInt32) -> Bool {
+    guard contains(windowID) else { return false }
+    if pinned.contains(windowID) {
+      pinned.remove(windowID)
+      return false
+    }
+    pinned.insert(windowID)
+    return true
+  }
+
   /// He used the window (it had focus, or his pointer was over it).
   public mutating func used(_ windowID: UInt32, at now: Date) {
     guard let i = grabs.firstIndex(where: { $0.windowID == windowID }) else { return }
     grabs[i].lastUsed = max(grabs[i].lastUsed, now)
   }
 
-  /// Grabs left unused past their limit, which go back now.
+  /// Grabs left unused past their limit, which go back now. Pinned windows skip auto-return.
   public func due(at now: Date) -> [Grab] {
-    grabs.filter { now.timeIntervalSince($0.lastUsed) >= ($0.safari ? Self.safariIdleLimit : Self.idleLimit) }
+    grabs.filter { !pinned.contains($0.windowID) && now.timeIntervalSince($0.lastUsed) >= ($0.safari ? Self.safariIdleLimit : Self.idleLimit) }
   }
 
-  /// When the next grab falls due, so a timer runs only while one is pending.
+  /// When the next unpinned grab falls due, so a timer runs only while one is pending.
   public func nextDue() -> Date? {
-    grabs.map { $0.lastUsed.addingTimeInterval($0.safari ? Self.safariIdleLimit : Self.idleLimit) }.min()
+    grabs
+      .filter { !pinned.contains($0.windowID) }
+      .map { $0.lastUsed.addingTimeInterval($0.safari ? Self.safariIdleLimit : Self.idleLimit) }
+      .min()
   }
 
   @discardableResult
   public mutating func release(_ windowID: UInt32) -> Grab? {
+    pinned.remove(windowID)
     guard let i = grabs.firstIndex(where: { $0.windowID == windowID }) else { return nil }
     return grabs.remove(at: i)
   }
@@ -64,5 +92,6 @@ public struct GrabBook: Sendable {
   /// Drops grabs whose windows closed.
   public mutating func keep(alive: Set<UInt32>) {
     grabs.removeAll { !alive.contains($0.windowID) }
+    pinned.formIntersection(alive)
   }
 }

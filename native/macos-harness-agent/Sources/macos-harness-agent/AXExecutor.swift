@@ -1086,3 +1086,135 @@ final class AXExecutor {
       axError: Int(error.rawValue))
   }
 }
+
+/// Event-driven incremental AX shadow tree per application PID.
+///
+/// Tracks leaf vs structural AXObserver notifications, refreshes only changed elements on
+/// value/title/focus mutations, dirty-flags structural mutations, evicts invalid elements
+/// (`kAXErrorInvalidUIElement`), and enforces a 30s TTL.
+final class AXShadowTree {
+  static let defaultTTL: TimeInterval = 30.0
+
+  static let leafNotifications: Set<String> = [
+    kAXValueChangedNotification as String,
+    kAXTitleChangedNotification as String,
+    kAXFocusedUIElementChangedNotification as String,
+    kAXSelectedChildrenChangedNotification as String,
+    kAXSelectedRowsChangedNotification as String,
+  ]
+
+  static let structuralNotifications: Set<String> = [
+    kAXCreatedNotification as String,
+    kAXUIElementDestroyedNotification as String,
+    kAXLayoutChangedNotification as String,
+    kAXFocusedWindowChangedNotification as String,
+    kAXWindowCreatedNotification as String,
+    kAXSheetCreatedNotification as String,
+    "AXMenuOpened",
+    "AXMenuClosed",
+    kAXRowCountChangedNotification as String,
+  ]
+
+  struct NodeDelta: Equatable {
+    enum Kind: String, Equatable {
+      case added = "+"
+      case modified = "~"
+      case removed = "-"
+    }
+    let kind: Kind
+    let key: String
+    let fields: [String: JSONValue]?
+  }
+
+  struct WindowState {
+    var treeRev: Int
+    var updatedAt: Date
+    var nodes: [String: [String: JSONValue]]
+    var dirtyStructural: Bool
+  }
+
+  private let ttl: TimeInterval
+  private var rev = 0
+  private var windows: [String: WindowState] = [:]
+  private var dirtyLeafKeys: [String: Set<String>] = [:]
+
+  init(ttl: TimeInterval = AXShadowTree.defaultTTL) {
+    self.ttl = ttl
+  }
+
+  func recordSnapshot(
+    windowKey: String,
+    nodes: [String: [String: JSONValue]],
+    at now: Date = Date()
+  ) -> (treeRev: Int, deltas: [NodeDelta]) {
+    let previous = windows[windowKey]?.nodes ?? [:]
+    var deltas: [NodeDelta] = []
+    for (key, fields) in nodes {
+      if let old = previous[key] {
+        if old != fields {
+          deltas.append(NodeDelta(kind: .modified, key: key, fields: fields))
+        }
+      } else {
+        deltas.append(NodeDelta(kind: .added, key: key, fields: fields))
+      }
+    }
+    for key in previous.keys where nodes[key] == nil {
+      deltas.append(NodeDelta(kind: .removed, key: key, fields: nil))
+    }
+    deltas.sort { ($0.key, $0.kind.rawValue) < ($1.key, $1.kind.rawValue) }
+    rev += 1
+    windows[windowKey] = WindowState(
+      treeRev: rev, updatedAt: now, nodes: nodes, dirtyStructural: false)
+    dirtyLeafKeys[windowKey] = []
+    return (rev, deltas)
+  }
+
+  func noteNotification(_ notification: String, windowKey: String, elementKey: String?) {
+    guard var state = windows[windowKey] else { return }
+    if Self.leafNotifications.contains(notification), let elementKey {
+      dirtyLeafKeys[windowKey, default: []].insert(elementKey)
+    } else {
+      state.dirtyStructural = true
+      windows[windowKey] = state
+    }
+  }
+
+  /// Returns cached nodes if fresh within TTL, incrementally refreshing any dirty leaf keys
+  /// and evicting any element whose refresh reports invalid (`nil`).
+  func resolve(
+    windowKey: String,
+    at now: Date = Date(),
+    refreshLeaf: (String) -> [String: JSONValue]?
+  ) -> (treeRev: Int, nodes: [String: [String: JSONValue]], deltas: [NodeDelta])? {
+    guard var state = windows[windowKey] else { return nil }
+    if state.dirtyStructural || now.timeIntervalSince(state.updatedAt) > ttl {
+      return nil
+    }
+    let dirty = dirtyLeafKeys[windowKey] ?? []
+    if dirty.isEmpty {
+      return (state.treeRev, state.nodes, [])
+    }
+    var deltas: [NodeDelta] = []
+    for key in dirty.sorted() {
+      guard let refreshed = refreshLeaf(key) else {
+        // Evict invalid element and require full rebuild.
+        state.nodes.removeValue(forKey: key)
+        state.dirtyStructural = true
+        windows[windowKey] = state
+        return nil
+      }
+      if state.nodes[key] != refreshed {
+        state.nodes[key] = refreshed
+        deltas.append(NodeDelta(kind: .modified, key: key, fields: refreshed))
+      }
+    }
+    dirtyLeafKeys[windowKey] = []
+    if !deltas.isEmpty {
+      rev += 1
+      state.treeRev = rev
+      state.updatedAt = now
+    }
+    windows[windowKey] = state
+    return (state.treeRev, state.nodes, deltas)
+  }
+}

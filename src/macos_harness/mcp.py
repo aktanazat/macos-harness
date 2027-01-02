@@ -43,6 +43,21 @@ class _AppLane:
     failed_mutation: str | None = None
 
 
+def _image_mime_type(raw: bytes, path: Path) -> str:
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    ext = path.suffix.lower()
+    if ext == ".webp":
+        return "image/webp"
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    return "image/png"
+
+
 class Server:
     def __init__(
         self,
@@ -76,6 +91,10 @@ class Server:
                 raise MacOSError(f"Unknown tool {name}", code="bad_request")
             arguments = dict(arguments)
             app = arguments.pop("app", None)
+            if tool.verb == "see" and "format" not in arguments:
+                explicit_path = str(arguments.get("path") or "")
+                if not explicit_path.lower().endswith(".png"):
+                    arguments["format"] = "auto"
             invoke = client.call if self._call_fn is None else self._call_fn
             reply = invoke(
                 tool.verb, app, self._agent, arguments, lambda connection: self.opened(number, connection)
@@ -83,8 +102,10 @@ class Server:
             text, picture = client.shown(reply)
             content: list[dict[str, object]] = [{"type": "text", "text": text}]
             if picture is not None:
-                data = base64.b64encode(Path(picture).read_bytes()).decode()
-                content.append({"type": "image", "data": data, "mimeType": "image/png"})
+                pic_path = Path(picture)
+                raw = pic_path.read_bytes()
+                data = base64.b64encode(raw).decode()
+                content.append({"type": "image", "data": data, "mimeType": _image_mime_type(raw, pic_path)})
             result = {"content": content, "isError": client.failed(reply)}
         except (MacOSError, OSError, ValueError) as exc:
             result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}

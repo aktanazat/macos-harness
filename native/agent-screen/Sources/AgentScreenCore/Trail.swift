@@ -62,20 +62,30 @@ public struct TrailEntry: Equatable, Sendable {
   public let agent: String
   public let senderPid: pid_t
   public let appPid: pid_t?
+  public let windowID: UInt32?
   public let fromReceipt: Bool
+  public let failed: Bool
   public let text: String
   public var count: Int
 
   public init(time: Date, agent: String, senderPid: pid_t, appPid: pid_t?, fromReceipt: Bool, text: String,
-              count: Int) {
+              count: Int, windowID: UInt32? = nil, failed: Bool = false) {
     self.time = time
     self.agent = agent
     self.senderPid = senderPid
     self.appPid = appPid
+    self.windowID = windowID
     self.fromReceipt = fromReceipt
+    self.failed = failed
     self.text = text
     self.count = count
   }
+}
+
+public enum TrailFilter: Equatable, Hashable, Sendable {
+  case all
+  case agent(String)
+  case errors
 }
 
 public struct Trail: Sendable {
@@ -86,6 +96,29 @@ public struct Trail: Sendable {
   public private(set) var entries: [TrailEntry] = []
 
   public init() {}
+
+  public func entries(matching filter: TrailFilter) -> [TrailEntry] {
+    switch filter {
+    case .all:
+      return entries
+    case .agent(let name):
+      return entries.filter { $0.agent == name }
+    case .errors:
+      return entries.filter { $0.failed || $0.text.hasPrefix("tried: ") }
+    }
+  }
+
+  /// Distinct agent names seen in the trail, newest activity first.
+  public var activeAgents: [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for e in entries {
+      if seen.insert(e.agent).inserted {
+        out.append(e.agent)
+      }
+    }
+    return out
+  }
 
   /// Adds `entry` in time order: browser agents' calls are read a few seconds after they
   /// happen, after Mac actions that came later. A `mac.do` receipt names the control it acted
@@ -102,7 +135,8 @@ public struct Trail: Sendable {
        entry.time.timeIntervalSince(top.time) < Self.repeatWindow {
       entries[0] = TrailEntry(time: entry.time, agent: top.agent, senderPid: entry.senderPid,
                               appPid: entry.appPid, fromReceipt: entry.fromReceipt, text: top.text,
-                              count: top.count + 1)
+                              count: top.count + 1, windowID: entry.windowID ?? top.windowID,
+                              failed: entry.failed || top.failed)
       return
     }
     entries.insert(entry, at: entries.firstIndex { $0.time <= entry.time } ?? entries.endIndex)

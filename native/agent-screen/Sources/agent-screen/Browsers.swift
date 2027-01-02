@@ -31,6 +31,7 @@ enum Browsers {
 
   private(set) static var cards: [Card] = []
   private(set) static var handoffs: [BrowserHandoff] = []
+  private(set) static var rexHandoffs: [RexHandoff] = []
   /// Called on the main queue when the cards change (including thumbnails).
   static var onChange: () -> Void = {}
   /// Called on the main queue when active browser agents or their Rex sessions change.
@@ -61,6 +62,8 @@ enum Browsers {
   private static var overviews: [Int: BrowserOverview] = [:]
   private static var liveHandoffs: [Page: BrowserHandoff] = [:]
   private static var handoffOwner: [Page: Int32] = [:]
+  private static var liveRexHandoffs: [String: RexHandoff] = [:]
+  private static var rexHandoffOwner: [String: Int32] = [:]
   private static var pictures: [Page: NSImage] = [:]
   /// Requests still out; a slow daemon gets no second one of the same meanwhile.
   private static var asking: Set<String> = []
@@ -93,6 +96,9 @@ enum Browsers {
     clients.removeAll()
     liveHandoffs.removeAll()
     handoffOwner.removeAll()
+    liveRexHandoffs.removeAll()
+    rexHandoffOwner.removeAll()
+    rexHandoffs = []
     serverSource?.cancel()
     serverSource = nil
     unlink(socketPath)
@@ -112,6 +118,27 @@ enum Browsers {
 
   /// The harness's own page of its agents, for a click on a card.
   static func page(_ port: Int) -> URL? { URL(string: "http://127.0.0.1:\(port)/agents") }
+
+  /// Activates Rex directly on an explicit sessionId + optional blockId (from `rexWaiting` inbox).
+  static func openRexTarget(sessionId: String, blockId: String?, label: String?) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      if let rexBin = findRexBinary() {
+        _ = runCapture(rexBin, ["--autostart=false", "do", "session.select", "session_id=\(sessionId)"])
+        if let blockId, !blockId.isEmpty {
+          _ = runCapture(rexBin, ["--autostart=false", "focus", "-s", sessionId, blockId])
+        } else if let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+          _ = runCapture(rexBin, ["--autostart=false", "focus", label])
+        }
+      }
+      DispatchQueue.main.async {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.superlogical.rex").first {
+          Menu.bringForward(app.processIdentifier)
+        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.superlogical.rex") {
+          NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        }
+      }
+    }
+  }
 
   /// Activates Rex on the session/tab owning this agent, running CLI lookups off the main thread.
   static func openInRex(owner: pid_t?, label: String?) {
@@ -287,6 +314,12 @@ enum Browsers {
         handoffChanged = true
       }
     }
+    for (key, ownerFd) in rexHandoffOwner where ownerFd == client.fd {
+      rexHandoffOwner.removeValue(forKey: key)
+      if liveRexHandoffs.removeValue(forKey: key) != nil {
+        handoffChanged = true
+      }
+    }
     if let port = client.port {
       let stillConnected = clients.values.contains { $0.port == port }
       if !stillConnected {
@@ -325,11 +358,30 @@ enum Browsers {
       if liveHandoffs.removeValue(forKey: page) != nil {
         publishHandoffs()
       }
+    case .rexWaiting(let h):
+      liveRexHandoffs[h.key] = h
+      rexHandoffOwner[h.key] = client.fd
+      publishHandoffs()
+    case .rexWaitingClear(let sessionId, let blockId):
+      let exactKey = blockId.flatMap { $0.isEmpty ? nil : "\(sessionId)::\($0)" }
+      var removed = false
+      if let exactKey {
+        rexHandoffOwner.removeValue(forKey: exactKey)
+        removed = liveRexHandoffs.removeValue(forKey: exactKey) != nil
+      } else {
+        for key in Array(liveRexHandoffs.keys) where liveRexHandoffs[key]?.sessionId == sessionId {
+          rexHandoffOwner.removeValue(forKey: key)
+          liveRexHandoffs.removeValue(forKey: key)
+          removed = true
+        }
+      }
+      if removed { publishHandoffs() }
     }
   }
 
   private static func publishHandoffs() {
     handoffs = liveHandoffs.values.sorted { ($0.port, $0.tab) < ($1.port, $1.tab) }
+    rexHandoffs = liveRexHandoffs.values.sorted { ($0.label, $0.key) < ($1.label, $1.key) }
     onHandoffChange()
   }
 
@@ -422,7 +474,7 @@ enum Browsers {
     for (agent, call) in feed.news(overview) where !BrowserWording.quiet.contains(call.tool) {
       let text = BrowserWording.phrase(tool: call.tool, page: overview.liveTab(call.tab)?.title, failed: call.failed)
       Activity.addBrowser(TrailEntry(time: call.time, agent: name(agent), senderPid: agent.owner ?? 0, appPid: nil,
-                                     fromReceipt: false, text: text, count: 1))
+                                     fromReceipt: false, text: text, count: 1, failed: call.failed))
     }
     fetchThumbs(overview, port: port)
   }

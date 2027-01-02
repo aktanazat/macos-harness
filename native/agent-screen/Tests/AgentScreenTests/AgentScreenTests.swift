@@ -845,4 +845,41 @@ final class FrontRulesTests: XCTestCase {
 
     XCTAssertNil(HudMessage.decode(Data(#"{"op":"unknown","port":37338}"#.utf8)))
   }
+
+  func testHudMessagesDecodeRexWaitingAndClear() {
+    let msg = HudMessage.decode(Data(#"{"op":"rexWaiting","sessionId":"session:abc","blockId":"block:123","label":"pdf-goat","why":"Approve deploy"}"#.utf8))
+    XCTAssertEqual(msg, .rexWaiting(RexHandoff(sessionId: "session:abc", blockId: "block:123", label: "pdf-goat", why: "Approve deploy")))
+    let clear = HudMessage.decode(Data(#"{"op":"rexWaitingClear","sessionId":"session:abc","blockId":"block:123"}"#.utf8))
+    XCTAssertEqual(clear, .rexWaitingClear(sessionId: "session:abc", blockId: "block:123"))
+  }
+
+  func testGrabBookPinSkipsAutoReturn() {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    let home = CGRect(x: 2600, y: 1500, width: 900, height: 700)
+    var book = GrabBook()
+    book.grab(windowID: 7, pid: 40, home: home, safari: false, at: t0)
+    book.grab(windowID: 8, pid: 41, home: home, safari: true, at: t0)
+    XCTAssertTrue(book.togglePin(8))
+    XCTAssertTrue(book.isPinned(8))
+    // Past both idle limits: only unpinned window 7 is due.
+    XCTAssertEqual(book.due(at: t0.addingTimeInterval(300)).map(\.windowID), [7])
+    // Unpinning restores auto-return eligibility.
+    XCTAssertFalse(book.togglePin(8))
+    XCTAssertEqual(book.due(at: t0.addingTimeInterval(300)).map(\.windowID), [7, 8])
+    // Release removes pin state too.
+    book.pin(7)
+    _ = book.release(7)
+    XCTAssertFalse(book.isPinned(7))
+  }
+
+  func testTrailFiltersByAgentAndErrors() {
+    let t0 = Date(timeIntervalSince1970: 1_000_000)
+    var trail = Trail()
+    trail.add(TrailEntry(time: t0, agent: "alpha", senderPid: 1, appPid: 10, fromReceipt: true, text: "clicked “Save” in Notes", count: 1, windowID: 42, failed: false))
+    trail.add(TrailEntry(time: t0.addingTimeInterval(1), agent: "beta", senderPid: 2, appPid: 20, fromReceipt: true, text: "tried: clicked “Send” in Mail", count: 1, windowID: 99, failed: true))
+    XCTAssertEqual(trail.activeAgents, ["beta", "alpha"])
+    XCTAssertEqual(trail.entries(matching: .all).count, 2)
+    XCTAssertEqual(trail.entries(matching: .agent("alpha")).map(\.windowID), [42])
+    XCTAssertEqual(trail.entries(matching: .errors).map(\.agent), ["beta"])
+  }
 }
