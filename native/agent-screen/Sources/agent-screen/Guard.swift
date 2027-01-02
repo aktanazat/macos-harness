@@ -48,6 +48,7 @@ enum WindowGuard {
       moveToUser(ax, app: app)
       moved += 1
     }
+    Popups.triggerScan()
     return moved
   }
 
@@ -139,6 +140,7 @@ enum WindowGuard {
       moveToUser(ax, app: app)
     }
     parkAgain(change)
+    Popups.triggerScan()
     guard returningClaimed, let display = agentsDisplay() else { return }
     let bounds = CGDisplayBounds(display)
     for w in serverWindows([.optionAll, .excludeDesktopElements])

@@ -64,7 +64,10 @@ private func run() -> Never {
     src.resume()
     signalSources.append(src)
   }
-  Activity.onChange = { Menu.peek.activityChanged() }
+  Activity.onChange = {
+    Menu.peek.activityChanged()
+    Popups.noteActivity()
+  }
   Grabs.onChange = { Menu.update() }
   Battery.onChange = { Menu.peek.paceChanged() }
   Browsers.onChange = { Menu.peek.browsersChanged() }

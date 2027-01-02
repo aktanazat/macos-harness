@@ -102,6 +102,26 @@ public enum SystemPrompts {
   }
 }
 
+/// Decides whether the companion keeps a slow fallback scan running. When idle
+/// (no open prompts, no claimed agent apps, and no recent agent activity),
+/// polling stops completely so the companion takes zero timer wakeups.
+public enum PopupPolling {
+  public static let fallbackInterval: TimeInterval = 10
+  public static let activityWindow: TimeInterval = 60
+
+  public static func shouldPoll(
+    hasOpenPopups: Bool,
+    hasActiveClaims: Bool,
+    hasActivePointers: Bool,
+    lastActivity: Date?,
+    now: Date
+  ) -> Bool {
+    if hasOpenPopups || hasActiveClaims || hasActivePointers { return true }
+    guard let lastActivity else { return false }
+    return now.timeIntervalSince(lastActivity) < activityWindow
+  }
+}
+
 /// The prompts open now, each keeping when it was first seen and who raised it.
 public struct PopupBook: Sendable {
   public private(set) var popups: [Popup] = []

@@ -387,3 +387,32 @@ def _list_picture(*rows: str) -> object:
 ])
 def test_a_picture_tells_where_a_row_it_showed_went(now: tuple[str, ...], moved: int | None) -> None:
     assert slid(_list_picture("Mom", "Family", "Dad"), _list_picture(*now), 50, 20) == moved
+
+
+def test_vdsp_changed_area_and_changing_cells_match_python_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    w, h = 137, 93  # Non-multiples of cell size to exercise remainder columns and rows.
+    px1 = bytes((i * 53 + (i // w) * 7) & 255 for i in range(w * h))
+    px2 = bytearray(px1)
+    # Include leading zero bytes to verify pointer extraction does not stop at NUL.
+    px2[0] = 0
+    for y in range(10, 35):
+        for x in range(20, 45):
+            px2[y * w + x] = (px2[y * w + x] + 90) & 255
+    for y in range(80, 93):
+        for x in range(125, 137):
+            px2[y * w + x] = 255 - px2[y * w + x]
+    g1 = GrayPrint(w, h, px1, 0.75)
+    g2 = GrayPrint(w, h, bytes(px2), 0.75)
+
+    vdsp_area = capture_module.changed_area(g1, g2)
+    vdsp_cells = capture_module.changing_cells(g1, g2, cell=16, least=5.0, most=0.9)
+    vdsp_slid = slid(_list_picture("Mom", "Family", "Dad"), _list_picture("Family", "Mom", "Dad"), 50, 20)
+
+    monkeypatch.setattr(capture_module, "_VDSP", None)
+    py_area = capture_module.changed_area(g1, g2)
+    py_cells = capture_module.changing_cells(g1, g2, cell=16, least=5.0, most=0.9)
+    py_slid = slid(_list_picture("Mom", "Family", "Dad"), _list_picture("Family", "Mom", "Dad"), 50, 20)
+
+    assert vdsp_area == pytest.approx(py_area, rel=1e-12, abs=1e-12)
+    assert vdsp_cells == py_cells
+    assert vdsp_slid == py_slid == 40

@@ -422,6 +422,23 @@ final class PopupsTests: XCTestCase {
     XCTAssertEqual(mode, 0o600)
     XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["popups.json"])
   }
+
+  /// Zero polling when idle; slow 10s fallback only while an agent session, claim, or prompt is active.
+  func testFallbackPollingRunsOnlyWhileActiveOrPromptOpen() {
+    XCTAssertEqual(PopupPolling.fallbackInterval, 10)
+    XCTAssertFalse(PopupPolling.shouldPoll(hasOpenPopups: false, hasActiveClaims: false,
+                                           hasActivePointers: false, lastActivity: nil, now: t0))
+    XCTAssertTrue(PopupPolling.shouldPoll(hasOpenPopups: true, hasActiveClaims: false,
+                                          hasActivePointers: false, lastActivity: nil, now: t0))
+    XCTAssertTrue(PopupPolling.shouldPoll(hasOpenPopups: false, hasActiveClaims: true,
+                                          hasActivePointers: false, lastActivity: nil, now: t0))
+    XCTAssertTrue(PopupPolling.shouldPoll(hasOpenPopups: false, hasActiveClaims: false,
+                                          hasActivePointers: true, lastActivity: nil, now: t0))
+    XCTAssertTrue(PopupPolling.shouldPoll(hasOpenPopups: false, hasActiveClaims: false,
+                                          hasActivePointers: false, lastActivity: t0.addingTimeInterval(-30), now: t0))
+    XCTAssertFalse(PopupPolling.shouldPoll(hasOpenPopups: false, hasActiveClaims: false,
+                                           hasActivePointers: false, lastActivity: t0.addingTimeInterval(-61), now: t0))
+  }
 }
 
 final class LabelsTests: XCTestCase {

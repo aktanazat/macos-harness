@@ -12,10 +12,12 @@ import fcntl
 import hashlib
 import math
 import os
+import struct
 import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from operator import sub
@@ -786,26 +788,63 @@ def capture_screen(
     )
 
 
+_VDSP_CHUNK = 65535  # 65535 * 255 = 16,711,425 < 2^24: bit-exact sums in float32.
+_VDSP_LOCAL = threading.local()
+
+
 def _load_vdsp():
-    """Load Apple's Accelerate vDSP double-precision vector ops for ~50-100x faster pixel diffs."""
+    """Load Apple's Accelerate vDSP float32 vector ops for ~50-100x faster pixel diffs."""
     try:
         import ctypes
         lib = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
-        vfltu8D = lib.vDSP_vfltu8D
-        vfltu8D.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
-        vfltu8D.restype = None
-        vsubD = lib.vDSP_vsubD
-        vsubD.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
-        vsubD.restype = None
-        svemgD = lib.vDSP_svemgD
-        svemgD.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_double), ctypes.c_ulong]
-        svemgD.restype = None
-        return (ctypes, vfltu8D, vsubD, svemgD)
+        vfltu8 = lib.vDSP_vfltu8
+        vfltu8.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vfltu8.restype = None
+        vsub = lib.vDSP_vsub
+        vsub.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vsub.restype = None
+        vadd = lib.vDSP_vadd
+        vadd.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vadd.restype = None
+        vsadd = lib.vDSP_vsadd
+        vsadd.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vsadd.restype = None
+        vabs = lib.vDSP_vabs
+        vabs.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vabs.restype = None
+        vclr = lib.vDSP_vclr
+        vclr.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
+        vclr.restype = None
+        sve = lib.vDSP_sve
+        sve.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_float), ctypes.c_ulong]
+        sve.restype = None
+        svemg = lib.vDSP_svemg
+        svemg.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_float), ctypes.c_ulong]
+        svemg.restype = None
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        memcmp = libc.memcmp
+        memcmp.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        memcmp.restype = ctypes.c_int
+        return (ctypes, vfltu8, vsub, vadd, vsadd, vabs, vclr, sve, svemg, memcmp)
     except (OSError, AttributeError):
         return None
 
 
 _VDSP = _load_vdsp()
+
+
+def _vdsp_buf(ctypes_mod, name: str, size: int):
+    """Return a reusable thread-local float32 scratch buffer of at least ``size`` floats."""
+    buf = getattr(_VDSP_LOCAL, name, None)
+    if buf is None or len(buf) < size:
+        buf = (ctypes_mod.c_float * size)()
+        setattr(_VDSP_LOCAL, name, buf)
+    return buf
+
+
+def _bytes_ptr(ctypes_mod, data: bytes) -> int:
+    """Raw pointer to ``data``'s backing buffer (caller must keep ``data`` alive)."""
+    return ctypes_mod.cast(ctypes_mod.c_char_p(data), ctypes_mod.c_void_p).value
 
 
 def gray_print(
@@ -853,16 +892,26 @@ def changed_area(before: GrayPrint, after: GrayPrint) -> float:
         and isinstance(before.pixels, bytes)
         and isinstance(after.pixels, bytes)
     ):
-        ctypes, vfltu8D, vsubD, svemgD = _VDSP
-        a = (ctypes.c_double * n)()
-        b = (ctypes.c_double * n)()
-        diff = (ctypes.c_double * n)()
-        vfltu8D(before.pixels, 1, a, 1, n)
-        vfltu8D(after.pixels, 1, b, 1, n)
-        vsubD(b, 1, a, 1, diff, 1, n)
-        total = ctypes.c_double(0.0)
-        svemgD(diff, 1, ctypes.byref(total), n)
-        moved = total.value
+        ctypes, vfltu8, vsub, _vadd, _vsadd, _vabs, _vclr, _sve, svemg, _memcmp = _VDSP
+        chunk_cap = min(n, _VDSP_CHUNK)
+        a_buf = _vdsp_buf(ctypes, "ca_a", chunk_cap)
+        b_buf = _vdsp_buf(ctypes, "ca_b", chunk_cap)
+        a_ptr = ctypes.addressof(a_buf)
+        b_ptr = ctypes.addressof(b_buf)
+        p1 = _bytes_ptr(ctypes, before.pixels)
+        p2 = _bytes_ptr(ctypes, after.pixels)
+        chunk_total = ctypes.c_float(0.0)
+        chunk_ref = ctypes.byref(chunk_total)
+        moved = 0.0
+        offset = 0
+        while offset < n:
+            chunk = min(_VDSP_CHUNK, n - offset)
+            vfltu8(p1 + offset, 1, a_ptr, 1, chunk)
+            vfltu8(p2 + offset, 1, b_ptr, 1, chunk)
+            vsub(b_ptr, 1, a_ptr, 1, a_ptr, 1, chunk)
+            svemg(a_ptr, 1, chunk_ref, chunk)
+            moved += chunk_total.value
+            offset += chunk
     else:
         moved = sum(abs(old - new) for old, new in zip(before.pixels, after.pixels, strict=True))
     return moved / 255 * before.point_area
@@ -894,8 +943,61 @@ def slid(before: object, after: object, x: float, y: float) -> int | None:
         gray_print(image, width=wide, height=height, points=(wide, height), crop=crop).pixels
         for image in (before, after)
     )
+    patch_len = wide * tall
     aimed = was[top * wide:(top + tall) * wide]
-    ground = max(set(aimed), key=aimed.count)
+    if not aimed:
+        return None
+    counts = Counter(aimed)
+    ground = max(counts, key=counts.__getitem__)
+
+    if (
+        _VDSP is not None
+        and patch_len <= _VDSP_CHUNK
+        and isinstance(aimed, bytes)
+        and isinstance(now, bytes)
+    ):
+        ctypes, vfltu8, vsub, _vadd, vsadd, _vabs, _vclr, _sve, svemg, _memcmp = _VDSP
+        aimed_buf = _vdsp_buf(ctypes, "slid_aimed", patch_len)
+        diff_buf = _vdsp_buf(ctypes, "slid_diff", patch_len)
+        now_buf = _vdsp_buf(ctypes, "slid_now", len(now))
+        aimed_ptr = ctypes.addressof(aimed_buf)
+        diff_ptr = ctypes.addressof(diff_buf)
+        now_ptr = ctypes.addressof(now_buf)
+        vfltu8(_bytes_ptr(ctypes, aimed), 1, aimed_ptr, 1, patch_len)
+        neg_ground = ctypes.c_float(-float(ground))
+        vsadd(aimed_ptr, 1, ctypes.byref(neg_ground), diff_ptr, 1, patch_len)
+        total = ctypes.c_float(0.0)
+        total_ref = ctypes.byref(total)
+        svemg(diff_ptr, 1, total_ref, patch_len)
+        drawn = total.value
+        if drawn < patch_len:
+            return None
+        vfltu8(_bytes_ptr(ctypes, now), 1, now_ptr, 1, len(now))
+        limit = _SAME * drawn
+        row_bytes = wide * 4
+        vsub(now_ptr + top * row_bytes, 1, aimed_ptr, 1, diff_ptr, 1, patch_len)
+        svemg(diff_ptr, 1, total_ref, patch_len)
+        if total.value <= limit:
+            return None
+        first_alike: int | None = None
+        best_row: int | None = None
+        best_diff = math.inf
+        for row in range(height - tall + 1):
+            vsub(now_ptr + row * row_bytes, 1, aimed_ptr, 1, diff_ptr, 1, patch_len)
+            svemg(diff_ptr, 1, total_ref, patch_len)
+            score = total.value
+            if score <= limit:
+                if first_alike is None:
+                    first_alike = row
+                elif row - first_alike >= tall:
+                    return None
+                if score < best_diff:
+                    best_diff = score
+                    best_row = row
+        if best_row is None:
+            return None
+        return best_row - top
+
     drawn = sum(abs(shade - ground) for shade in aimed)
 
     def differs(row: int) -> float:
@@ -926,30 +1028,101 @@ def changing_cells(
     width, height = earlier.width, earlier.height
     if (width, height) != (later.width, later.height):
         return ()
+    if earlier.pixels == later.pixels or width == 0 or height == 0:
+        return ()
+    columns, rows = -(-width // cell), -(-height // cell)
     moved: dict[tuple[int, int], int] = {}
-    for top in range(0, width * height, width):
-        before, after = earlier.pixels[top:top + width], later.pixels[top:top + width]
-        if before == after:
-            continue
-        row = top // width // cell
-        for x, (old, new) in enumerate(zip(before, after, strict=True)):
-            if old != new:
-                moved[x // cell, row] = moved.get((x // cell, row), 0) + abs(old - new)
+    if (
+        _VDSP is not None
+        and cell <= 256
+        and isinstance(earlier.pixels, bytes)
+        and isinstance(later.pixels, bytes)
+    ):
+        ctypes, vfltu8, vsub, vadd, _vsadd, vabs, vclr, sve, _svemg, memcmp = _VDSP
+        max_strip = min(height, cell) * width
+        a_buf = _vdsp_buf(ctypes, "cc_a", max_strip)
+        b_buf = _vdsp_buf(ctypes, "cc_b", max_strip)
+        col_buf = _vdsp_buf(ctypes, "cc_col", columns)
+        a_ptr = ctypes.addressof(a_buf)
+        b_ptr = ctypes.addressof(b_buf)
+        col_ptr = ctypes.addressof(col_buf)
+        p1 = _bytes_ptr(ctypes, earlier.pixels)
+        p2 = _bytes_ptr(ctypes, later.pixels)
+        row_bytes = width * 4
+        full_cols = width // cell
+        rem = width - full_cols * cell
+        rem_total = ctypes.c_float(0.0)
+        rem_ref = ctypes.byref(rem_total)
+        unpack_cols = struct.Struct(f"<{columns}f").unpack_from
+        for cell_row in range(rows):
+            y0 = cell_row * cell
+            y1 = min(height, y0 + cell)
+            s0 = y0 * width
+            strip_rows = y1 - y0
+            strip_n = strip_rows * width
+            if memcmp(p1 + s0, p2 + s0, strip_n) == 0:
+                continue
+            vfltu8(p1 + s0, 1, a_ptr, 1, strip_n)
+            vfltu8(p2 + s0, 1, b_ptr, 1, strip_n)
+            vsub(b_ptr, 1, a_ptr, 1, a_ptr, 1, strip_n)
+            vabs(a_ptr, 1, a_ptr, 1, strip_n)
+            for r in range(1, strip_rows):
+                vadd(a_ptr, 1, a_ptr + r * row_bytes, 1, a_ptr, 1, width)
+            if full_cols > 0:
+                vclr(col_ptr, 1, full_cols)
+                for k in range(cell):
+                    vadd(col_ptr, 1, a_ptr + k * 4, cell, col_ptr, 1, full_cols)
+            if rem > 0:
+                sve(a_ptr + full_cols * cell * 4, 1, rem_ref, rem)
+                col_buf[full_cols] = rem_total.value
+            for col, val in enumerate(unpack_cols(col_buf)):
+                if val > 0.0:
+                    moved[col, cell_row] = int(val)
+    else:
+        for top in range(0, width * height, width):
+            before, after = earlier.pixels[top:top + width], later.pixels[top:top + width]
+            if before == after:
+                continue
+            row = top // width // cell
+            for x, (old, new) in enumerate(zip(before, after, strict=True)):
+                if old != new:
+                    moved[x // cell, row] = moved.get((x // cell, row), 0) + abs(old - new)
     counted: set[tuple[int, int]] = set()
     unvisited = set(moved)
+    unvisited_remove = unvisited.remove
     while unvisited:
-        group, frontier = set(), [unvisited.pop()]
-        while frontier:
-            column, row = frontier.pop()
-            group.add((column, row))
-            touching = {
-                (column + dx, row + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-            } & unvisited
-            unvisited -= touching
-            frontier.extend(touching)
-        if sum(moved[square] for square in group) / 255 * earlier.point_area >= least:
-            counted |= group
-    columns, rows = -(-width // cell), -(-height // cell)
+        start = unvisited.pop()
+        group = [start]
+        group_sum = moved[start]
+        idx = 0
+        while idx < len(group):
+            column, row = group[idx]
+            idx += 1
+            for dy in (-1, 0, 1):
+                ny = row + dy
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nb = (column + dx, ny)
+                    if nb in unvisited:
+                        unvisited_remove(nb)
+                        group.append(nb)
+                        group_sum += moved[nb]
+        if group_sum / 255 * earlier.point_area >= least:
+            counted.update(group)
+    if not counted:
+        return ()
+    max_cover = most * width * height
+    # `grown` is a superset of `counted`; if `counted` alone already exceeds
+    # `most` of the print, the window was not still and we can return early.
+    if (
+        len(counted) * cell * cell > max_cover
+        and sum(
+            (min(width, (c + 1) * cell) - c * cell) * (min(height, (r + 1) * cell) - r * cell)
+            for c, r in counted
+        ) > max_cover
+    ):
+        return ()
     grown = {
         (column + dx, row + dy)
         for column, row in counted for dx in range(-2, 3) for dy in range(-1, 2)
@@ -960,7 +1133,7 @@ def changing_cells(
         for column, row in sorted(grown, key=lambda box: (box[1], box[0]))
     )
     covered = sum((right - left) * (bottom - top) for left, top, right, bottom in boxes)
-    return () if covered > most * width * height else boxes
+    return () if covered > max_cover else boxes
 
 
 def blanked(gray: GrayPrint, boxes: tuple[tuple[int, int, int, int], ...]) -> GrayPrint:
